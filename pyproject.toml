@@ -57,7 +57,7 @@ dev = [
     "pytest-dotenv",
     "types-PyYAML",
     "IPython",
-    "inspect-evals",
+    "inspect-harbor; python_version >= '3.12'",
     "inspect_k8s_sandbox",
     "mini-swe-agent",
 ]
@@ -83,6 +83,7 @@ exclude-newer = "7 days"
 anthropic = "6 hours"
 google-genai = "6 hours"
 inspect-ai = false
+inspect-harbor = false
 openai = "6 hours"
 
 [tool.hatch.build]
@@ -137,11 +138,4 @@ python_executable = ".venv/bin/python"
 # not to require types for it on the host.
 [[tool.mypy.overrides]]
 module = ["google.antigravity.*"]
-ignore_missing_imports = true
-
-# inspect_cyber is only used by examples/ (guarded by a try/except with install
-# instructions) and is not a project dependency; tell mypy not to require types
-# for it when checking examples on the host.
-[[tool.mypy.overrides]]
-module = ["inspect_cyber.*"]
 ignore_missing_imports = true

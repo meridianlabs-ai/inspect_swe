@@ -39,6 +39,7 @@ updates:
         - "anthropic"
         - "google-genai"
         - "inspect-ai"
+        - "inspect-harbor"
         - "openai"
     groups:
       six-hour-cooldown:
@@ -46,6 +47,7 @@ updates:
           - "anthropic"
           - "google-genai"
           - "inspect-ai"
+          - "inspect-harbor"
           - "openai"
       python-packages:
         patterns:
