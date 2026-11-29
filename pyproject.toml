@@ -57,7 +57,7 @@ dev = [
     "pytest-dotenv",
     "types-PyYAML",
     "IPython",
-    "inspect-harbor; python_version >= '3.12'",
+    "inspect-harbor>=1.0.0; python_version >= '3.12'",
     "inspect_k8s_sandbox",
     "mini-swe-agent",
 ]

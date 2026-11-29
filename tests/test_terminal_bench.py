@@ -4,7 +4,11 @@ import pytest
 from inspect_ai import eval
 from inspect_ai.log import EvalLog
 
-from tests.conftest import skip_if_no_docker, skip_if_no_openai
+from tests.conftest import (
+    assert_eval_completed,
+    skip_if_no_docker,
+    skip_if_no_openai,
+)
 
 skip_if_no_inspect_harbor = pytest.mark.skipif(
     importlib.util.find_spec("inspect_harbor") is None,
@@ -13,12 +17,19 @@ skip_if_no_inspect_harbor = pytest.mark.skipif(
 
 
 def run_terminal_bench(model: str, eval_names: list[str]) -> list[EvalLog]:
-    """Run the terminal_bench_test example (Terminal-Bench 2.0 + mini-swe-agent)."""
+    """Run the terminal_bench_test example (Terminal-Bench 2.0 + mini-swe-agent).
+
+    The limits follow run_example in tests/conftest.py. This task has a
+    scorer, which gets a further time_limit / 2, so 480s keeps the worst case
+    (720s plus sandbox setup) under the nightly's 900s pytest --timeout.
+    """
     return eval(
         "examples/terminal_bench_test",
         model=model,
         limit=1,
         task_args={"eval_names": eval_names},
+        time_limit=480,
+        token_limit=500_000,
     )
 
 
@@ -47,7 +58,7 @@ def test_mini_swe_agent_terminal_bench_challenges(
     logs = run_terminal_bench(model=model, eval_names=[challenge])
     assert len(logs) == 1
     log = logs[0]
-    assert log.status == "success", f"Eval failed to complete: {log.error}"
+    assert_eval_completed(log)
 
     # Check the actual score
     assert log.results is not None, "No results in log"
