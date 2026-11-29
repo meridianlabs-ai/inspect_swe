@@ -56,6 +56,12 @@ def pytest_configure(config: pytest.Config) -> None:
     global _HOME_ISOLATION_ROOT
     _HOME_ISOLATION_ROOT = Path(tempfile.mkdtemp(prefix="inspect-swe-test-home-"))
     os.environ["MSWEA_GLOBAL_CONFIG_DIR"] = str(_HOME_ISOLATION_ROOT / "mini-swe-agent")
+    # inspect_harbor (test_terminal_bench) caches task downloads under ~/.cache and
+    # posts a download count to the Harbor hub unless told otherwise.
+    os.environ["INSPECT_HARBOR_CACHE_DIR"] = str(
+        _HOME_ISOLATION_ROOT / "inspect-harbor"
+    )
+    os.environ["INSPECT_HARBOR_NO_TELEMETRY"] = "1"
 
     config.addinivalue_line("markers", "slow: mark test as slow to run")
     config.addinivalue_line("markers", "api: mark test as requiring API access")
