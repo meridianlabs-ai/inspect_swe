@@ -10,6 +10,7 @@ removed.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import minisweagent
+import pytest
 from inspect_swe._util.appdirs import package_cache_dir, package_data_dir
 
 # One known offender is enough for the subprocess check: it exercises the eager mkdir in
@@ -54,6 +56,24 @@ def test_mini_swe_agent_global_config_is_redirected_out_of_the_real_home() -> No
     assert not _is_under(config_dir, Path.home()), (
         f"{config_dir} is inside {Path.home()}: MSWEA_GLOBAL_CONFIG_DIR must be set in "
         "pytest_configure, before collection imports minisweagent"
+    )
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("inspect_harbor") is None,
+    reason="Test requires inspect-harbor (Python 3.12+)",
+)
+def test_inspect_harbor_cache_and_telemetry_are_redirected() -> None:
+    """test_terminal_bench downloads Harbor tasks; keep them and the count out."""
+    from inspect_harbor._harbor.cache import cache_root
+    from inspect_harbor._harbor.hub import _telemetry_enabled
+
+    assert not _is_under(cache_root(), Path.home()), (
+        f"{cache_root()} is inside {Path.home()}: INSPECT_HARBOR_CACHE_DIR must be "
+        "set in pytest_configure"
+    )
+    assert not _telemetry_enabled(), (
+        "INSPECT_HARBOR_NO_TELEMETRY must be set in pytest_configure"
     )
 
 
