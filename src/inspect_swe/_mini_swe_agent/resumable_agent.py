@@ -211,11 +211,30 @@ def _replace_think_blocks(text: str) -> tuple[str, int]:
     return "".join(parts), count
 
 
+# inspect_ai's decode_internal treats deeper JSON as literal text.
+_MAX_INTERNAL_DEPTH = 100
+
+
+def _nested_deeper_than(value: Any, limit: int) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict | list):
+            if depth > limit:
+                return True
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
 def _hide_marker(match: re.Match[str]) -> str:
-    # Inspect's state is base64 JSON; anything else is literal text.
+    # Hide only what inspect_ai would decode as state: base64 JSON within its
+    # depth limit. Anything else is literal text.
     try:
-        json.loads(base64.b64decode(match.group(1), validate=True))
+        decoded = json.loads(base64.b64decode(match.group(1), validate=True))
     except (ValueError, RecursionError):
+        return match.group(0)
+    if _nested_deeper_than(decoded, _MAX_INTERNAL_DEPTH):
         return match.group(0)
     return ""
 

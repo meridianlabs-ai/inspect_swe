@@ -264,3 +264,10 @@ def test_centaur_agent_prints_raw_if_mini_renames_the_hook(
     )
     message = {"role": "assistant", "content": CONTENT}
     assert agent.add_messages(message) == [message]
+
+
+def test_readable_content_marker_deeper_than_inspect_accepts_stays_literal() -> None:
+    # inspect_ai's decode_internal rejects state nested deeper than 100.
+    nested = base64.b64encode(("[" * 150 + "]" * 150).encode()).decode()
+    text = f"Quote: <content-internal>{nested}</content-internal>"
+    assert readable_content(text) == text
