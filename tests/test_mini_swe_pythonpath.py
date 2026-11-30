@@ -29,6 +29,7 @@ mini_module = importlib.import_module("inspect_swe._mini_swe_agent.mini_swe_agen
 mini_setup = importlib.import_module("inspect_swe._mini_swe_agent.setup")
 
 AGENT_DIR = RESUMABLE_AGENT_PATH.rsplit("/", 1)[0]
+BASH = shutil.which("bash") or "/bin/bash"
 AGENT_MODULE_DIR = Path(resumable_agent.__file__).parent
 
 # Stands in for mini: records the PYTHONPATH its interpreter starts with, loads
@@ -48,7 +49,8 @@ def write_fake_mini(tmp_path: Path) -> Path:
     # A bash wrapper, so a Python path with spaces still works.
     mini = tmp_path / "mini"
     mini.write_text(
-        f'#!/bin/bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+        f"#!{BASH}\n"
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
     )
     mini.chmod(0o755)
     return mini
@@ -148,10 +150,9 @@ def test_unattended_mini_isolates_and_restores_pythonpath(
 
     # The sandbox applies the exec env on top of its own (image) environment.
     base = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    bash = shutil.which("bash")
-    assert bash is not None and call["cmd"][0] == "bash"
+    assert call["cmd"][0] == "bash"
     result = subprocess.run(
-        [bash, *call["cmd"][1:]],
+        [BASH, *call["cmd"][1:]],
         env=base | image_env | call["env"],
         cwd=tmp_path,
         capture_output=True,

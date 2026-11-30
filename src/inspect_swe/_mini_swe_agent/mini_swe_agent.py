@@ -232,13 +232,12 @@ def mini_swe_agent(
 
                 while True:
                     is_resume = has_assistant_response or attempt_count > 0
-                    run_cmd, run_env = _unattended_exec(
-                        cmd + ["--task", agent_prompt],
-                        agent_env | {"MSWEA_RESUME": "true" if is_resume else "false"},
-                    )
+                    run_env = agent_env | {
+                        "MSWEA_RESUME": "true" if is_resume else "false"
+                    }
 
                     result = await sbox.exec_remote(
-                        cmd=run_cmd,
+                        cmd=_unattended_cmd(cmd + ["--task", agent_prompt]),
                         options=ExecRemoteAwaitableOptions(
                             cwd=agent_cwd,
                             env=run_env,
@@ -312,11 +311,9 @@ def _mini_env_prefix() -> str:
     )
 
 
-def _unattended_exec(
-    agent_cmd: list[str], env: dict[str, str]
-) -> tuple[list[str], dict[str, str]]:
+def _unattended_cmd(agent_cmd: list[str]) -> list[str]:
     script = f'exec 0</dev/null; {_mini_env_prefix()} "$@"'
-    return ["bash", "-c", script, "bash"] + agent_cmd, env
+    return ["bash", "-c", script, "bash"] + agent_cmd
 
 
 async def _run_mini_swe_centaur(
