@@ -479,23 +479,29 @@ def test_static_mcp_server_toml_opt_in_path() -> None:
     assert codex_mcp_server_toml(dump, "on-request") == dump
 
 
-def test_static_mcp_servers_toml_keeps_env_and_tools() -> None:
+def test_static_mcp_servers_toml_keeps_tools_and_omits_secrets() -> None:
     servers = [
         MCPServerConfigStdio(
-            name="docs", command="docs-mcp", args=["--stdio"], env={"DOCS_KEY": "k"}
+            name="docs",
+            command="docs-mcp",
+            args=["--stdio"],
+            env={"DOCS_API_KEY": "dummy-env-secret"},
         ),
         MCPServerConfigHTTP(
             name="search",
             type="http",
             url="https://mcp.example.com/mcp",
-            headers={"Authorization": "Bearer t"},
+            headers={"Authorization": "Bearer dummy-header-secret"},
             tools=["search"],
         ),
     ]
     toml = to_toml(codex_mcp_servers_toml(servers, set(), "never", False, None))
+    # config.toml is agent-readable: credentials in env and headers stay out
+    assert "dummy-env-secret" not in toml
+    assert "dummy-header-secret" not in toml
     parsed = tomllib.loads(toml)["mcp_servers"]
-    assert parsed["docs"]["env"] == {"DOCS_KEY": "k"}
-    assert "Bearer t" not in toml  # auth headers stay out of config.toml
+    assert "env" not in parsed["docs"]
+    assert parsed["docs"]["command"] == "docs-mcp"
     assert parsed["search"]["enabled_tools"] == ["search"]
     assert "enabled_tools" not in parsed["docs"]  # tools="all": no allowlist
 
