@@ -215,21 +215,34 @@ def _hide_marker(match: re.Match[str]) -> str:
     # Inspect's state is base64 JSON; anything else is literal text.
     try:
         json.loads(base64.b64decode(match.group(1), validate=True))
-    except ValueError:
+    except (ValueError, RecursionError):
         return match.group(0)
     return ""
 
 
+def _clean_outside_redacted(text: str) -> tuple[str, bool]:
+    shown, think_count = _replace_think_blocks(text)
+    without_markers = _CONTENT_INTERNAL.sub(_hide_marker, shown)
+    return without_markers, think_count > 0 or without_markers != shown
+
+
 def readable_content(text: str) -> str:
     """Assistant text for a human to read, without the bridge's encoded state."""
-    shown, redacted_count = _REDACTED_THINK.subn(
-        lambda m: (m.group(1) or "").strip(), text
-    )
-    shown, think_count = _replace_think_blocks(shown)
-    without_markers = _CONTENT_INTERNAL.sub(_hide_marker, shown)
-    if redacted_count == think_count == 0 and without_markers == shown:
+    # Summaries pulled out of redacted blocks are shown as written; only the
+    # text between those blocks is parsed further.
+    parts: list[str] = []
+    changed = False
+    cursor = 0
+    for match in _REDACTED_THINK.finditer(text):
+        segment, _ = _clean_outside_redacted(text[cursor : match.start()])
+        parts += [segment, (match.group(1) or "").strip()]
+        changed = True
+        cursor = match.end()
+    segment, tail_changed = _clean_outside_redacted(text[cursor:])
+    parts.append(segment)
+    if not changed and not tail_changed:
         return text
-    shown = without_markers
+    shown = "".join(parts)
     return re.sub(r"\n{3,}", "\n\n", shown).strip()
 
 

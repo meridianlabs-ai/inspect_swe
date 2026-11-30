@@ -7,6 +7,7 @@ the trajectory unchanged, since the bridge decodes them on the next call,
 but the human in centaur mode should only see readable text.
 """
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -221,3 +222,20 @@ def test_readable_content_unredacted_reasoning_mentioning_summary_tag() -> None:
 def test_readable_content_summary_only_unredacted_block() -> None:
     text = "<think>\n<summary>Checked the file.</summary>\n\n</think>\nDone."
     assert readable_content(text) == "Checked the file.\nDone."
+
+
+def test_readable_content_quoted_think_survives_in_summary() -> None:
+    text = (
+        '<think signature="rs_1" redacted="true">\n'
+        "<summary>Models wrap reasoning in <think>x</think> tags.</summary>\n"
+        f"{BLOB}\n"
+        "</think>\n"
+        "Done."
+    )
+    assert "Models wrap reasoning in <think>x</think> tags." in readable_content(text)
+
+
+def test_readable_content_deeply_nested_marker_stays_literal() -> None:
+    nested = base64.b64encode(("[" * 100_000 + "]" * 100_000).encode()).decode()
+    text = f"Quote: <content-internal>{nested}</content-internal>"
+    assert readable_content(text) == text
