@@ -23,10 +23,14 @@ import pytest
 from inspect_ai.agent import AgentState
 from inspect_ai.model import ChatMessageUser
 from inspect_swe._mini_swe_agent import resumable_agent
-from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH, TASK_PYTHONPATH_ENV
+from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
 
 mini_module = importlib.import_module("inspect_swe._mini_swe_agent.mini_swe_agent")
 mini_setup = importlib.import_module("inspect_swe._mini_swe_agent.setup")
+
+# The env var that carries the task's PYTHONPATH to the agent module. A literal,
+# not an import, so this file also runs against code that predates the name.
+TASK_PYTHONPATH_ENV_WIRE_NAME = "INSPECT_SWE_TASK_PYTHONPATH"
 
 AGENT_DIR = RESUMABLE_AGENT_PATH.rsplit("/", 1)[0]
 BASH = shutil.which("bash") or "/bin/bash"
@@ -181,21 +185,43 @@ def test_centaur_alias_isolates_and_restores_pythonpath(tmp_path: Path) -> None:
     "environ, expected",
     [
         # "=" plus the value when the task set PYTHONPATH, "" when it didn't.
-        ({TASK_PYTHONPATH_ENV: "=/opt/task", "PYTHONPATH": "/var/tmp"}, "/opt/task"),
-        ({TASK_PYTHONPATH_ENV: "=", "PYTHONPATH": "/var/tmp"}, ""),
-        ({TASK_PYTHONPATH_ENV: "", "PYTHONPATH": "/var/tmp"}, None),
+        (
+            {TASK_PYTHONPATH_ENV_WIRE_NAME: "=/opt/task", "PYTHONPATH": "/var/tmp"},
+            "/opt/task",
+        ),
+        ({TASK_PYTHONPATH_ENV_WIRE_NAME: "=", "PYTHONPATH": "/var/tmp"}, ""),
+        ({TASK_PYTHONPATH_ENV_WIRE_NAME: "", "PYTHONPATH": "/var/tmp"}, None),
         ({"PYTHONPATH": "/somewhere"}, "/somewhere"),
     ],
 )
 def test_agent_module_restores_task_pythonpath(
     environ: dict[str, str], expected: str | None
 ) -> None:
-    resumable_agent._restore_task_pythonpath(environ)
-    assert environ.get("PYTHONPATH") == expected
-    assert TASK_PYTHONPATH_ENV not in environ
+    # Import the module the way mini does, in a fresh interpreter whose whole
+    # environment is `environ`, and report what the model's commands inherit.
+    probe = (
+        "import json, os, sys\n"
+        f"sys.path.insert(0, {str(AGENT_MODULE_DIR)!r})\n"
+        "import resumable_agent\n"
+        "print(json.dumps(dict(os.environ)))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=environ,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen.get("PYTHONPATH") == expected
+    assert TASK_PYTHONPATH_ENV_WIRE_NAME not in seen
 
 
 def test_agent_module_and_setup_agree_on_the_variable_name() -> None:
     # resumable_agent.py runs in the sandbox without inspect_swe, so it
     # repeats the name instead of importing it.
-    assert resumable_agent._TASK_PYTHONPATH_ENV == TASK_PYTHONPATH_ENV
+    assert (
+        resumable_agent._TASK_PYTHONPATH_ENV
+        == mini_setup.TASK_PYTHONPATH_ENV
+        == TASK_PYTHONPATH_ENV_WIRE_NAME
+    )
