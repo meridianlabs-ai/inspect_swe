@@ -188,7 +188,6 @@ def mini_swe_agent(
                 await _run_mini_swe_centaur(
                     options=centaur,
                     mini_cmd=[
-                        f"PYTHONPATH={posixpath.dirname(RESUMABLE_AGENT_PATH)}",
                         mini_binary,
                         "--agent-class",
                         "resumable_agent.CentaurAgent",
@@ -312,11 +311,19 @@ async def _run_mini_swe_centaur(
         "mini-swe-agent:\n\n - You may use mini-swe-agent via the 'mini' command."
     )
 
-    # build .bashrc content
-    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
-    alias_cmd = shlex.join(mini_cmd)
-    alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
-    bashrc = "\n".join(agent_env_vars + ["", alias_cmd])
-
     # run the human cli
-    await run_centaur(options, instructions, bashrc, state)
+    await run_centaur(
+        options, instructions, _centaur_bashrc(mini_cmd, agent_env), state
+    )
+
+
+def _centaur_bashrc(mini_cmd: list[str], agent_env: dict[str, str]) -> str:
+    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
+    # mini imports CentaurAgent from the agent file's directory; prepend it to
+    # whatever PYTHONPATH the shell has when mini runs.
+    agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
+    alias_cmd = f'PYTHONPATH={agent_dir}"${{PYTHONPATH:+:$PYTHONPATH}}" ' + shlex.join(
+        mini_cmd
+    )
+    alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
+    return "\n".join(agent_env_vars + ["", alias_cmd])

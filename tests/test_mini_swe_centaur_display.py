@@ -7,10 +7,17 @@ the trajectory unchanged, since the bridge decodes them on the next call,
 but the human in centaur mode should only see readable text.
 """
 
+import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
+from inspect_swe._mini_swe_agent.mini_swe_agent import _centaur_bashrc
 from inspect_swe._mini_swe_agent.resumable_agent import CentaurAgent, readable_content
+from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
 from minisweagent.agents import interactive
+
+RESUMABLE_AGENT_DIR = RESUMABLE_AGENT_PATH.rsplit("/", 1)[0]
 
 # Shortened from a live gpt-6-luna centaur run through the bridge.
 BLOB = "gAAAAABrDNWKJzQ3cavMTFwQ5cB8MijnUoowX9fq-r61zxkCdtlZDbS8vQRNFTbSGD8Bc"
@@ -80,3 +87,79 @@ def test_centaur_agent_prints_readable_but_stores_original() -> None:
     assert "then submit the result." in printed
     # The trajectory keeps everything the bridge needs to round-trip.
     assert agent.messages == [{"role": "assistant", "content": CONTENT}]
+
+
+def test_readable_content_quoted_think_in_summary_keeps_blob_hidden() -> None:
+    # Summary text is not escaped, so it can quote a whole <think> block.
+    text = (
+        '<think signature="rs_1" redacted="true">\n'
+        "<summary>Models wrap reasoning in <think>…</think> tags.</summary>\n"
+        f"{BLOB}\n"
+        "</think>\n"
+        "Done."
+    )
+    shown = readable_content(text)
+    assert BLOB not in shown
+    assert shown.startswith("Models wrap reasoning in")
+    assert shown.endswith("Done.")
+
+
+def test_centaur_agent_prints_commands_exactly() -> None:
+    # The human approves the command as printed, so it must match what runs.
+    command = "cat <<'X' > f\n<think>a</think>\n\n\n\nb\nX"
+    agent = CentaurAgent(  # type: ignore[no-untyped-call]
+        _Stub(),
+        _Stub(),
+        system_template="",
+        instance_template="",
+    )
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": CONTENT,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": json.dumps({"command": command}),
+                },
+            }
+        ],
+    }
+
+    with interactive.console.capture() as capture:
+        agent.add_messages(message)
+
+    assert command in capture.get()
+    assert BLOB not in capture.get()
+
+
+def test_centaur_agent_prints_tool_output_exactly() -> None:
+    output = "<think>literal file contents</think>\n\n\n\nend"
+    agent = CentaurAgent(  # type: ignore[no-untyped-call]
+        _Stub(),
+        _Stub(),
+        system_template="",
+        instance_template="",
+    )
+    with interactive.console.capture() as capture:
+        agent.add_messages({"role": "user", "content": output})
+    assert output in capture.get()
+
+
+def test_centaur_alias_keeps_existing_pythonpath(tmp_path: Path) -> None:
+    bashrc = _centaur_bashrc(
+        mini_cmd=[
+            "python3",
+            "-c",
+            "import os; print(os.environ['PYTHONPATH'])",
+        ],
+        agent_env={"PYTHONPATH": "/caller/lib"},
+    )
+    script = tmp_path / "run.sh"
+    script.write_text(f"shopt -s expand_aliases\n{bashrc}\nmini\n")
+    result = subprocess.run(
+        ["bash", "--norc", str(script)], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == f"{RESUMABLE_AGENT_DIR}:/caller/lib"

@@ -152,15 +152,14 @@ class ResumableAgent(DefaultAgent):
 # reasoning_to_think_tag) and provider state as a base64 content-internal
 # marker, written with two pairs of angle brackets by current inspect_ai and
 # one pair by newer releases.
-_THINK = re.compile(r"<think([^>]*)>(.*?)</think>", re.DOTALL)
-_SUMMARY = re.compile(r"<summary>(.*?)</summary>\n?", re.DOTALL)
+_THINK_TAG = re.compile(r"<think([^>]*)>|</think>")
+_SUMMARY = re.compile(r"<summary>(.*)</summary>\n?", re.DOTALL)
 _CONTENT_INTERNAL = re.compile(
     r"<?<content-internal>[A-Za-z0-9+/=]*</content-internal>>?"
 )
 
 
-def _readable_think(match: re.Match[str]) -> str:
-    attributes, inner = match.group(1), match.group(2)
+def _readable_think(attributes: str, inner: str) -> str:
     summary = _SUMMARY.search(inner)
     if 'redacted="true"' in attributes:
         # The rest of a redacted block is the encrypted reasoning.
@@ -170,13 +169,48 @@ def _readable_think(match: re.Match[str]) -> str:
     return shown.strip()
 
 
+def _replace_think_blocks(text: str) -> tuple[str, int]:
+    # Summary text is not escaped and can quote <think> tags, so match the
+    # outer block by nesting depth, as inspect_ai's own parser does.
+    parts: list[str] = []
+    count = depth = cursor = block_start = inner_start = 0
+    attributes = ""
+    for match in _THINK_TAG.finditer(text):
+        if match.group(0).startswith("<think"):
+            if depth == 0:
+                block_start, inner_start = match.start(), match.end()
+                attributes = match.group(1)
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                parts.append(text[cursor:block_start])
+                parts.append(
+                    _readable_think(attributes, text[inner_start : match.start()])
+                )
+                cursor = match.end()
+                count += 1
+    # Text after the last closed block, including any unclosed one, as is.
+    parts.append(text[cursor:])
+    return "".join(parts), count
+
+
 def readable_content(text: str) -> str:
-    """Text for a human to read, without the bridge's encoded state."""
-    shown, think_count = _THINK.subn(_readable_think, text)
+    """Assistant text for a human to read, without the bridge's encoded state."""
+    shown, think_count = _replace_think_blocks(text)
     shown, marker_count = _CONTENT_INTERNAL.subn("", shown)
     if think_count == 0 and marker_count == 0:
         return text
     return re.sub(r"\n{3,}", "\n\n", shown).strip()
+
+
+def _readable_message(message: dict[str, Any]) -> dict[str, Any]:
+    # Only assistant prose carries the bridge's encoding. Commands and tool
+    # output print exactly, since the human approves what they see.
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, str):
+        return message
+    return {**message, "content": readable_content(content)}
 
 
 @contextmanager
@@ -185,7 +219,7 @@ def _readable_display() -> Iterator[None]:
     # in its module at call time; swap it only while printing.
     namespace = vars(interactive)
     original = namespace["get_content_string"]
-    namespace["get_content_string"] = lambda msg: readable_content(original(msg))
+    namespace["get_content_string"] = lambda msg: original(_readable_message(msg))
     try:
         yield
     finally:
