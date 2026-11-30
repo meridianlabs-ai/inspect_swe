@@ -224,11 +224,6 @@ def mini_swe_agent(
                     trajectory_path,
                 ]
 
-                # env for mini CLI (adds PYTHONPATH for resumable agent import)
-                mini_env = agent_env | {
-                    "PYTHONPATH": posixpath.dirname(RESUMABLE_AGENT_PATH)
-                }
-
                 # execute the agent
                 debug_output: list[str] = []
                 agent_prompt = prompt
@@ -236,14 +231,13 @@ def mini_swe_agent(
 
                 while True:
                     is_resume = has_assistant_response or attempt_count > 0
-                    run_env = mini_env | {
-                        "MSWEA_RESUME": "true" if is_resume else "false"
-                    }
-                    agent_cmd = cmd + ["--task", agent_prompt]
+                    run_cmd, run_env = _unattended_exec(
+                        cmd + ["--task", agent_prompt],
+                        agent_env | {"MSWEA_RESUME": "true" if is_resume else "false"},
+                    )
 
                     result = await sbox.exec_remote(
-                        cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
-                        + agent_cmd,
+                        cmd=run_cmd,
                         options=ExecRemoteAwaitableOptions(
                             cwd=agent_cwd,
                             env=run_env,
@@ -301,6 +295,24 @@ def mini_swe_agent(
     return agent_with(execute, name=name, description=description)
 
 
+def _agent_dir_on_pythonpath() -> str:
+    """Shell assignment that puts the agent file's directory on PYTHONPATH.
+
+    mini imports ResumableAgent and CentaurAgent from there. It prepends to
+    whatever PYTHONPATH the shell has (from the image or the caller's `env`),
+    which the model's own commands inherit.
+    """
+    agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
+    return f'PYTHONPATH={agent_dir}"${{PYTHONPATH:+:$PYTHONPATH}}"'
+
+
+def _unattended_exec(
+    agent_cmd: list[str], env: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    script = f'exec 0</dev/null; {_agent_dir_on_pythonpath()} "$@"'
+    return ["bash", "-c", script, "bash"] + agent_cmd, env
+
+
 async def _run_mini_swe_centaur(
     options: CentaurOptions,
     mini_cmd: list[str],
@@ -319,11 +331,6 @@ async def _run_mini_swe_centaur(
 
 def _centaur_bashrc(mini_cmd: list[str], agent_env: dict[str, str]) -> str:
     agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
-    # mini imports CentaurAgent from the agent file's directory; prepend it to
-    # whatever PYTHONPATH the shell has when mini runs.
-    agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
-    alias_cmd = f'PYTHONPATH={agent_dir}"${{PYTHONPATH:+:$PYTHONPATH}}" ' + shlex.join(
-        mini_cmd
-    )
+    alias_cmd = f"{_agent_dir_on_pythonpath()} {shlex.join(mini_cmd)}"
     alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
     return "\n".join(agent_env_vars + ["", alias_cmd])
