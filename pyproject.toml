@@ -139,3 +139,9 @@ python_executable = ".venv/bin/python"
 [[tool.mypy.overrides]]
 module = ["google.antigravity.*"]
 ignore_missing_imports = true
+
+# inspect-harbor needs Python 3.12+, so the 3.11 dev install lacks it and its
+# imports in tests (skipped there) can't resolve.
+[[tool.mypy.overrides]]
+module = ["inspect_harbor", "inspect_harbor.*"]
+ignore_missing_imports = true
