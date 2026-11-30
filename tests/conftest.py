@@ -287,12 +287,12 @@ def run_example(
     if assert_completed:
         for log in logs:
             for sample in assert_eval_completed(log):
-                _assert_agent_turn(sample)
+                assert_agent_turn(sample)
 
     return logs
 
 
-def _assert_agent_turn(sample: EvalSample) -> None:
+def assert_agent_turn(sample: EvalSample) -> None:
     """Fail loudly if the agent never answered.
 
     Every example is an agent turn -- the solver is the CLI agent itself, or

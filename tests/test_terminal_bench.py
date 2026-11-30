@@ -5,6 +5,7 @@ from inspect_ai import eval
 from inspect_ai.log import EvalLog
 
 from tests.conftest import (
+    assert_agent_turn,
     assert_eval_completed,
     skip_if_no_docker,
     skip_if_no_openai,
@@ -58,7 +59,10 @@ def test_mini_swe_agent_terminal_bench_challenges(
     logs = run_terminal_bench(model=model, eval_names=[challenge])
     assert len(logs) == 1
     log = logs[0]
-    assert_eval_completed(log)
+    # A sample the agent never answered is a plain success with no error, so
+    # the expected 0 for break-filter-js-from-html would hide it.
+    for sample in assert_eval_completed(log):
+        assert_agent_turn(sample)
 
     # Check the actual score
     assert log.results is not None, "No results in log"
