@@ -180,11 +180,13 @@ def mini_swe_agent(
                 "ANTHROPIC_API_KEY": "sk-none",
             } | (env or {})
 
+            # agent classes for --agent-class: ResumableAgent for unattended
+            # runs, CentaurAgent for the centaur mini command (it prints
+            # readable text in place of the bridge's encoded reasoning)
+            await install_resumable_agent(sbox)
+
             # centaur mode uses human_cli with custom instructions and bashrc
             if centaur:
-                # CentaurAgent prints readable text in place of the bridge's
-                # encoded reasoning and internal state.
-                await install_resumable_agent(sbox)
                 await _run_mini_swe_centaur(
                     options=centaur,
                     mini_cmd=[
@@ -196,8 +198,6 @@ def mini_swe_agent(
                     state=state,
                 )
             else:
-                # install resumable agent to sandbox
-                await install_resumable_agent(sbox)
                 trajectory_path = get_trajectory_path()
 
                 # build prompt (incorporating system messages)

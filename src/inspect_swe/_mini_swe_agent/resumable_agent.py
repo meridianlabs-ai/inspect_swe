@@ -242,8 +242,7 @@ def readable_content(text: str) -> str:
     parts.append(segment)
     if not changed and not tail_changed:
         return text
-    shown = "".join(parts)
-    return re.sub(r"\n{3,}", "\n\n", shown).strip()
+    return "".join(parts).strip()
 
 
 def _readable_message(message: dict[str, Any]) -> dict[str, Any]:
@@ -264,6 +263,10 @@ def _readable_display() -> Iterator[None]:
     # InteractiveAgent.add_messages prints get_content_string(msg), looked up
     # in its module at call time; swap it only while printing.
     namespace = vars(interactive)
+    if "get_content_string" not in namespace:
+        # A mini release that prints differently: show its output unchanged.
+        yield
+        return
     original = namespace["get_content_string"]
     namespace["get_content_string"] = lambda msg: original(_readable_message(msg))
     try:

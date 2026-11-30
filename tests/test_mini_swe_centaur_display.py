@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 from inspect_swe._mini_swe_agent.mini_swe_agent import _centaur_bashrc
 from inspect_swe._mini_swe_agent.resumable_agent import CentaurAgent, readable_content
 from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
@@ -239,3 +240,27 @@ def test_readable_content_deeply_nested_marker_stays_literal() -> None:
     nested = base64.b64encode(("[" * 100_000 + "]" * 100_000).encode()).decode()
     text = f"Quote: <content-internal>{nested}</content-internal>"
     assert readable_content(text) == text
+
+
+def test_readable_content_keeps_blank_lines_in_prose() -> None:
+    text = f"Example:\n\n\n\nx = 1\n<content-internal>{MARKER_B64}</content-internal>"
+    assert readable_content(text) == "Example:\n\n\n\nx = 1"
+
+
+def test_centaur_agent_prints_raw_if_mini_renames_the_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(vars(interactive), "get_content_string")
+    monkeypatch.setattr(
+        interactive.InteractiveAgent,
+        "add_messages",
+        lambda self, *messages: list(messages),
+    )
+    agent = CentaurAgent(  # type: ignore[no-untyped-call]
+        _Stub(),
+        _Stub(),
+        system_template="",
+        instance_template="",
+    )
+    message = {"role": "assistant", "content": CONTENT}
+    assert agent.add_messages(message) == [message]
