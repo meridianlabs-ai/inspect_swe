@@ -207,7 +207,11 @@ def test_agent_module_restores_task_pythonpath(
     )
     result = subprocess.run(
         [sys.executable, "-c", probe],
-        env=environ,
+        # The child keeps the suite's home isolation (tests/conftest.py).
+        env={
+            **environ,
+            "MSWEA_GLOBAL_CONFIG_DIR": os.environ["MSWEA_GLOBAL_CONFIG_DIR"],
+        },
         capture_output=True,
         text=True,
         check=True,
