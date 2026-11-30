@@ -184,3 +184,40 @@ def test_readable_content_keeps_literal_content_internal_text() -> None:
     # Only markers that decode as Inspect state are hidden; prose stays.
     text = "Inspect writes <content-internal>example</content-internal> markers."
     assert readable_content(text) == text
+
+
+def test_centaur_agent_prints_text_based_actions_exactly() -> None:
+    # With mini's text-based model class the command lives in the content.
+    content = (
+        f'<think redacted="true">\n{BLOB}\n</think>\n'
+        "```mswea_bash_command\ncat <<'X' > f\na\n\n\n\nb\nX\n```"
+    )
+    agent = CentaurAgent(  # type: ignore[no-untyped-call]
+        _Stub(),
+        _Stub(),
+        system_template="",
+        instance_template="",
+    )
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": content,
+        "extra": {"actions": [{"command": "cat <<'X' > f\na\n\n\n\nb\nX"}]},
+    }
+    with interactive.console.capture() as capture:
+        agent.add_messages(message)
+    assert "a\n\n\n\nb" in capture.get()
+
+
+def test_readable_content_unredacted_reasoning_mentioning_summary_tag() -> None:
+    text = (
+        "<think>\n<summary>Plan</summary>\n"
+        "Wrap it in <details><summary>Title</summary> and run the tests.\n"
+        "</think>\nDone."
+    )
+    shown = readable_content(text)
+    assert "Wrap it in <details><summary>Title</summary> and run the tests." in shown
+
+
+def test_readable_content_summary_only_unredacted_block() -> None:
+    text = "<think>\n<summary>Checked the file.</summary>\n\n</think>\nDone."
+    assert readable_content(text) == "Checked the file.\nDone."

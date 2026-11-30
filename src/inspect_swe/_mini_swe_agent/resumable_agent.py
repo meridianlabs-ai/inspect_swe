@@ -151,10 +151,11 @@ class ResumableAgent(DefaultAgent):
 
 # The bridge encodes reasoning as a <think> block (see inspect_ai's
 # reasoning_to_think_tag) and provider state as a base64 content-internal
-# marker, written with two pairs of angle brackets by current inspect_ai and
-# one pair by newer releases.
+# marker, which it writes with two pairs of angle brackets. inspect_ai's
+# decoder also accepts one pair, so this does too.
 _THINK_TAG = re.compile(r"<think([^>]*)>|</think>")
 _SUMMARY = re.compile(r"<summary>(.*)</summary>\n?", re.DOTALL)
+_LEADING_SUMMARY = re.compile(r"\s*<summary>(.*?)</summary>\n?", re.DOTALL)
 # A redacted block is exactly: tag, optional summary, base64 blob, closing tag.
 # Matching that shape keeps a summary that quotes a lone <think> or </think>
 # from exposing the blob.
@@ -170,13 +171,18 @@ _CONTENT_INTERNAL = re.compile(
 
 
 def _readable_think(attributes: str, inner: str) -> str:
-    summary = _SUMMARY.search(inner)
     if 'redacted="true"' in attributes:
         # The rest of a redacted block is the encrypted reasoning.
-        shown = summary.group(1) if summary else ""
-    else:
-        shown = _SUMMARY.sub("", inner)
-    return shown.strip()
+        summary = _SUMMARY.search(inner)
+        return summary.group(1).strip() if summary else ""
+    # reasoning_to_think_tag puts the summary first; the reasoning after it
+    # may mention the tag itself. Show the reasoning, or the summary if the
+    # block has nothing else.
+    leading = _LEADING_SUMMARY.match(inner)
+    body = inner[leading.end() :] if leading else inner
+    if body.strip() or not leading:
+        return body.strip()
+    return leading.group(1).strip()
 
 
 def _replace_think_blocks(text: str) -> tuple[str, int]:
@@ -229,9 +235,13 @@ def readable_content(text: str) -> str:
 
 def _readable_message(message: dict[str, Any]) -> dict[str, Any]:
     # Only assistant prose carries the bridge's encoding. Commands and tool
-    # output print exactly, since the human approves what they see.
+    # output print exactly, since the human approves what they see. A
+    # text-based model class puts its commands in the content itself, so
+    # those messages print unchanged.
     content = message.get("content")
     if message.get("role") != "assistant" or not isinstance(content, str):
+        return message
+    if message.get("extra", {}).get("actions") and not message.get("tool_calls"):
         return message
     return {**message, "content": readable_content(content)}
 
