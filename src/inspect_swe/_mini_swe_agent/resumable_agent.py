@@ -12,6 +12,7 @@ Env vars:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -154,8 +155,17 @@ class ResumableAgent(DefaultAgent):
 # one pair by newer releases.
 _THINK_TAG = re.compile(r"<think([^>]*)>|</think>")
 _SUMMARY = re.compile(r"<summary>(.*)</summary>\n?", re.DOTALL)
+# A redacted block is exactly: tag, optional summary, base64 blob, closing tag.
+# Matching that shape keeps a summary that quotes a lone <think> or </think>
+# from exposing the blob.
+_REDACTED_THINK = re.compile(
+    r'<think[^>]*redacted="true"[^>]*>\n'
+    r"(?:<summary>(.*?)</summary>\n)?"
+    r"[A-Za-z0-9+/=_-]*\n</think>",
+    re.DOTALL,
+)
 _CONTENT_INTERNAL = re.compile(
-    r"<?<content-internal>[A-Za-z0-9+/=]*</content-internal>>?"
+    r"<?<content-internal>([A-Za-z0-9+/=]*)</content-internal>>?"
 )
 
 
@@ -195,12 +205,25 @@ def _replace_think_blocks(text: str) -> tuple[str, int]:
     return "".join(parts), count
 
 
+def _hide_marker(match: re.Match[str]) -> str:
+    # Inspect's state is base64 JSON; anything else is literal text.
+    try:
+        json.loads(base64.b64decode(match.group(1), validate=True))
+    except ValueError:
+        return match.group(0)
+    return ""
+
+
 def readable_content(text: str) -> str:
     """Assistant text for a human to read, without the bridge's encoded state."""
-    shown, think_count = _replace_think_blocks(text)
-    shown, marker_count = _CONTENT_INTERNAL.subn("", shown)
-    if think_count == 0 and marker_count == 0:
+    shown, redacted_count = _REDACTED_THINK.subn(
+        lambda m: (m.group(1) or "").strip(), text
+    )
+    shown, think_count = _replace_think_blocks(shown)
+    without_markers = _CONTENT_INTERNAL.sub(_hide_marker, shown)
+    if redacted_count == think_count == 0 and without_markers == shown:
         return text
+    shown = without_markers
     return re.sub(r"\n{3,}", "\n\n", shown).strip()
 
 

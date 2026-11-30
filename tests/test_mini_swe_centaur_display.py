@@ -163,3 +163,24 @@ def test_centaur_alias_keeps_existing_pythonpath(tmp_path: Path) -> None:
         ["bash", "--norc", str(script)], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == f"{RESUMABLE_AGENT_DIR}:/caller/lib"
+
+
+def test_readable_content_unbalanced_tags_in_summary_keep_blob_hidden() -> None:
+    # A summary can mention just one tag; the encrypted blob must stay hidden.
+    for quoted in ("<think>", "</think>"):
+        text = (
+            '<think signature="rs_1" redacted="true">\n'
+            f"<summary>The model emits {quoted} here.</summary>\n"
+            f"{BLOB}\n"
+            "</think>\n"
+            "Done."
+        )
+        shown = readable_content(text)
+        assert BLOB not in shown, quoted
+        assert shown == f"The model emits {quoted} here.\nDone.", quoted
+
+
+def test_readable_content_keeps_literal_content_internal_text() -> None:
+    # Only markers that decode as Inspect state are hidden; prose stays.
+    text = "Inspect writes <content-internal>example</content-internal> markers."
+    assert readable_content(text) == text
