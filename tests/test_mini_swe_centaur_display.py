@@ -1,0 +1,82 @@
+"""What centaur mode's `mini` prints for bridge-encoded assistant messages.
+
+On the Responses API path the bridge hands mini-swe-agent assistant content
+that carries the model's reasoning as a `<think>` block (with an encrypted
+blob when redacted) and Inspect's content-internal marker. Both must reach
+the trajectory unchanged, since the bridge decodes them on the next call,
+but the human in centaur mode should only see readable text.
+"""
+
+from typing import Any
+
+from inspect_swe._mini_swe_agent.resumable_agent import CentaurAgent, readable_content
+from minisweagent.agents import interactive
+
+# Shortened from a live gpt-6-luna centaur run through the bridge.
+BLOB = "gAAAAABrDNWKJzQ3cavMTFwQ5cB8MijnUoowX9fq-r61zxkCdtlZDbS8vQRNFTbSGD8Bc"
+MARKER_B64 = "eyJtZXNzYWdlX2lkIjogIm1zZ18wY2RlIn0="
+CONTENT = (
+    '<think signature="rs_0cde1839dbd5" redacted="true">\n'
+    "<summary>**Considering command execution**\n\n"
+    "I'll calculate using the shell.</summary>\n"
+    f"{BLOB}\n"
+    "</think>\n"
+    "I'll compute the multiplication in the shell, then submit the result.\n"
+    f"<<content-internal>{MARKER_B64}</content-internal>>\n"
+)
+
+
+def test_readable_content_keeps_summary_and_text_only() -> None:
+    shown = readable_content(CONTENT)
+    assert BLOB not in shown
+    assert "signature" not in shown
+    assert "content-internal" not in shown
+    assert "I'll calculate using the shell." in shown
+    assert shown.endswith(
+        "I'll compute the multiplication in the shell, then submit the result."
+    )
+
+
+def test_readable_content_single_wrapped_marker() -> None:
+    # inspect_ai main also writes the marker with one pair of angle brackets.
+    text = f"Done.\n<content-internal>{MARKER_B64}</content-internal>\n"
+    assert readable_content(text) == "Done."
+
+
+def test_readable_content_shows_unredacted_reasoning() -> None:
+    text = "<think>\nThe product is 391.\n</think>\nIt is 391."
+    assert readable_content(text) == "The product is 391.\nIt is 391."
+
+
+def test_readable_content_redacted_without_summary_shows_nothing_of_it() -> None:
+    text = f'<think redacted="true">\n{BLOB}\n</think>\nIt is 391.'
+    assert readable_content(text) == "It is 391."
+
+
+def test_readable_content_leaves_plain_text_alone() -> None:
+    text = "  <returncode>0</returncode>\n391\n"
+    assert readable_content(text) == text
+
+
+class _Stub:
+    pass
+
+
+def test_centaur_agent_prints_readable_but_stores_original() -> None:
+    agent = CentaurAgent(  # type: ignore[no-untyped-call]
+        _Stub(),
+        _Stub(),
+        system_template="",
+        instance_template="",
+    )
+    message: dict[str, Any] = {"role": "assistant", "content": CONTENT}
+
+    with interactive.console.capture() as capture:
+        agent.add_messages(message)
+    printed = capture.get()
+
+    assert BLOB not in printed
+    assert "content-internal" not in printed
+    assert "then submit the result." in printed
+    # The trajectory keeps everything the bridge needs to round-trip.
+    assert agent.messages == [{"role": "assistant", "content": CONTENT}]

@@ -1,7 +1,10 @@
-"""ResumableAgent for mini-swe-agent v2 multi-turn support.
+"""Agent classes inspect_swe loads into mini-swe-agent v2.
 
-Written to sandbox at /var/tmp/resumable_agent.py and loaded via:
-    mini --agent-class resumable_agent.ResumableAgent
+Written to sandbox at /var/tmp/resumable_agent.py and loaded via
+`mini --agent-class resumable_agent.<class>`:
+
+- ResumableAgent: unattended runs, with multi-turn resume.
+- CentaurAgent: the `mini` command in centaur mode.
 
 Env vars:
     MSWEA_RESUME: "true" to resume from prior trajectory
@@ -11,9 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
+from minisweagent.agents import interactive
 from minisweagent.agents.default import DefaultAgent
+from minisweagent.agents.interactive import InteractiveAgent
 from minisweagent.exceptions import InterruptAgentFlow
 
 # Trajectory format version used by mini-swe-agent v2.x
@@ -138,3 +146,59 @@ class ResumableAgent(DefaultAgent):
                 break
 
         return self.messages[-1].get("extra", {}) if self.messages else {}
+
+
+# The bridge encodes reasoning as a <think> block (see inspect_ai's
+# reasoning_to_think_tag) and provider state as a base64 content-internal
+# marker, written with two pairs of angle brackets by current inspect_ai and
+# one pair by newer releases.
+_THINK = re.compile(r"<think([^>]*)>(.*?)</think>", re.DOTALL)
+_SUMMARY = re.compile(r"<summary>(.*?)</summary>\n?", re.DOTALL)
+_CONTENT_INTERNAL = re.compile(
+    r"<?<content-internal>[A-Za-z0-9+/=]*</content-internal>>?"
+)
+
+
+def _readable_think(match: re.Match[str]) -> str:
+    attributes, inner = match.group(1), match.group(2)
+    summary = _SUMMARY.search(inner)
+    if 'redacted="true"' in attributes:
+        # The rest of a redacted block is the encrypted reasoning.
+        shown = summary.group(1) if summary else ""
+    else:
+        shown = _SUMMARY.sub("", inner)
+    return shown.strip()
+
+
+def readable_content(text: str) -> str:
+    """Text for a human to read, without the bridge's encoded state."""
+    shown, think_count = _THINK.subn(_readable_think, text)
+    shown, marker_count = _CONTENT_INTERNAL.subn("", shown)
+    if think_count == 0 and marker_count == 0:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", shown).strip()
+
+
+@contextmanager
+def _readable_display() -> Iterator[None]:
+    # InteractiveAgent.add_messages prints get_content_string(msg), looked up
+    # in its module at call time; swap it only while printing.
+    namespace = vars(interactive)
+    original = namespace["get_content_string"]
+    namespace["get_content_string"] = lambda msg: readable_content(original(msg))
+    try:
+        yield
+    finally:
+        namespace["get_content_string"] = original
+
+
+class CentaurAgent(InteractiveAgent):
+    """InteractiveAgent that prints readable text and stores messages unchanged.
+
+    Stored messages keep the encoded reasoning, which the bridge needs to send
+    the reasoning back to the model on the next call.
+    """
+
+    def add_messages(self, *messages: dict[str, Any]) -> list[dict[str, Any]]:
+        with _readable_display():
+            return super().add_messages(*messages)

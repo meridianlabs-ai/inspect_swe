@@ -182,9 +182,17 @@ def mini_swe_agent(
 
             # centaur mode uses human_cli with custom instructions and bashrc
             if centaur:
+                # CentaurAgent prints readable text in place of the bridge's
+                # encoded reasoning and internal state.
+                await install_resumable_agent(sbox)
                 await _run_mini_swe_centaur(
                     options=centaur,
-                    mini_cmd=[mini_binary],
+                    mini_cmd=[
+                        f"PYTHONPATH={posixpath.dirname(RESUMABLE_AGENT_PATH)}",
+                        mini_binary,
+                        "--agent-class",
+                        "resumable_agent.CentaurAgent",
+                    ],
                     agent_env=agent_env,
                     state=state,
                 )
