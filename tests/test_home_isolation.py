@@ -4,7 +4,8 @@ Agent binaries, wheels, node and ripgrep resolve their download directory throug
 `appdirs.package_cache_dir`, which `mkdir(parents=True)`s eagerly — so merely *resolving*
 a path creates it. Tests that mock an installer but not the resolution still wrote
 `~/.cache/inspect_swe/...`, and `minisweagent` created `~/.config/mini-swe-agent` at
-import. `tests/conftest.py` redirects both; these tests fail if either redirect is
+import. `tests/conftest.py` redirects both, plus inspect_harbor's task cache and
+download count (checked on Python 3.12+ only); these tests fail if a redirect is
 removed.
 """
 
