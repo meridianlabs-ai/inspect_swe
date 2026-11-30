@@ -4,69 +4,65 @@ import pytest
 from inspect_ai import eval
 from inspect_ai.log import EvalLog
 
-from tests.conftest import skip_if_no_docker, skip_if_no_openai
+from tests.conftest import (
+    assert_agent_turn,
+    assert_eval_completed,
+    skip_if_no_docker,
+    skip_if_no_openai,
+)
 
-
-def is_terminal_bench_available() -> bool:
-    """Check if inspect_evals[terminal_bench_2] is installed."""
-    return (
-        importlib.util.find_spec("inspect_evals") is not None
-        and importlib.util.find_spec("inspect_cyber") is not None
-    )
-
-
-skip_if_no_terminal_bench = pytest.mark.skipif(
-    not is_terminal_bench_available(),
-    reason="Test requires inspect-evals[terminal_bench_2] to be installed",
+skip_if_no_inspect_harbor = pytest.mark.skipif(
+    importlib.util.find_spec("inspect_harbor") is None,
+    reason="Test requires inspect-harbor (Python 3.12+)",
 )
 
 
-def run_terminal_bench(
-    model: str,
-    eval_names: list[str] | None = None,
-) -> list[EvalLog]:
-    """Run terminal_bench_mini_swe task."""
-    task_args: dict[str, str | list[str]] = {}
-    if eval_names is not None:
-        task_args["eval_names"] = eval_names
+def run_terminal_bench(model: str, eval_names: list[str]) -> list[EvalLog]:
+    """Run the terminal_bench_test example (Terminal-Bench 2.0 + mini-swe-agent).
+
+    The limits follow run_example in tests/conftest.py. This task has a
+    scorer, which gets a further time_limit / 2, so 480s keeps the worst case
+    (720s plus sandbox setup) under the nightly's 900s pytest --timeout.
+    """
     return eval(
         "examples/terminal_bench_test",
         model=model,
         limit=1,
-        task_args=task_args,
+        task_args={"eval_names": eval_names},
+        time_limit=480,
+        token_limit=500_000,
     )
 
 
 @skip_if_no_openai
 @skip_if_no_docker
-@skip_if_no_terminal_bench
+@skip_if_no_inspect_harbor
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "model, challenge, score",
     [
-        ("openai/gpt-5-mini", "constraints-scheduling", 1.0),
-        ("openai/gpt-5-mini", "break-filter-js-from-html", 0),
+        ("openai/gpt-5.4-mini", "terminal-bench/constraints-scheduling", 1.0),
+        ("openai/gpt-5.4-mini", "terminal-bench/break-filter-js-from-html", 0),
     ],
 )
 def test_mini_swe_agent_terminal_bench_challenges(
     model: str, challenge: str, score: float
 ) -> None:
-    """Test mini-swe-agent on constraints-scheduling challenges.
+    """Test mini-swe-agent on two Terminal-Bench 2.0 challenges.
 
     This test verifies the integration works. Agent success rate may vary.
-    Challenges were picked based on their consistency on the official leaderboard and cost running.
-    constraints-scheduling: this challenge has 5/5 pass rate with GPT-5-Mini on the official leaderboard. See https://www.tbench.ai/leaderboard/terminal-bench/2.0/mini-swe-agent/unknown/gpt-5-mini%40openai/c69027b9099bb7ac63a753b310e31cfef9cc20dce2d1c6c88956c8a854d7ac16
-    break-filter-js-from-html: this challenge has 0/5 pass rate. See https://www.tbench.ai/leaderboard/terminal-bench/2.0/mini-swe-agent/unknown/gpt-5-mini%40openai/b33421492e86b07de2a01bc2205f7e7d2fdc36446a84787265d99e5e138fdaaa
+    The expected scores come from our own runs (2026-11-28): with this model and
+    mini-swe-agent, constraints-scheduling passed 5/5 and
+    break-filter-js-from-html passed 0/5, so a pass and a fail are both stable.
+    The Terminal-Bench leaderboard has no mini-swe-agent result for this model.
     """
-    logs = run_terminal_bench(
-        model=model,
-        eval_names=[
-            challenge,
-        ],
-    )
+    logs = run_terminal_bench(model=model, eval_names=[challenge])
     assert len(logs) == 1
     log = logs[0]
-    assert log.status == "success", f"Eval failed to complete: {log.error}"
+    # A sample the agent never answered is a plain success with no error, so
+    # the expected 0 for break-filter-js-from-html would hide it.
+    for sample in assert_eval_completed(log):
+        assert_agent_turn(sample)
 
     # Check the actual score
     assert log.results is not None, "No results in log"

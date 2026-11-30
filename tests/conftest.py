@@ -56,6 +56,12 @@ def pytest_configure(config: pytest.Config) -> None:
     global _HOME_ISOLATION_ROOT
     _HOME_ISOLATION_ROOT = Path(tempfile.mkdtemp(prefix="inspect-swe-test-home-"))
     os.environ["MSWEA_GLOBAL_CONFIG_DIR"] = str(_HOME_ISOLATION_ROOT / "mini-swe-agent")
+    # inspect_harbor (test_terminal_bench) caches task downloads under ~/.cache and
+    # posts a download count to the Harbor hub unless told otherwise.
+    os.environ["INSPECT_HARBOR_CACHE_DIR"] = str(
+        _HOME_ISOLATION_ROOT / "inspect-harbor"
+    )
+    os.environ["INSPECT_HARBOR_NO_TELEMETRY"] = "1"
 
     config.addinivalue_line("markers", "slow: mark test as slow to run")
     config.addinivalue_line("markers", "api: mark test as requiring API access")
@@ -281,12 +287,12 @@ def run_example(
     if assert_completed:
         for log in logs:
             for sample in assert_eval_completed(log):
-                _assert_agent_turn(sample)
+                assert_agent_turn(sample)
 
     return logs
 
 
-def _assert_agent_turn(sample: EvalSample) -> None:
+def assert_agent_turn(sample: EvalSample) -> None:
     """Fail loudly if the agent never answered.
 
     Every example is an agent turn -- the solver is the CLI agent itself, or
