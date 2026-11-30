@@ -10,6 +10,8 @@ module puts the task's PYTHONPATH (from the image or the caller's `env=`) back.
 import importlib
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -32,13 +34,24 @@ AGENT_MODULE_DIR = Path(resumable_agent.__file__).parent
 # Stands in for mini: records the PYTHONPATH its interpreter starts with, loads
 # the agent module the way mini's --agent-class does, then records what the
 # model's commands would inherit.
-FAKE_MINI = f"""#!{sys.executable}
-import json, os, sys
+FAKE_MINI_PY = f"""import json, os, sys
 started_with = os.environ.get("PYTHONPATH")
 sys.path.insert(0, {str(AGENT_MODULE_DIR)!r})
 import resumable_agent
 print(json.dumps({{"mini": started_with, "model": os.environ.get("PYTHONPATH")}}))
 """
+
+
+def write_fake_mini(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_mini.py"
+    script.write_text(FAKE_MINI_PY)
+    # A bash wrapper, so a Python path with spaces still works.
+    mini = tmp_path / "mini"
+    mini.write_text(
+        f'#!/bin/bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+    )
+    mini.chmod(0o755)
+    return mini
 
 
 class FakeResult:
@@ -118,7 +131,10 @@ def run_mini_swe_agent(
     [
         (None, {}, None),
         (None, {"PYTHONPATH": "/opt/image"}, "/opt/image"),
+        (None, {"PYTHONPATH": ""}, ""),
         ({"PYTHONPATH": "/opt/caller"}, {}, "/opt/caller"),
+        # A task toolchain PATH without coreutils: mini still has to start.
+        (None, {"PYTHONPATH": "/opt/image", "PATH": "/nonexistent"}, "/opt/image"),
     ],
 )
 def test_unattended_mini_isolates_and_restores_pythonpath(
@@ -128,16 +144,14 @@ def test_unattended_mini_isolates_and_restores_pythonpath(
     image_env: dict[str, str],
     task_pythonpath: str | None,
 ) -> None:
-    fake_mini = tmp_path / "mini"
-    fake_mini.write_text(FAKE_MINI)
-    fake_mini.chmod(0o755)
-
-    call = run_mini_swe_agent(monkeypatch, fake_mini, env=caller_env)
+    call = run_mini_swe_agent(monkeypatch, write_fake_mini(tmp_path), env=caller_env)
 
     # The sandbox applies the exec env on top of its own (image) environment.
     base = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    bash = shutil.which("bash")
+    assert bash is not None and call["cmd"][0] == "bash"
     result = subprocess.run(
-        call["cmd"],
+        [bash, *call["cmd"][1:]],
         env=base | image_env | call["env"],
         cwd=tmp_path,
         capture_output=True,
@@ -149,11 +163,9 @@ def test_unattended_mini_isolates_and_restores_pythonpath(
 
 
 def test_centaur_alias_isolates_and_restores_pythonpath(tmp_path: Path) -> None:
-    fake_mini = tmp_path / "mini"
-    fake_mini.write_text(FAKE_MINI)
-    fake_mini.chmod(0o755)
     bashrc = mini_module._centaur_bashrc(
-        mini_cmd=[str(fake_mini)], agent_env={"PYTHONPATH": "/caller/lib"}
+        mini_cmd=[str(write_fake_mini(tmp_path))],
+        agent_env={"PYTHONPATH": "/caller/lib"},
     )
     script = tmp_path / "run.sh"
     script.write_text(f"shopt -s expand_aliases\n{bashrc}\nmini\n")
@@ -167,7 +179,9 @@ def test_centaur_alias_isolates_and_restores_pythonpath(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "environ, expected",
     [
-        ({TASK_PYTHONPATH_ENV: "/opt/task", "PYTHONPATH": "/var/tmp"}, "/opt/task"),
+        # "=" plus the value when the task set PYTHONPATH, "" when it didn't.
+        ({TASK_PYTHONPATH_ENV: "=/opt/task", "PYTHONPATH": "/var/tmp"}, "/opt/task"),
+        ({TASK_PYTHONPATH_ENV: "=", "PYTHONPATH": "/var/tmp"}, ""),
         ({TASK_PYTHONPATH_ENV: "", "PYTHONPATH": "/var/tmp"}, None),
         ({"PYTHONPATH": "/somewhere"}, "/somewhere"),
     ],

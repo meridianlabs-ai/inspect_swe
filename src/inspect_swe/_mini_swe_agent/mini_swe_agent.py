@@ -302,11 +302,14 @@ def _mini_env_prefix() -> str:
     mini imports ResumableAgent and CentaurAgent from there. mini's own
     interpreter must not see the task's PYTHONPATH, which can hold
     incompatible versions of mini's dependencies. The task's value travels in
-    TASK_PYTHONPATH_ENV, and the agent module puts it back for the commands
-    the model runs.
+    TASK_PYTHONPATH_ENV ("=" plus the value, or "" if it was unset), and the
+    agent module puts it back for the commands the model runs. Bash's
+    command-scoped assignments need no `env` on the task's PATH.
     """
     agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
-    return f'env {TASK_PYTHONPATH_ENV}="${{PYTHONPATH-}}" PYTHONPATH={agent_dir}'
+    return (
+        f'{TASK_PYTHONPATH_ENV}="${{PYTHONPATH+=$PYTHONPATH}}" PYTHONPATH={agent_dir}'
+    )
 
 
 def _unattended_exec(
