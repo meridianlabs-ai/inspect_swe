@@ -1,46 +1,186 @@
-"""Unattended mini-swe-agent runs keep the sandbox's PYTHONPATH.
+"""mini-swe-agent runs keep the task's PYTHONPATH away from mini but give it to the model.
 
-mini imports ResumableAgent from the agent file's directory, so that
-directory goes on PYTHONPATH. The model's own commands inherit the same
-environment, so a PYTHONPATH from the caller's `env=` or the sandbox image
-has to survive.
+mini imports ResumableAgent (and, in centaur mode, CentaurAgent) from the
+agent file's directory, so mini's interpreter starts with only that directory
+on PYTHONPATH: the task's own path can hold incompatible versions of mini's
+dependencies. The model's commands inherit mini's environment, so the agent
+module puts the task's PYTHONPATH (from the image or the caller's `env=`) back.
 """
 
+import importlib
+import json
 import os
 import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
 
+import anyio
 import pytest
-from inspect_swe._mini_swe_agent.mini_swe_agent import _unattended_exec
-from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
+from inspect_ai.agent import AgentState
+from inspect_ai.model import ChatMessageUser
+from inspect_swe._mini_swe_agent import resumable_agent
+from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH, TASK_PYTHONPATH_ENV
+
+mini_module = importlib.import_module("inspect_swe._mini_swe_agent.mini_swe_agent")
+mini_setup = importlib.import_module("inspect_swe._mini_swe_agent.setup")
 
 AGENT_DIR = RESUMABLE_AGENT_PATH.rsplit("/", 1)[0]
-PRINT_PYTHONPATH = ["python3", "-c", "import os; print(os.environ['PYTHONPATH'])"]
+AGENT_MODULE_DIR = Path(resumable_agent.__file__).parent
+
+# Stands in for mini: records the PYTHONPATH its interpreter starts with, loads
+# the agent module the way mini's --agent-class does, then records what the
+# model's commands would inherit.
+FAKE_MINI = f"""#!{sys.executable}
+import json, os, sys
+started_with = os.environ.get("PYTHONPATH")
+sys.path.insert(0, {str(AGENT_MODULE_DIR)!r})
+import resumable_agent
+print(json.dumps({{"mini": started_with, "model": os.environ.get("PYTHONPATH")}}))
+"""
 
 
-def _pythonpath_seen(env: dict[str, str], sandbox_env: dict[str, str]) -> str:
-    # The sandbox's own environment (from its image) plus the exec env on top,
-    # as `docker exec --env` applies it.
-    cmd, run_env = _unattended_exec(PRINT_PYTHONPATH, env)
+class FakeResult:
+    success = True
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+class FakeSandbox:
+    def __init__(self) -> None:
+        self.exec_remote_calls: list[dict[str, Any]] = []
+
+    async def exec(self, cmd: list[str], **kwargs: Any) -> FakeResult:
+        return FakeResult()
+
+    async def write_file(self, path: str, contents: str) -> None:
+        pass
+
+    async def exec_remote(
+        self, cmd: list[str], options: Any, stream: bool
+    ) -> FakeResult:
+        self.exec_remote_calls.append({"cmd": cmd, "env": options.env})
+        return FakeResult()
+
+
+class FakeBridge:
+    port = 3001
+
+    def __init__(self, state: AgentState) -> None:
+        self.state = state
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.values.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        self.values[key] = value
+
+
+def run_mini_swe_agent(
+    monkeypatch: pytest.MonkeyPatch, fake_mini: Path, **kwargs: Any
+) -> dict[str, Any]:
+    """Run mini_swe_agent's execute() against fakes; return its exec_remote call."""
+    sbox = FakeSandbox()
+    store = FakeStore()
+
+    @asynccontextmanager
+    async def fake_bridge(state: AgentState, **_: Any) -> AsyncIterator[FakeBridge]:
+        yield FakeBridge(state)
+
+    async def fake_cwd(*_: Any) -> str:
+        return "/root"
+
+    async def fake_install(*_: Any, **__: Any) -> str:
+        return str(fake_mini)
+
+    monkeypatch.setattr(mini_module, "sandbox_env", lambda *_: sbox)
+    monkeypatch.setattr(mini_module, "sandbox_agent_bridge", fake_bridge)
+    monkeypatch.setattr(mini_module, "resolve_agent_cwd", fake_cwd)
+    monkeypatch.setattr(mini_module, "ensure_agent_wheel_installed", fake_install)
+    monkeypatch.setattr(mini_module, "store", lambda: store)
+    monkeypatch.setattr(mini_setup, "store", lambda: store)
+
+    agent = mini_module.mini_swe_agent(model="mockllm/model", **kwargs)
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content="hi")]))
+    (call,) = sbox.exec_remote_calls
+    return call
+
+
+@pytest.mark.parametrize(
+    "caller_env, image_env, task_pythonpath",
+    [
+        (None, {}, None),
+        (None, {"PYTHONPATH": "/opt/image"}, "/opt/image"),
+        ({"PYTHONPATH": "/opt/caller"}, {}, "/opt/caller"),
+    ],
+)
+def test_unattended_mini_isolates_and_restores_pythonpath(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caller_env: dict[str, str] | None,
+    image_env: dict[str, str],
+    task_pythonpath: str | None,
+) -> None:
+    fake_mini = tmp_path / "mini"
+    fake_mini.write_text(FAKE_MINI)
+    fake_mini.chmod(0o755)
+
+    call = run_mini_swe_agent(monkeypatch, fake_mini, env=caller_env)
+
+    # The sandbox applies the exec env on top of its own (image) environment.
     base = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     result = subprocess.run(
-        cmd,
-        env=base | sandbox_env | run_env,
+        call["cmd"],
+        env=base | image_env | call["env"],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         check=True,
     )
-    return result.stdout.strip()
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen == {"mini": AGENT_DIR, "model": task_pythonpath}
+
+
+def test_centaur_alias_isolates_and_restores_pythonpath(tmp_path: Path) -> None:
+    fake_mini = tmp_path / "mini"
+    fake_mini.write_text(FAKE_MINI)
+    fake_mini.chmod(0o755)
+    bashrc = mini_module._centaur_bashrc(
+        mini_cmd=[str(fake_mini)], agent_env={"PYTHONPATH": "/caller/lib"}
+    )
+    script = tmp_path / "run.sh"
+    script.write_text(f"shopt -s expand_aliases\n{bashrc}\nmini\n")
+    result = subprocess.run(
+        ["bash", "--norc", str(script)], capture_output=True, text=True, check=True
+    )
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen == {"mini": AGENT_DIR, "model": "/caller/lib"}
 
 
 @pytest.mark.parametrize(
-    "env, sandbox_env, expected",
+    "environ, expected",
     [
-        ({}, {}, AGENT_DIR),
-        ({}, {"PYTHONPATH": "/opt/image"}, f"{AGENT_DIR}:/opt/image"),
-        ({"PYTHONPATH": "/opt/caller"}, {}, f"{AGENT_DIR}:/opt/caller"),
+        ({TASK_PYTHONPATH_ENV: "/opt/task", "PYTHONPATH": "/var/tmp"}, "/opt/task"),
+        ({TASK_PYTHONPATH_ENV: "", "PYTHONPATH": "/var/tmp"}, None),
+        ({"PYTHONPATH": "/somewhere"}, "/somewhere"),
     ],
 )
-def test_unattended_mini_keeps_pythonpath(
-    env: dict[str, str], sandbox_env: dict[str, str], expected: str
+def test_agent_module_restores_task_pythonpath(
+    environ: dict[str, str], expected: str | None
 ) -> None:
-    assert _pythonpath_seen(env, sandbox_env) == expected
+    resumable_agent._restore_task_pythonpath(environ)
+    assert environ.get("PYTHONPATH") == expected
+    assert TASK_PYTHONPATH_ENV not in environ
+
+
+def test_agent_module_and_setup_agree_on_the_variable_name() -> None:
+    # resumable_agent.py runs in the sandbox without inspect_swe, so it
+    # repeats the name instead of importing it.
+    assert resumable_agent._TASK_PYTHONPATH_ENV == TASK_PYTHONPATH_ENV

@@ -34,6 +34,7 @@ from .._util.sandbox import resolve_agent_cwd
 from .._util.trace import trace
 from .setup import (
     RESUMABLE_AGENT_PATH,
+    TASK_PYTHONPATH_ENV,
     get_trajectory_path,
     install_resumable_agent,
     validate_version,
@@ -295,21 +296,23 @@ def mini_swe_agent(
     return agent_with(execute, name=name, description=description)
 
 
-def _agent_dir_on_pythonpath() -> str:
-    """Shell assignment that puts the agent file's directory on PYTHONPATH.
+def _mini_env_prefix() -> str:
+    """Shell prefix that starts mini with only the agent file's directory on PYTHONPATH.
 
-    mini imports ResumableAgent and CentaurAgent from there. It prepends to
-    whatever PYTHONPATH the shell has (from the image or the caller's `env`),
-    which the model's own commands inherit.
+    mini imports ResumableAgent and CentaurAgent from there. mini's own
+    interpreter must not see the task's PYTHONPATH, which can hold
+    incompatible versions of mini's dependencies. The task's value travels in
+    TASK_PYTHONPATH_ENV, and the agent module puts it back for the commands
+    the model runs.
     """
     agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
-    return f'PYTHONPATH={agent_dir}"${{PYTHONPATH:+:$PYTHONPATH}}"'
+    return f'env {TASK_PYTHONPATH_ENV}="${{PYTHONPATH-}}" PYTHONPATH={agent_dir}'
 
 
 def _unattended_exec(
     agent_cmd: list[str], env: dict[str, str]
 ) -> tuple[list[str], dict[str, str]]:
-    script = f'exec 0</dev/null; {_agent_dir_on_pythonpath()} "$@"'
+    script = f'exec 0</dev/null; {_mini_env_prefix()} "$@"'
     return ["bash", "-c", script, "bash"] + agent_cmd, env
 
 
@@ -331,6 +334,6 @@ async def _run_mini_swe_centaur(
 
 def _centaur_bashrc(mini_cmd: list[str], agent_env: dict[str, str]) -> str:
     agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
-    alias_cmd = f"{_agent_dir_on_pythonpath()} {shlex.join(mini_cmd)}"
+    alias_cmd = f"{_mini_env_prefix()} {shlex.join(mini_cmd)}"
     alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
     return "\n".join(agent_env_vars + ["", alias_cmd])
