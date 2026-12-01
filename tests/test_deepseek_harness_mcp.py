@@ -66,6 +66,18 @@ def test_http_server_with_any_credential_form_stays_on_the_host(
         ({"FOO": "ghp_0123456789abcdefghijABCDEFGHIJ"}, "env FOO"),
         ({"DATABASE_URL": "postgres://app:hunter2@db/app"}, "env DATABASE_URL"),
         ({"HEADERS": "Authorization: Bearer abc.def"}, "env HEADERS"),
+        # a URL whose query or fragment names a credential
+        (
+            {"MCP_SERVER_URL": "https://mcp.example.com/mcp?api_key=x"},
+            "env MCP_SERVER_URL",
+        ),
+        (
+            {"MCP_SERVER_URL": "https://mcp.example.com/mcp?a=1&token=x"},
+            "env MCP_SERVER_URL",
+        ),
+        ({"CALLBACK": "https://app.example.com/cb#access_token=x"}, "env CALLBACK"),
+        ({"CONFIG": '{"url": "https://mcp.example.com/mcp?apiKey=x"}'}, "env CONFIG"),
+        ({"EXTRA_ENV": "GITHUB_TOKEN=x"}, "env EXTRA_ENV"),
     ],
 )
 def test_env_that_looks_like_a_credential_is_named(
@@ -123,6 +135,8 @@ def test_ordinary_configuration_is_let_through() -> None:
             "PWD": "/workspace",
             "KEY_FILE": "/run/keys/server.pem",
             "LOG_LEVEL": "debug",
+            "DOCS_URL": "https://docs.example.com/search?q=mcp&page=2",
+            "JAVA_OPTS": "-Xmx512m -Dfile.encoding=UTF-8",
         },
     )
     assert stdio_credentials(server) == []

@@ -597,10 +597,54 @@ def test_stdio_settings_that_only_look_like_credentials_pass() -> None:
                 name="files",
                 command="files-mcp",
                 args=["--root", "/srv", "https://docs.example.com/mcp?project=acme"],
-                env={"PWD": "/srv", "MAX_TOKENS": "1000", "AUTHOR": "me"},
+                env={
+                    "PWD": "/srv",
+                    "MAX_TOKENS": "1000",
+                    "AUTHOR": "me",
+                    "DOCS_URL": "https://docs.example.com/search?q=mcp&page=2",
+                },
             )
         ]
     )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"https://mcp.example.com/mcp?api_key={PLAIN_SECRET}",
+        f"https://mcp.example.com/mcp?project=acme&access_token={PLAIN_SECRET}",
+        f"https://mcp.example.com/mcp?api%5Fkey={PLAIN_SECRET}",
+        f"https://app.example.com/callback#access_token={PLAIN_SECRET}",
+        f'{{"url": "https://mcp.example.com/mcp?api_key={PLAIN_SECRET}"}}',
+        f"https://a.example.com/mcp?region=eu,https://b.example.com/mcp?token={PLAIN_SECRET}",
+    ],
+    ids=[
+        "query",
+        "later-parameter",
+        "percent-encoded-name",
+        "fragment",
+        "url-in-json",
+        "second-url-of-a-list",
+    ],
+)
+def test_credentialed_url_in_stdio_env_never_reaches_the_sandbox(
+    run: Run, value: str
+) -> None:
+    """A URL with a token in its query is refused in `env`, as it is in `args`.
+
+    And refused at launch: no bridge is started, and nothing is written or
+    run in the sandbox.
+    """
+    server = MCPServerConfigStdio(
+        name="remote", command="mcp-remote", env={"MCP_SERVER_URL": value}
+    )
+    with pytest.raises(ValueError, match="does not pass credentials") as error:
+        run([ChatMessageUser(content=PROMPT)], mcp_servers=[server])
+    assert "(env MCP_SERVER_URL)" in str(error.value)
+    assert PLAIN_SECRET not in str(error.value)
+    assert run.bridges == []
+    assert run.sbox.written == {}
+    assert run.sbox.execs == [] and run.sbox.exec_remote_calls == []
 
 
 def test_mcp_server_names_must_be_unique_wherever_they_are_served(

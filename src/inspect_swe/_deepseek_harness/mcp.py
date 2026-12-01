@@ -23,7 +23,7 @@ import re
 from collections.abc import AsyncIterator, Sequence
 from fnmatch import fnmatch
 from typing import NamedTuple
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from inspect_ai.agent import BridgedToolsSpec
 from inspect_ai.tool import (
@@ -91,6 +91,10 @@ _CREDENTIAL_VALUE_RE = re.compile(
 
 _ASSIGNMENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
 
+# a parameter's name in a URL's query or fragment, wherever the URL sits in a
+# value (alone, in a JSON blob, one of a list)
+_URL_PARAMETER_RE = re.compile(r"[?&;#]([^=&;#?\s]+)=")
+
 
 class HostMCPServer(NamedTuple):
     """An MCP server connected from the Inspect host."""
@@ -150,7 +154,7 @@ def stdio_credentials(server: MCPServerConfigStdio) -> list[str]:
     found = [
         f"env {name}"
         for name, value in (server.env or {}).items()
-        if _names_credential(name) or _looks_like_credential(value)
+        if _names_credential(name) or _carries_credential(value)
     ]
     for argument in server.args:
         if argument.startswith("-"):
@@ -333,17 +337,14 @@ def _carries_credential(value: str) -> bool:
     assignment = _ASSIGNMENT_RE.fullmatch(value)
     if assignment is not None and _names_credential(assignment.group(1)):
         return True
-    return _url_query_names_credential(value)
+    return _url_names_credential(value)
 
 
-def _url_query_names_credential(value: str) -> bool:
-    """Whether a URL's query has a parameter named like a credential (`?api_key=`)."""
-    if "://" not in value or "?" not in value:
-        return False
-    try:
-        query = urlsplit(value.strip()).query
-    except ValueError:
+def _url_names_credential(value: str) -> bool:
+    """Whether a URL in a value has a parameter named like a credential (`?api_key=`)."""
+    if "://" not in value:
         return False
     return any(
-        _names_credential(name) for name, _ in parse_qsl(query, keep_blank_values=True)
+        _names_credential(unquote_plus(name))
+        for name in _URL_PARAMETER_RE.findall(value)
     )
