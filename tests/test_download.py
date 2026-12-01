@@ -15,6 +15,8 @@ from inspect_swe import (
 from inspect_swe._util.download import download_file
 from inspect_swe._util.sandbox import SandboxPlatform
 
+from tests.conftest import skip_if_github_rate_limited
+
 
 @pytest.mark.slow
 def test_claude_code_binary_download() -> None:
@@ -43,7 +45,11 @@ def test_codex_cli_binary_download() -> None:
     - Checksum verification passes (implicit - raises on failure)
     - Binary is cached locally
     """
-    download_agent_binary("codex_cli", "stable", "linux-x64")
+    try:
+        download_agent_binary("codex_cli", "stable", "linux-x64")
+    except httpx.HTTPStatusError as ex:
+        skip_if_github_rate_limited(str(ex))
+        raise
 
     cached = cached_agent_binaries("codex_cli")
     assert len(cached) >= 1
@@ -66,6 +72,26 @@ def test_opencode_download_routes_to_opencode_source() -> None:
     assert source.agent == "opencode"
     assert version == "1.14.30"
     assert platform == "linux-x64"
+
+
+def test_download_agent_binary_preserves_runtime_error_with_running_loop() -> None:
+    # an error raised by the download must reach the caller, not be replaced
+    # by a second attempt to run the already awaited coroutine
+    from inspect_swe._tools import download as download_tool
+    from inspect_swe._util import _async
+
+    async def fail(*args: object) -> object:
+        raise RuntimeError("inner failure")
+
+    # simulate a caller inside a running event loop without applying
+    # nest_asyncio to the rest of the test session
+    with (
+        patch.object(download_tool, "download_agent_binary_async", new=fail),
+        patch("asyncio.get_running_loop"),
+        patch.object(_async, "init_nest_asyncio"),
+    ):
+        with pytest.raises(RuntimeError, match="inner failure"):
+            download_agent_binary("opencode", "1.14.30", "linux-x64")
 
 
 def test_cached_agent_binaries_lists_opencode(tmp_path: Path) -> None:

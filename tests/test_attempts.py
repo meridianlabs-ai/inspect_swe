@@ -17,14 +17,14 @@ from tests.conftest import (
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_claude_code_attempts(sandbox: str) -> None:
-    check_attempts("claude_code", "anthropic/claude-sonnet-4-5", sandbox)
+    check_attempts("claude_code", "anthropic/claude-sonnet-5-5", sandbox)
 
 
 @skip_if_no_openai
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_codex_cli_attempts(sandbox: str) -> None:
-    check_attempts("codex_cli", "openai/gpt-5", sandbox)
+    check_attempts("codex_cli", "openai/gpt-6-luna", sandbox)
 
 
 @skip_if_no_google
@@ -38,14 +38,14 @@ def test_gemini_cli_attempts(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_mini_swe_attempts(sandbox: str) -> None:
-    check_attempts("mini_swe_agent", "openai/gpt-5-mini", sandbox)
+    check_attempts("mini_swe_agent", "openai/gpt-6-luna", sandbox)
 
 
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_opencode_attempts(sandbox: str) -> None:
-    check_attempts("opencode", "anthropic/claude-sonnet-4-5", sandbox)
+    check_attempts("opencode", "anthropic/claude-sonnet-5-5", sandbox)
 
 
 @skip_if_no_anthropic

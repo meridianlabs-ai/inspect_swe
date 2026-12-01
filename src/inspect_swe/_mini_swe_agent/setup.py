@@ -40,6 +40,9 @@ def validate_version(version: str) -> None:
 
 
 RESUMABLE_AGENT_PATH = "/var/tmp/resumable_agent.py"
+# Carries the task's PYTHONPATH past mini's own interpreter; resumable_agent.py
+# reads it under the same name.
+TASK_PYTHONPATH_ENV = "INSPECT_SWE_TASK_PYTHONPATH"
 _TRAJECTORY_STORE_KEY = "mini_swe_agent_trajectory_path"
 
 

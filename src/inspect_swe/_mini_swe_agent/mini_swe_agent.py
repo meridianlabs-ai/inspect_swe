@@ -34,6 +34,7 @@ from .._util.sandbox import resolve_agent_cwd
 from .._util.trace import trace
 from .setup import (
     RESUMABLE_AGENT_PATH,
+    TASK_PYTHONPATH_ENV,
     get_trajectory_path,
     install_resumable_agent,
     validate_version,
@@ -136,8 +137,7 @@ def mini_swe_agent(
         port = store().get(MODEL_PORT, 4000) + 1
         store().set(MODEL_PORT, port)
 
-        # ensure that openai doesn't use repsonses_api
-        bridge_model = _model_without_responses_api(model)
+        bridge_model = get_model(model)
         inspect_aliases: dict[str, str | Model] = {inspect_model: bridge_model}
 
         async with sandbox_agent_bridge(
@@ -170,6 +170,10 @@ def mini_swe_agent(
             agent_env = {
                 "MSWEA_CONFIGURED": "true",
                 "MSWEA_MODEL_NAME": f"{ModelName(bridge_model).api}/inspect",
+                # litellm prices calls from a bundled table (the sandbox usually
+                # can't fetch the live one), so a model newer than that table
+                # fails every call. Inspect tracks usage itself.
+                "MSWEA_COST_TRACKING": "ignore_errors",
                 "OPENAI_BASE_URL": f"http://localhost:{bridge.port}/v1",
                 "OPENAI_API_BASE": f"http://localhost:{bridge.port}/v1",
                 "OPENAI_API_KEY": "sk-none",
@@ -177,17 +181,24 @@ def mini_swe_agent(
                 "ANTHROPIC_API_KEY": "sk-none",
             } | (env or {})
 
+            # agent classes for --agent-class: ResumableAgent for unattended
+            # runs, CentaurAgent for the centaur mini command (it prints
+            # readable text in place of the bridge's encoded reasoning)
+            await install_resumable_agent(sbox)
+
             # centaur mode uses human_cli with custom instructions and bashrc
             if centaur:
                 await _run_mini_swe_centaur(
                     options=centaur,
-                    mini_cmd=[mini_binary],
+                    mini_cmd=[
+                        mini_binary,
+                        "--agent-class",
+                        "resumable_agent.CentaurAgent",
+                    ],
                     agent_env=agent_env,
                     state=state,
                 )
             else:
-                # install resumable agent to sandbox
-                await install_resumable_agent(sbox)
                 trajectory_path = get_trajectory_path()
 
                 # build prompt (incorporating system messages)
@@ -214,11 +225,6 @@ def mini_swe_agent(
                     trajectory_path,
                 ]
 
-                # env for mini CLI (adds PYTHONPATH for resumable agent import)
-                mini_env = agent_env | {
-                    "PYTHONPATH": posixpath.dirname(RESUMABLE_AGENT_PATH)
-                }
-
                 # execute the agent
                 debug_output: list[str] = []
                 agent_prompt = prompt
@@ -226,14 +232,12 @@ def mini_swe_agent(
 
                 while True:
                     is_resume = has_assistant_response or attempt_count > 0
-                    run_env = mini_env | {
+                    run_env = agent_env | {
                         "MSWEA_RESUME": "true" if is_resume else "false"
                     }
-                    agent_cmd = cmd + ["--task", agent_prompt]
 
                     result = await sbox.exec_remote(
-                        cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
-                        + agent_cmd,
+                        cmd=_unattended_cmd(cmd + ["--task", agent_prompt]),
                         options=ExecRemoteAwaitableOptions(
                             cwd=agent_cwd,
                             env=run_env,
@@ -291,6 +295,27 @@ def mini_swe_agent(
     return agent_with(execute, name=name, description=description)
 
 
+def _mini_env_prefix() -> str:
+    """Shell prefix that starts mini with only the agent file's directory on PYTHONPATH.
+
+    mini imports ResumableAgent and CentaurAgent from there. mini's own
+    interpreter must not see the task's PYTHONPATH, which can hold
+    incompatible versions of mini's dependencies. The task's value travels in
+    TASK_PYTHONPATH_ENV ("=" plus the value, or "" if it was unset), and the
+    agent module puts it back for the commands the model runs. Bash's
+    command-scoped assignments need no `env` on the task's PATH.
+    """
+    agent_dir = shlex.quote(posixpath.dirname(RESUMABLE_AGENT_PATH))
+    return (
+        f'{TASK_PYTHONPATH_ENV}="${{PYTHONPATH+=$PYTHONPATH}}" PYTHONPATH={agent_dir}'
+    )
+
+
+def _unattended_cmd(agent_cmd: list[str]) -> list[str]:
+    script = f'exec 0</dev/null; {_mini_env_prefix()} "$@"'
+    return ["bash", "-c", script, "bash"] + agent_cmd
+
+
 async def _run_mini_swe_centaur(
     options: CentaurOptions,
     mini_cmd: list[str],
@@ -301,26 +326,14 @@ async def _run_mini_swe_centaur(
         "mini-swe-agent:\n\n - You may use mini-swe-agent via the 'mini' command."
     )
 
-    # build .bashrc content
-    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
-    alias_cmd = shlex.join(mini_cmd)
-    alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
-    bashrc = "\n".join(agent_env_vars + ["", alias_cmd])
-
     # run the human cli
-    await run_centaur(options, instructions, bashrc, state)
+    await run_centaur(
+        options, instructions, _centaur_bashrc(mini_cmd, agent_env), state
+    )
 
 
-def _model_without_responses_api(model: str | Model | None) -> Model:
-    model = get_model(model)
-    name = ModelName(model)
-    if name.api == "openai":
-        return get_model(
-            model=str(name),
-            config=model.config,
-            base_url=model.api.base_url,
-            memoize=False,
-            **(model.model_args | {"responses_api": False}),
-        )
-    else:
-        return model
+def _centaur_bashrc(mini_cmd: list[str], agent_env: dict[str, str]) -> str:
+    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in agent_env.items()]
+    alias_cmd = f"{_mini_env_prefix()} {shlex.join(mini_cmd)}"
+    alias_cmd = "alias mini='" + alias_cmd.replace("'", "'\\''") + "'"
+    return "\n".join(agent_env_vars + ["", alias_cmd])

@@ -57,7 +57,7 @@ dev = [
     "pytest-dotenv",
     "types-PyYAML",
     "IPython",
-    "inspect-evals",
+    "inspect-harbor>=1.0.0; python_version >= '3.12'",
     "inspect_k8s_sandbox",
     "mini-swe-agent",
 ]
@@ -83,6 +83,7 @@ exclude-newer = "7 days"
 anthropic = "6 hours"
 google-genai = "6 hours"
 inspect-ai = false
+inspect-harbor = false
 openai = "6 hours"
 
 [tool.hatch.build]
@@ -139,9 +140,8 @@ python_executable = ".venv/bin/python"
 module = ["google.antigravity.*"]
 ignore_missing_imports = true
 
-# inspect_cyber is only used by examples/ (guarded by a try/except with install
-# instructions) and is not a project dependency; tell mypy not to require types
-# for it when checking examples on the host.
+# inspect-harbor needs Python 3.12+, so the 3.11 dev install lacks it and its
+# imports in tests (skipped there) can't resolve.
 [[tool.mypy.overrides]]
-module = ["inspect_cyber.*"]
+module = ["inspect_harbor", "inspect_harbor.*"]
 ignore_missing_imports = true

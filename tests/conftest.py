@@ -56,6 +56,12 @@ def pytest_configure(config: pytest.Config) -> None:
     global _HOME_ISOLATION_ROOT
     _HOME_ISOLATION_ROOT = Path(tempfile.mkdtemp(prefix="inspect-swe-test-home-"))
     os.environ["MSWEA_GLOBAL_CONFIG_DIR"] = str(_HOME_ISOLATION_ROOT / "mini-swe-agent")
+    # inspect_harbor (test_terminal_bench) caches task downloads under ~/.cache and
+    # posts a download count to the Harbor hub unless told otherwise.
+    os.environ["INSPECT_HARBOR_CACHE_DIR"] = str(
+        _HOME_ISOLATION_ROOT / "inspect-harbor"
+    )
+    os.environ["INSPECT_HARBOR_NO_TELEMETRY"] = "1"
 
     config.addinivalue_line("markers", "slow: mark test as slow to run")
     config.addinivalue_line("markers", "api: mark test as requiring API access")
@@ -282,12 +288,12 @@ def run_example(
     if assert_completed:
         for log in logs:
             for sample in assert_eval_completed(log):
-                _assert_agent_turn(sample)
+                assert_agent_turn(sample)
 
     return logs
 
 
-def _assert_agent_turn(sample: EvalSample) -> None:
+def assert_agent_turn(sample: EvalSample) -> None:
     """Fail loudly if the agent never answered.
 
     Every example is an agent turn -- the solver is the CLI agent itself, or
@@ -338,6 +344,18 @@ def assert_eval_completed(log: EvalLog) -> list[EvalSample]:
             f"sample errored: {sample.error.message}\n{sample.error.traceback}"
         )
     return log.samples
+
+
+# inspect_swe asks api.github.com for Codex and OpenCode releases, with a token
+# only if GITHUB_TOKEN or GH_TOKEN is set; unauthenticated calls are limited to
+# 60 per hour per IP, which a shared runner can use up
+_GITHUB_RATE_LIMIT = "'403 rate limit exceeded' for url 'https://api.github.com/"
+
+
+def skip_if_github_rate_limited(message: str | None) -> None:
+    """Skip the test if `message` (an error message) is a GitHub API rate limit."""
+    if message and _GITHUB_RATE_LIMIT in message:
+        pytest.skip(f"GitHub API rate limit: {message}")
 
 
 # --- Wheels cache utilities ---

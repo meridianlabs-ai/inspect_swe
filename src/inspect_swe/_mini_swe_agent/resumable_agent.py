@@ -1,7 +1,10 @@
-"""ResumableAgent for mini-swe-agent v2 multi-turn support.
+"""Agent classes inspect_swe loads into mini-swe-agent v2.
 
-Written to sandbox at /var/tmp/resumable_agent.py and loaded via:
-    mini --agent-class resumable_agent.ResumableAgent
+Written to sandbox at /var/tmp/resumable_agent.py and loaded via
+`mini --agent-class resumable_agent.<class>`:
+
+- ResumableAgent: unattended runs, with multi-turn resume.
+- CentaurAgent: the `mini` command in centaur mode.
 
 Env vars:
     MSWEA_RESUME: "true" to resume from prior trajectory
@@ -9,12 +12,39 @@ Env vars:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from typing import Any
 
+from minisweagent.agents import interactive
 from minisweagent.agents.default import DefaultAgent
+from minisweagent.agents.interactive import InteractiveAgent
 from minisweagent.exceptions import InterruptAgentFlow
+
+# inspect_swe starts mini with only this file's directory on PYTHONPATH, so
+# the task's own path can't shadow mini's dependencies, and passes the task's
+# value here. Restore it for the commands the model runs, which inherit
+# os.environ. The value is "=" plus the task's PYTHONPATH, or "" if the task
+# had none. Must match TASK_PYTHONPATH_ENV in setup.py.
+_TASK_PYTHONPATH_ENV = "INSPECT_SWE_TASK_PYTHONPATH"
+
+
+def _restore_task_pythonpath(environ: MutableMapping[str, str]) -> None:
+    if _TASK_PYTHONPATH_ENV not in environ:
+        return
+    task_pythonpath = environ.pop(_TASK_PYTHONPATH_ENV)
+    if task_pythonpath.startswith("="):
+        environ["PYTHONPATH"] = task_pythonpath[1:]
+    else:
+        environ.pop("PYTHONPATH", None)
+
+
+_restore_task_pythonpath(os.environ)
+
 
 # Trajectory format version used by mini-swe-agent v2.x
 # https://mini-swe-agent.com/latest/usage/output_files/#trajectory-files-trajjson
@@ -138,3 +168,160 @@ class ResumableAgent(DefaultAgent):
                 break
 
         return self.messages[-1].get("extra", {}) if self.messages else {}
+
+
+# The bridge encodes reasoning as a <think> block (see inspect_ai's
+# reasoning_to_think_tag) and provider state as a base64 content-internal
+# marker, which it writes with two pairs of angle brackets. inspect_ai's
+# decoder also accepts one pair, so this does too.
+_THINK_TAG = re.compile(r"<think([^>]*)>|</think>")
+_SUMMARY = re.compile(r"<summary>(.*)</summary>\n?", re.DOTALL)
+_LEADING_SUMMARY = re.compile(r"\s*<summary>(.*?)</summary>\n?", re.DOTALL)
+# A redacted block is exactly: tag, optional summary, base64 blob, closing tag.
+# Matching that shape keeps a summary that quotes a lone <think> or </think>
+# from exposing the blob.
+_REDACTED_THINK = re.compile(
+    r'<think[^>]*redacted="true"[^>]*>\n'
+    r"(?:<summary>(.*?)</summary>\n)?"
+    r"[A-Za-z0-9+/=_-]*\n</think>",
+    re.DOTALL,
+)
+_CONTENT_INTERNAL = re.compile(
+    r"<?<content-internal>([A-Za-z0-9+/=]*)</content-internal>>?"
+)
+
+
+def _readable_think(attributes: str, inner: str) -> str:
+    if 'redacted="true"' in attributes:
+        # The rest of a redacted block is the encrypted reasoning.
+        summary = _SUMMARY.search(inner)
+        return summary.group(1).strip() if summary else ""
+    # reasoning_to_think_tag puts the summary first; the reasoning after it
+    # may mention the tag itself. Show the reasoning, or the summary if the
+    # block has nothing else.
+    leading = _LEADING_SUMMARY.match(inner)
+    body = inner[leading.end() :] if leading else inner
+    if body.strip() or not leading:
+        return body.strip()
+    return leading.group(1).strip()
+
+
+def _replace_think_blocks(text: str) -> tuple[str, int]:
+    # Summary text is not escaped and can quote <think> tags, so match the
+    # outer block by nesting depth, as inspect_ai's own parser does.
+    parts: list[str] = []
+    count = depth = cursor = block_start = inner_start = 0
+    attributes = ""
+    for match in _THINK_TAG.finditer(text):
+        if match.group(0).startswith("<think"):
+            if depth == 0:
+                block_start, inner_start = match.start(), match.end()
+                attributes = match.group(1)
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                parts.append(text[cursor:block_start])
+                parts.append(
+                    _readable_think(attributes, text[inner_start : match.start()])
+                )
+                cursor = match.end()
+                count += 1
+    # Text after the last closed block, including any unclosed one, as is.
+    parts.append(text[cursor:])
+    return "".join(parts), count
+
+
+# inspect_ai's decode_internal treats deeper JSON as literal text.
+_MAX_INTERNAL_DEPTH = 100
+
+
+def _nested_deeper_than(value: Any, limit: int) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict | list):
+            if depth > limit:
+                return True
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _hide_marker(match: re.Match[str]) -> str:
+    # Hide only what inspect_ai would decode as state: base64 JSON within its
+    # depth limit. Anything else is literal text.
+    try:
+        decoded = json.loads(base64.b64decode(match.group(1), validate=True))
+    except (ValueError, RecursionError):
+        return match.group(0)
+    if _nested_deeper_than(decoded, _MAX_INTERNAL_DEPTH):
+        return match.group(0)
+    return ""
+
+
+def _clean_outside_redacted(text: str) -> tuple[str, bool]:
+    shown, think_count = _replace_think_blocks(text)
+    without_markers = _CONTENT_INTERNAL.sub(_hide_marker, shown)
+    return without_markers, think_count > 0 or without_markers != shown
+
+
+def readable_content(text: str) -> str:
+    """Assistant text for a human to read, without the bridge's encoded state."""
+    # Summaries pulled out of redacted blocks are shown as written; only the
+    # text between those blocks is parsed further.
+    parts: list[str] = []
+    changed = False
+    cursor = 0
+    for match in _REDACTED_THINK.finditer(text):
+        segment, _ = _clean_outside_redacted(text[cursor : match.start()])
+        parts += [segment, (match.group(1) or "").strip()]
+        changed = True
+        cursor = match.end()
+    segment, tail_changed = _clean_outside_redacted(text[cursor:])
+    parts.append(segment)
+    if not changed and not tail_changed:
+        return text
+    return "".join(parts).strip()
+
+
+def _readable_message(message: dict[str, Any]) -> dict[str, Any]:
+    # Only assistant prose carries the bridge's encoding. Commands and tool
+    # output print exactly, since the human approves what they see. A
+    # text-based model class puts its commands in the content itself, so
+    # those messages print unchanged.
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, str):
+        return message
+    if message.get("extra", {}).get("actions") and not message.get("tool_calls"):
+        return message
+    return {**message, "content": readable_content(content)}
+
+
+@contextmanager
+def _readable_display() -> Iterator[None]:
+    # InteractiveAgent.add_messages prints get_content_string(msg), looked up
+    # in its module at call time; swap it only while printing.
+    namespace = vars(interactive)
+    if "get_content_string" not in namespace:
+        # A mini release that prints differently: show its output unchanged.
+        yield
+        return
+    original = namespace["get_content_string"]
+    namespace["get_content_string"] = lambda msg: original(_readable_message(msg))
+    try:
+        yield
+    finally:
+        namespace["get_content_string"] = original
+
+
+class CentaurAgent(InteractiveAgent):
+    """InteractiveAgent that prints readable text and stores messages unchanged.
+
+    Stored messages keep the encoded reasoning, which the bridge needs to send
+    the reasoning back to the model on the next call.
+    """
+
+    def add_messages(self, *messages: dict[str, Any]) -> list[dict[str, Any]]:
+        with _readable_display():
+            return super().add_messages(*messages)

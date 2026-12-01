@@ -162,7 +162,7 @@ def verify_exclude_newer_package(
                 f'dated entry {package} = "{cooldown}" is in the future or stale'
             )
     # Every in-house runtime dependency skips the cooldown. Dev-only test
-    # tools (inspect-evals, inspect_k8s_sandbox) keep the 7 days.
+    # tools may keep the 7 days (inspect_k8s_sandbox does).
     missing = sorted(
         package
         for package in runtime

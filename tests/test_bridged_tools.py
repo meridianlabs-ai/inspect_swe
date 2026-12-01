@@ -4,6 +4,7 @@ import pytest
 from inspect_ai import Task, eval
 from inspect_ai.agent import BridgedToolsSpec
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ToolEvent
 from inspect_ai.log import EvalLog
 from inspect_ai.model import (
     ChatMessage,
@@ -17,6 +18,7 @@ from inspect_swe import codex_cli
 
 from tests.conftest import (
     run_example,
+    skip_if_github_rate_limited,
     skip_if_no_anthropic,
     skip_if_no_docker,
     skip_if_no_google,
@@ -28,14 +30,14 @@ from tests.conftest import (
 @skip_if_no_docker
 def test_claude_code_bridged_tools() -> None:
     check_bridged_tools(
-        "claude_code", "anthropic/claude-sonnet-4-5", "mcp__secrets__secret_lookup"
+        "claude_code", "anthropic/claude-sonnet-5-5", "mcp__secrets__secret_lookup"
     )
 
 
 @skip_if_no_openai
 @skip_if_no_docker
 def test_codex_cli_bridged_tools() -> None:
-    check_bridged_tools("codex_cli", "openai/gpt-5", "secret_lookup")
+    check_bridged_tools("codex_cli", "openai/gpt-5.2", "secret_lookup")
 
 
 @tool
@@ -103,6 +105,7 @@ def _run_codex_code_mode(
         sandbox="docker",
     )
     log = eval(task, model="mockllm/model", limit=1, time_limit=300)[0]
+    skip_if_github_rate_limited(log.error.message if log.error else None)
     return log, capture
 
 
@@ -153,7 +156,7 @@ def test_deepseek_harness_bridged_tools() -> None:
 @skip_if_no_docker
 def test_kimi_code_bridged_tools() -> None:
     check_bridged_tools(
-        "kimi_code", "anthropic/claude-sonnet-4-5", "mcp__secrets__secret_lookup"
+        "kimi_code", "anthropic/claude-sonnet-5-5", "mcp__secrets__secret_lookup"
     )
 
 
@@ -161,7 +164,7 @@ def test_kimi_code_bridged_tools() -> None:
 @skip_if_no_docker
 def test_opencode_bridged_tools() -> None:
     check_bridged_tools(
-        "opencode", "anthropic/claude-sonnet-4-5", "secrets_secret_lookup"
+        "opencode", "anthropic/claude-sonnet-5-5", "secrets_secret_lookup"
     )
 
 
@@ -194,4 +197,18 @@ def check_bridged_tools(
     assert secret_lookup_call is not None, (
         f"Expected {expected_tool_name} tool call, "
         f"found: {[tc.function for tc in tool_calls]}"
+    )
+
+    # A model can guess the call name from the prompt even when the agent never
+    # offered the tool, so also check the host tool ran and returned the secret.
+    tool_events = [
+        e
+        for e in log.samples[0].events
+        if isinstance(e, ToolEvent) and e.function == "secret_lookup"
+    ]
+    assert any(
+        e.error is None and e.result == "ALPHA-SECRET-12345" for e in tool_events
+    ), (
+        "secret_lookup did not return the secret: "
+        f"{[(e.result, e.error) for e in tool_events]}"
     )
