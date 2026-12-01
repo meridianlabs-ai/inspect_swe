@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.4](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.3...0.3.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* codex_cli falls back to an outdated Codex model list when the catalog can't be fetched ([#285](https://github.com/meridianlabs-ai/inspect_swe/issues/285)) ([cbf494a](https://github.com/meridianlabs-ai/inspect_swe/commit/cbf494a16eb6edaffa77d274d95081673f2ba06b))
+* codex_cli writes a broken config.toml for MCP server names with dots, slashes or spaces ([#280](https://github.com/meridianlabs-ai/inspect_swe/issues/280)) ([9412aba](https://github.com/meridianlabs-ai/inspect_swe/commit/9412aba65f8f5442c676656018cd85f140f0f96a))
+* gemini_cli downloads Gemini CLI for version "auto" and "sandbox" even when the sandbox already has it ([#274](https://github.com/meridianlabs-ai/inspect_swe/issues/274)) ([de88e43](https://github.com/meridianlabs-ai/inspect_swe/commit/de88e43f53d5237e3675c33471eef83389fec5a1))
+* interactive_codex_cli writes array, boolean and number config_overrides as strings ([#281](https://github.com/meridianlabs-ai/inspect_swe/issues/281)) ([05a254d](https://github.com/meridianlabs-ai/inspect_swe/commit/05a254d0927f37750f80eaa58a4a13a5560b3345))
+* mini_swe_agent drops the sandbox's PYTHONPATH from the model's commands ([#292](https://github.com/meridianlabs-ai/inspect_swe/issues/292)) ([9a931f4](https://github.com/meridianlabs-ai/inspect_swe/commit/9a931f4be3aa53d537f0673e85a304f1385421c3))
+* mini_swe_agent fails on gpt-6 models with a reasoning_effort 400 ([#286](https://github.com/meridianlabs-ai/inspect_swe/issues/286)) ([d04d0c7](https://github.com/meridianlabs-ai/inspect_swe/commit/d04d0c7adc72b59007abd7bb8dba35def4869136))
+
 ## [0.3.3](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.2...0.3.3) (2026-11-26)
 
 
