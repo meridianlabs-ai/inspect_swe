@@ -9,12 +9,9 @@ but the human in centaur mode should only see readable text.
 
 import base64
 import json
-import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_swe._mini_swe_agent.mini_swe_agent import _centaur_bashrc
 from inspect_swe._mini_swe_agent.resumable_agent import CentaurAgent, readable_content
 from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
 from minisweagent.agents import interactive
@@ -148,23 +145,6 @@ def test_centaur_agent_prints_tool_output_exactly() -> None:
     with interactive.console.capture() as capture:
         agent.add_messages({"role": "user", "content": output})
     assert output in capture.get()
-
-
-def test_centaur_alias_keeps_existing_pythonpath(tmp_path: Path) -> None:
-    bashrc = _centaur_bashrc(
-        mini_cmd=[
-            "python3",
-            "-c",
-            "import os; print(os.environ['PYTHONPATH'])",
-        ],
-        agent_env={"PYTHONPATH": "/caller/lib"},
-    )
-    script = tmp_path / "run.sh"
-    script.write_text(f"shopt -s expand_aliases\n{bashrc}\nmini\n")
-    result = subprocess.run(
-        ["bash", "--norc", str(script)], capture_output=True, text=True, check=True
-    )
-    assert result.stdout.strip() == f"{RESUMABLE_AGENT_DIR}:/caller/lib"
 
 
 def test_readable_content_unbalanced_tags_in_summary_keep_blob_hidden() -> None:

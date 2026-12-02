@@ -16,7 +16,7 @@ import base64
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -24,6 +24,27 @@ from minisweagent.agents import interactive
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.agents.interactive import InteractiveAgent
 from minisweagent.exceptions import InterruptAgentFlow
+
+# inspect_swe starts mini with only this file's directory on PYTHONPATH, so
+# the task's own path can't shadow mini's dependencies, and passes the task's
+# value here. Restore it for the commands the model runs, which inherit
+# os.environ. The value is "=" plus the task's PYTHONPATH, or "" if the task
+# had none. Must match TASK_PYTHONPATH_ENV in setup.py.
+_TASK_PYTHONPATH_ENV = "INSPECT_SWE_TASK_PYTHONPATH"
+
+
+def _restore_task_pythonpath(environ: MutableMapping[str, str]) -> None:
+    if _TASK_PYTHONPATH_ENV not in environ:
+        return
+    task_pythonpath = environ.pop(_TASK_PYTHONPATH_ENV)
+    if task_pythonpath.startswith("="):
+        environ["PYTHONPATH"] = task_pythonpath[1:]
+    else:
+        environ.pop("PYTHONPATH", None)
+
+
+_restore_task_pythonpath(os.environ)
+
 
 # Trajectory format version used by mini-swe-agent v2.x
 # https://mini-swe-agent.com/latest/usage/output_files/#trajectory-files-trajjson
