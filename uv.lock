@@ -1395,7 +1395,7 @@ wheels = [
 
 [[package]]
 name = "inspect-ai"
-version = "0.3.292"
+version = "0.3.294"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1439,9 +1439,9 @@ dependencies = [
     { name = "zipp" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6e/b8/c6aa885727a59b81cb622a5decab2dd8f322c36637cc247b93cc80e93700/inspect_ai-0.3.292.tar.gz", hash = "sha256:7018003b842dfc15dff0fad5c0da1a5423575e016e3270aa307921ca559de25d", size = 8038052, upload-time = "2026-11-23T17:59:47.057Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/09/a9/b01e6aeb019c2e7960d7a8de041673dc0cc23d5b7cb686eeae5d6d929c19/inspect_ai-0.3.294.tar.gz", hash = "sha256:454e07c82eeccbad26012c6e76bd11f0f88556825afb3bc3a8b5393204c9dfaf", size = 8053420, upload-time = "2026-12-01T23:04:19.811Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/6c/90ce10511dc40dfa997cfd90b0443a7d6b19f710fab0cfaf23773bc0309e/inspect_ai-0.3.292-py3-none-any.whl", hash = "sha256:65f33bf73612367a547c87ae5b96f81318e72dd9efdcd92c8e0e95aa3525e2d7", size = 35899179, upload-time = "2026-11-23T17:59:44.273Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/40/7ec4c8d25ca5d73f18f537dac7dfb3adbe6d5ea31d283378df80cb1cd1dc/inspect_ai-0.3.294-py3-none-any.whl", hash = "sha256:bb9793ffd1677d1dd929cba37b43b5143a02800ec380f15ced6fa26db842d592", size = 35993988, upload-time = "2026-12-01T23:04:16.215Z" },
 ]
 
 [[package]]
@@ -1526,7 +1526,7 @@ requires-dist = [
     { name = "google-genai", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
     { name = "httpx" },
-    { name = "inspect-ai", specifier = ">=0.3.291" },
+    { name = "inspect-ai", specifier = ">=0.3.293" },
     { name = "inspect-harbor", marker = "python_full_version >= '3.12' and extra == 'dev'", specifier = ">=1.0.0" },
     { name = "inspect-k8s-sandbox", marker = "extra == 'dev'" },
     { name = "ipython", marker = "extra == 'dev'" },
