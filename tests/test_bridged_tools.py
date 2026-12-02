@@ -148,7 +148,7 @@ def test_gemini_cli_bridged_tools() -> None:
 @skip_if_no_docker
 def test_deepseek_harness_bridged_tools() -> None:
     check_bridged_tools(
-        "deepseek_harness", "anthropic/claude-sonnet-4-5", "mcp__secrets__secret_lookup"
+        "deepseek_harness", "anthropic/claude-sonnet-5-5", "mcp__secrets__secret_lookup"
     )
 
 

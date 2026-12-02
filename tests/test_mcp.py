@@ -42,7 +42,7 @@ def test_opencode_mcp() -> None:
 def test_deepseek_harness_mcp() -> None:
     check_mcp(
         "deepseek_harness",
-        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-sonnet-5-5",
         "mcp__memory__create_entities",
     )
 

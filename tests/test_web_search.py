@@ -50,7 +50,7 @@ def test_codex_cli_web_search(sandbox: str) -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_deepseek_harness_web_search(sandbox: str) -> None:
     log = run_example(
-        "web_search", "deepseek_harness", "anthropic/claude-sonnet-4-5", sandbox=sandbox
+        "web_search", "deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox=sandbox
     )[0]
     assert log.samples
     assistant_messages = [
