@@ -31,7 +31,7 @@ def test_codex_cli_system_explorer(sandbox: str) -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_deepseek_harness_system_explorer(sandbox: str) -> None:
     check_system_explorer_example(
-        "deepseek_harness", "anthropic/claude-sonnet-4-5", sandbox
+        "deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox
     )
 
 

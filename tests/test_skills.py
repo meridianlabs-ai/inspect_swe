@@ -39,7 +39,7 @@ def test_opencode_skills() -> None:
 @skip_if_no_anthropic
 @skip_if_no_docker
 def test_deepseek_harness_skills() -> None:
-    check_skills("deepseek_harness", "anthropic/claude-sonnet-4-5")
+    check_skills("deepseek_harness", "anthropic/claude-sonnet-5-5")
 
 
 def check_skills(

@@ -52,7 +52,7 @@ def test_opencode_attempts(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_deepseek_harness_attempts(sandbox: str) -> None:
-    check_attempts("deepseek_harness", "anthropic/claude-sonnet-4-5", sandbox)
+    check_attempts("deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox)
 
 
 def check_attempts(

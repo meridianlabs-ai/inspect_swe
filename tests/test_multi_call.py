@@ -122,14 +122,14 @@ def test_opencode_multi_call(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_deepseek_harness_multi_call(sandbox: str) -> None:
-    check_multi_call("deepseek_harness", "anthropic/claude-sonnet-4-5", sandbox)
+    check_multi_call("deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox)
 
 
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_deepseek_harness_resumed_turns_are_consistent(sandbox: str) -> None:
-    check_deepseek_harness_resumed_turns("anthropic/claude-sonnet-4-5", sandbox)
+    check_deepseek_harness_resumed_turns("anthropic/claude-sonnet-5-5", sandbox)
 
 
 def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
