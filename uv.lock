@@ -1526,7 +1526,7 @@ requires-dist = [
     { name = "google-genai", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
     { name = "httpx" },
-    { name = "inspect-ai", specifier = ">=0.3.291" },
+    { name = "inspect-ai", specifier = ">=0.3.293" },
     { name = "inspect-harbor", marker = "python_full_version >= '3.12' and extra == 'dev'", specifier = ">=1.0.0" },
     { name = "inspect-k8s-sandbox", marker = "extra == 'dev'" },
     { name = "ipython", marker = "extra == 'dev'" },
