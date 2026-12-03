@@ -43,6 +43,7 @@ from inspect_swe import (
     kimi_code,
     mini_swe_agent,
     opencode,
+    pi,
 )
 from inspect_swe._claude_code import claude_code as claude_code_module
 from inspect_swe._codex_cli import codex_cli as codex_cli_module
@@ -401,6 +402,7 @@ async def test_readiness_probe_connects_as_the_member() -> None:
         (deepseek_harness, "deepseek_harness()"),
         (mini_swe_agent, "mini_swe_agent()"),
         (antigravity, "antigravity()"),
+        (pi, "pi()"),
     ],
 )
 async def test_other_agents_raise_inside_a_scope(make_agent: Any, name: str) -> None:

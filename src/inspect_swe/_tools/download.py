@@ -7,6 +7,7 @@ from .._codex_cli.agentbinary import codex_cli_binary_source
 from .._deepseek_harness.agentbinary import deepseek_harness_binary_source
 from .._kimi_code.agentbinary import kimi_code_binary_source
 from .._opencode.agentbinary import opencode_binary_source
+from .._pi.agentbinary import pi_binary_source
 from .._util._async import run_coroutine
 from .._util.agentbinary import (
     AgentBinarySource,
@@ -20,7 +21,7 @@ class AgentBinary(NamedTuple):
     """Agent binary."""
 
     agent: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode"
+        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode", "pi"
     ]
     """Agent type."""
 
@@ -58,7 +59,7 @@ class AgentBinaries(list[AgentBinary]):
 
 def download_agent_binary(
     binary: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode"
+        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode", "pi"
     ],
     version: Literal["stable", "latest"] | str,
     platform: SandboxPlatform,
@@ -81,7 +82,7 @@ def download_agent_binary(
 
 def cached_agent_binaries(
     binary: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode"
+        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode", "pi"
     ]
     | None = None,
     quiet: bool = False,
@@ -103,6 +104,7 @@ def cached_agent_binaries(
             + cached_agent_binaries("deepseek_harness")
             + cached_agent_binaries("kimi_code")
             + cached_agent_binaries("opencode")
+            + cached_agent_binaries("pi")
         )
 
     source = _agent_binary_source(binary)
@@ -152,7 +154,7 @@ def cached_agent_binaries(
 
 def resolve_agent_version(
     agent: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode"
+        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode", "pi"
     ],
     version: Literal["stable", "latest"] | str,
     platform: SandboxPlatform = "linux-x64",
@@ -184,7 +186,7 @@ def resolve_agent_version(
 
 def _agent_binary_source(
     binary: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode"
+        "claude_code", "codex_cli", "deepseek_harness", "kimi_code", "opencode", "pi"
     ],
 ) -> AgentBinarySource:
     match binary:
@@ -198,9 +200,11 @@ def _agent_binary_source(
             return kimi_code_binary_source()
         case "opencode":
             return opencode_binary_source()
+        case "pi":
+            return pi_binary_source()
         case _:
             raise ValueError(
                 f"Unsupported agent binary type: {binary} "
                 "(expected one of claude_code, codex_cli, deepseek_harness, kimi_code, "
-                "opencode)"
+                "opencode, pi)"
             )

@@ -13,6 +13,7 @@ from inspect_swe import (
     gemini_cli,
     mini_swe_agent,
     opencode,
+    pi,
 )
 
 
@@ -25,6 +26,7 @@ def multi_call_solver(
         "gemini_cli",
         "mini_swe_agent",
         "opencode",
+        "pi",
     ],
 ) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -43,6 +45,8 @@ def multi_call_solver(
                 agent = mini_swe_agent(system_prompt=system_prompt)
             case "opencode":
                 agent = opencode(system_prompt=system_prompt)
+            case "pi":
+                agent = pi(system_prompt=system_prompt)
 
         # first run
         agent_state = await run(agent, state.messages)
@@ -76,6 +80,7 @@ def multi_call(
         "gemini_cli",
         "mini_swe_agent",
         "opencode",
+        "pi",
     ] = "claude_code",
     sandbox: SandboxEnvironmentType | None = "docker",
 ) -> Task:
