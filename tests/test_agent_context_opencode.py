@@ -30,6 +30,7 @@ from inspect_ai import Task, eval
 from inspect_ai.agent import (
     AgentBridgeContext,
     AgentState,
+    BridgedToolsSpec,
     current_agent_bridge_context,
 )
 from inspect_ai.agent._bridge.context import bridged_request_scope
@@ -367,6 +368,26 @@ def test_build_opencode_config_without_skills_or_mcp_omits_those_keys() -> None:
     assert "mcp" not in config
     assert "agent" not in config
     assert "small_model" not in config
+
+
+def test_build_opencode_config_keeps_proposal_requiring_bridged_tools_direct() -> None:
+    """Only bridged servers that require a proposal turn Code Mode off."""
+    servers = [
+        MCPServerConfigHTTP(type="http", name=name, url=f"http://example.com/{name}")
+        for name in ("proposed", "exempt", "user")
+    ]
+    bridged_tools = [
+        BridgedToolsSpec(name="proposed", tools=[]),
+        BridgedToolsSpec(name="exempt", tools=[], require_proposal=False),
+    ]
+
+    mcp = build_opencode_config(
+        "anthropic", "http://localhost:3001/v1", {}, False, servers, bridged_tools
+    )["mcp"]
+
+    assert mcp["proposed"]["codemode"] is False
+    assert "codemode" not in mcp["exempt"]
+    assert "codemode" not in mcp["user"]
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@ import shlex
 from logging import getLogger
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, Literal, Sequence
+from typing import Any, Collection, Literal, Sequence
 
 from inspect_ai.agent import (
     Agent,
@@ -47,8 +47,9 @@ logger = getLogger(__name__)
 # Agent-context classification (config-injected model slugs)
 # ---------------------------------------------------------------------------
 #
-# OpenCode has its own subagent system (Task-tool delegation to `general`,
-# `explore`, `scout`, and any user-defined agent) plus internal utility
+# OpenCode has its own subagent system (delegation through the `subagent`
+# tool, `task` before 2.x, to `general`, `explore`, 1.x's `scout`, and any
+# user-defined agent) plus internal utility
 # calls (title generation, summarization, compaction) that all share the
 # main thread's model unless configured otherwise. Probe P2 (agent-bridge-
 # context plan, live-verified 2026-08-08) confirmed OpenCode's per-agent
@@ -81,13 +82,16 @@ logger = getLogger(__name__)
 #      that `agent.title.model` etc. are honored and that those names are
 #      reserved (not spawnable).
 #   2. Built-in-subagent overridability: `general`, `explore`, and `scout`
-#      are the three built-in subagents OpenCode ships
-#      (https://opencode.ai/docs/agents/, opencode-ai 1.18.x). We set *only*
+#      are the three built-in subagents OpenCode 1.x ships
+#      (https://opencode.ai/docs/agents/, opencode-ai 1.18.x). OpenCode 2.x
+#      ships only `general` and `explore`. We set *only*
 #      `model` on each so their built-in description/prompt/mode are left
 #      alone. Per OpenCode's docs a config-defined agent with no `mode`
 #      defaults to `"all"`, so on an install old enough to lack one of these
 #      names the entry would create a spawnable prompt-less agent -- an edge
-#      case, since `version="auto"` resolves to the latest release. Live-
+#      case, since `version="auto"` resolves to the latest release. On
+#      OpenCode 2.4.4 the `scout` entry did not appear as a spawnable
+#      subagent. Live-
 #      verified (see #3): OpenCode reads `general`'s override and resolves
 #      its `model`; it was the sentinel *value*'s catalog rejection, not the
 #      override mechanism, that failed the first live run.
@@ -96,7 +100,7 @@ logger = getLogger(__name__)
 #      `small_model` as plain strings, but OpenCode's *runtime* resolves them
 #      against a known catalog (models.dev). A synthetic id
 #      (`anthropic/inspect-subagent`) on `agent.general.model` was REJECTED
-#      and the failure is HARD: the `general` subagent's Task call returned
+#      and the failure is HARD: the `general` subagent's `task` call returned
 #      `"Model not found: anthropic/inspect-subagent."` and the main agent
 #      improvised without delegating. The rejected request never reaches the
 #      bridge, so nothing on our side can observe it. A rejected
@@ -180,7 +184,8 @@ _SENTINEL_MODELS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 OPENCODE_BUILTIN_SUBAGENTS: tuple[str, ...] = ("general", "explore", "scout")
-"""Built-in OpenCode subagents (opencode.ai/docs/agents/), routed to the
+"""Built-in OpenCode subagents (opencode.ai/docs/agents/; `scout` is 1.x
+only), routed to the
 subagent sentinel so their traffic is slug-distinguishable from the main
 thread even when invoked without a `model:` override of their own.
 Live-verified (2026-08-08, `general`): the per-agent override IS honored."""
@@ -353,6 +358,7 @@ def build_opencode_config(
     agent_context_config: dict[str, Any],
     skills_enabled: bool,
     mcp_servers: Sequence[MCPServerConfig],
+    bridged_tools: Sequence[BridgedToolsSpec] = (),
 ) -> dict[str, Any]:
     """Assemble the full OpenCode global config JSON (pure, no I/O).
 
@@ -374,7 +380,13 @@ def build_opencode_config(
     if skills_enabled:
         config["permission"] = {"skill": {"*": "allow"}}
     if mcp_servers:
-        config["mcp"] = resolve_mcp_servers(mcp_servers)
+        # OpenCode 2.x serves MCP tools through Code Mode's `execute` tool, so
+        # the model proposes only `execute` and the bridge denies every call
+        # it makes to a server that requires a proposal. Keep those direct.
+        direct_mcp_servers = {
+            spec.name for spec in bridged_tools if spec.require_proposal
+        }
+        config["mcp"] = resolve_mcp_servers(mcp_servers, direct_mcp_servers)
     return config
 
 
@@ -554,6 +566,7 @@ def opencode(
                 agent_context_config,
                 resolved_skills is not None,
                 all_mcp_servers,
+                bridged_tools_specs or [],
             )
 
             opencode_config_dir = f"{sandbox_home}/.config/opencode"
@@ -748,12 +761,17 @@ def opencode(
 
 def resolve_mcp_servers(
     mcp_servers: Sequence[MCPServerConfig],
+    direct_mcp_servers: Collection[str] = (),
 ) -> dict[str, dict[str, Any]]:
     """Build OpenCode `mcp` config block from MCP server configs.
 
     OpenCode expects entries keyed by server name with either:
       - {"type": "local", "command": [...], "environment": {...}}
       - {"type": "remote", "url": "...", "headers": {...}}
+
+    Servers named in `direct_mcp_servers` get `"codemode": false`, so
+    OpenCode 2.x offers their tools as direct tools rather than inside Code
+    Mode's `execute` tool. OpenCode 1.x has no Code Mode and accepts the key.
     """
     out: dict[str, dict[str, Any]] = {}
     for server in mcp_servers:
@@ -779,6 +797,8 @@ def resolve_mcp_servers(
             env_block = config.pop("env", None)
             if env_block:
                 entry["environment"] = env_block
+        if server.name in direct_mcp_servers:
+            entry["codemode"] = False
         out[server.name] = entry
     return out
 
