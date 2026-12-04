@@ -1,3 +1,4 @@
+import asyncio
 from typing import Literal
 
 import pytest
@@ -9,12 +10,13 @@ from inspect_ai.log import EvalLog
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageTool,
     GenerateConfig,
     Model,
     ModelOutput,
 )
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
-from inspect_swe import codex_cli
+from inspect_swe import codex_cli, opencode
 
 from tests.conftest import (
     run_example,
@@ -166,6 +168,64 @@ def test_opencode_bridged_tools() -> None:
     check_bridged_tools(
         "opencode", "anthropic/claude-sonnet-5-5", "secrets_secret_lookup"
     )
+
+
+_MISSING_TOOL_RETRIES = 3
+
+
+async def _call_secret_lookup_directly(
+    model: Model,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> ModelOutput | None:
+    """Propose a direct `secrets_secret_lookup` call, then finish.
+
+    OpenCode 2.x waits only 2 s for MCP servers before the first turn, so the
+    bridged server may not be connected yet. Retry a call that found no tool.
+    """
+    results = [m.text for m in messages if isinstance(m, ChatMessageTool)]
+    missing = bool(results) and "No tool named" in results[-1]
+    if results and not (missing and len(results) <= _MISSING_TOOL_RETRIES):
+        return ModelOutput.from_content(str(model), "done")
+    if missing:
+        await asyncio.sleep(2)
+    return ModelOutput.for_tool_call(
+        model=str(model),
+        tool_name="secrets_secret_lookup",
+        tool_arguments={"key": "alpha"},
+    )
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+@pytest.mark.parametrize("version", ["auto", "1.19.6"])
+def test_opencode_bridged_tools_are_direct(version: str) -> None:
+    """A bridged tool the model calls directly runs, also on OpenCode 2.x.
+
+    OpenCode 2.x would otherwise offer it only inside Code Mode's `execute`
+    tool, where the bridge denies the call because the model never proposed it.
+    """
+    task = Task(
+        dataset=[Sample(input="Look up the secret for the key 'alpha'.")],
+        solver=opencode(
+            version=version,
+            bridged_tools=[BridgedToolsSpec(name="secrets", tools=[secret_lookup()])],
+            filter=_call_secret_lookup_directly,
+        ),
+        sandbox="docker",
+    )
+    log = eval(task, model="mockllm/model", limit=1, time_limit=300)[0]
+    skip_if_github_rate_limited(log.error.message if log.error else None)
+    assert log.status == "success", log.error
+    assert log.samples
+    results = [
+        e.result
+        for e in log.samples[0].events
+        if isinstance(e, ToolEvent) and e.function == "secret_lookup"
+    ]
+    assert results == ["ALPHA-SECRET-12345"], results
 
 
 def check_bridged_tools(
