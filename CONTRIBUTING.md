@@ -55,6 +55,10 @@ collected via:
 pytest --co
 ```
 
+Every PR must state that you ran the tests that cover your change, including
+any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
+their results. A PR without that statement is not ready for review.
+
 ## Adding a coding agent
 
 Read [contributing/agents.md](contributing/agents.md) before you start a new
