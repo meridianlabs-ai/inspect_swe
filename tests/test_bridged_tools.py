@@ -1,3 +1,4 @@
+import asyncio
 from typing import Literal
 
 import pytest
@@ -169,6 +170,9 @@ def test_opencode_bridged_tools() -> None:
     )
 
 
+_MISSING_TOOL_RETRIES = 3
+
+
 async def _call_secret_lookup_directly(
     model: Model,
     messages: list[ChatMessage],
@@ -176,9 +180,17 @@ async def _call_secret_lookup_directly(
     tool_choice: ToolChoice | None,
     config: GenerateConfig,
 ) -> ModelOutput | None:
-    """Propose one direct `secrets_secret_lookup` call, then finish."""
-    if any(isinstance(m, ChatMessageTool) for m in messages):
+    """Propose a direct `secrets_secret_lookup` call, then finish.
+
+    OpenCode 2.x waits only 2 s for MCP servers before the first turn, so the
+    bridged server may not be connected yet. Retry a call that found no tool.
+    """
+    results = [m.text for m in messages if isinstance(m, ChatMessageTool)]
+    missing = bool(results) and "No tool named" in results[-1]
+    if results and not (missing and len(results) <= _MISSING_TOOL_RETRIES):
         return ModelOutput.from_content(str(model), "done")
+    if missing:
+        await asyncio.sleep(2)
     return ModelOutput.for_tool_call(
         model=str(model),
         tool_name="secrets_secret_lookup",

@@ -1,4 +1,5 @@
-from typing import Literal
+import json
+from typing import Any, Literal
 
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
 
@@ -94,8 +95,9 @@ def check_mcp(
     # exact value; we confirm a ChatMessageTool came back for the tool with
     # non-empty content. Note: the `error` field is not populated for these
     # bridged CLI agents, so it can't be used to detect failure here.
-    # `execute` reports a failed tool call as text, so its result must also
-    # carry the created entities.
+    # The code passed to `execute` may only search the tool catalog, and
+    # `execute` reports a failed call as text, so its result must be the
+    # server's success result.
     tool_results = [
         m
         for m in messages
@@ -108,6 +110,18 @@ def check_mcp(
     )
     assert any(
         m.text.strip()
-        and (m.tool_call_id not in code_mode_ids or "entityType" in m.text)
+        and (m.tool_call_id not in code_mode_ids or _created_entities(m.text))
         for m in tool_results
     ), f"Tool '{expected_tool}' returned no result: {[m.text for m in tool_results]}"
+
+
+def _created_entities(text: str) -> bool:
+    """Whether `text` is a `create_entities` success result with an entity.
+
+    Code that logs the result instead of returning it gets a `Logs:` prefix.
+    """
+    try:
+        result: Any = json.loads(text.removeprefix("Logs:\n"))
+    except json.JSONDecodeError:
+        return False
+    return isinstance(result, dict) and bool(result.get("entities"))
