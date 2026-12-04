@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.5](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.4...0.3.5) (2026-12-04)
+
+
+### Features
+
+* add Pi coding agent support ([#152](https://github.com/meridianlabs-ai/inspect_swe/issues/152)) ([eb8c76d](https://github.com/meridianlabs-ai/inspect_swe/commit/eb8c76d39587a6b26ec0ea81fad9593627efd9ed))
+* DeepSeek Harness (dsh) agent ([#198](https://github.com/meridianlabs-ai/inspect_swe/issues/198)) ([92a94b4](https://github.com/meridianlabs-ai/inspect_swe/commit/92a94b472b14f237e2e18999466ad9c8f5dea14f))
+
+
+### Bug Fixes
+
+* codex_cli passes static MCP server tools allowlist to Codex ([#239](https://github.com/meridianlabs-ai/inspect_swe/issues/239)) ([221ad6d](https://github.com/meridianlabs-ai/inspect_swe/commit/221ad6d52b4c3d175510813008ba06ea643044e7))
+* mini_swe_agent adds a trailing \n&lt;&gt; to replayed assistant text on OpenAI models ([#296](https://github.com/meridianlabs-ai/inspect_swe/issues/296)) ([b2ab4de](https://github.com/meridianlabs-ai/inspect_swe/commit/b2ab4de4c38a1dd6df20477d04a42b6f22469cd4))
+* **opencode:** bridged tool calls denied on OpenCode 2.x ([#305](https://github.com/meridianlabs-ai/inspect_swe/issues/305)) ([65fb197](https://github.com/meridianlabs-ai/inspect_swe/commit/65fb19773544431f913bd70339f6131893f488a3))
+
 ## [0.3.4](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.3...0.3.4) (2026-12-01)
 
 
