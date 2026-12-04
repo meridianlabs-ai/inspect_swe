@@ -637,14 +637,17 @@ class _DelegateOnce:
         kind = context.kind
         self.kinds.append(kind)
         if kind == "root" and self.kinds.count("root") == 1:
+            # OpenCode 2.x replaced the `task` tool with `subagent`.
+            request = {
+                "description": "Say hello",
+                "prompt": "Reply with the word hello.",
+            }
+            if any(tool.name == "subagent" for tool in tools):
+                tool_name, arguments = "subagent", {**request, "agent": "general"}
+            else:
+                tool_name, arguments = "task", {**request, "subagent_type": "general"}
             return ModelOutput.for_tool_call(
-                model=str(model),
-                tool_name="task",
-                tool_arguments={
-                    "description": "Say hello",
-                    "prompt": "Reply with the word hello.",
-                    "subagent_type": "general",
-                },
+                model=str(model), tool_name=tool_name, tool_arguments=arguments
             )
         return ModelOutput.from_content(str(model), "hello")
 
