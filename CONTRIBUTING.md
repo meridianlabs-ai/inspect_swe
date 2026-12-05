@@ -55,9 +55,11 @@ collected via:
 pytest --co
 ```
 
-Every PR must state that you ran the tests that cover your change, including
-any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
-their results. A PR without that statement is not ready for review.
+Every PR must state that you ran the tests that cover your change, name them,
+and give their results. That includes tests skipped by default unless you pass
+`--runslow`, `--runapi` or `--runflaky` (slow tests also need model API keys),
+and tests that need the sandbox described above. A PR without that statement is
+not ready for review.
 
 ## Adding a coding agent
 
