@@ -347,7 +347,7 @@ def assert_eval_completed(log: EvalLog) -> list[EvalSample]:
     return log.samples
 
 
-# inspect_swe asks api.github.com for Codex and OpenCode releases, with a token
+# inspect_swe asks api.github.com for Codex, OpenCode and Pi releases, with a token
 # only if GITHUB_TOKEN or GH_TOKEN is set; unauthenticated calls are limited to
 # 60 per hour per IP, which a shared runner can use up
 _GITHUB_RATE_LIMIT = "'403 rate limit exceeded' for url 'https://api.github.com/"
@@ -357,6 +357,17 @@ def skip_if_github_rate_limited(message: str | None) -> None:
     """Skip the test if `message` (an error message) is a GitHub API rate limit."""
     if message and _GITHUB_RATE_LIMIT in message:
         pytest.skip(f"GitHub API rate limit: {message}")
+
+
+def skip_if_eval_github_rate_limited(log: EvalLog) -> None:
+    """Skip the test if the eval or any of its samples hit a GitHub API rate limit.
+
+    An agent install that fails inside a sample (Pi's, for one) records the
+    error on the sample, so `log.error` alone can miss it.
+    """
+    skip_if_github_rate_limited(log.error.message if log.error else None)
+    for sample in log.samples or []:
+        skip_if_github_rate_limited(sample.error.message if sample.error else None)
 
 
 # --- Wheels cache utilities ---

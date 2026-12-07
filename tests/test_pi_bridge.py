@@ -21,7 +21,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_swe import pi
 from inspect_swe._pi.config import pi_models_json
 
-from tests.conftest import skip_if_no_docker
+from tests.conftest import skip_if_eval_github_rate_limited, skip_if_no_docker
 
 
 def test_pi_152_session_replays_tool_and_answer(tmp_path: Path) -> None:
@@ -259,6 +259,7 @@ def test_pi_bridge_failure_with_real_cli(
         max_samples=1,
         display="none",
     )
+    skip_if_eval_github_rate_limited(logs[0])
     assert requests, logs[0].error
     first_request = requests[0]
     assert first_request.input[0].text.count("pi-bridge-system-marker") == 1
