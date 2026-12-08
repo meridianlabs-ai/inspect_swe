@@ -27,7 +27,7 @@ from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_swe import pi
 
-from tests.conftest import skip_if_no_docker
+from tests.conftest import skip_if_eval_github_rate_limited, skip_if_no_docker
 
 
 @contextmanager
@@ -215,6 +215,7 @@ def test_pi_offline_trajectory(
             display="none",
         )
     log = read_eval_log(log_file=logs[0].location, resolve_attachments=True)
+    skip_if_eval_github_rate_limited(log)
     assert log.samples, log.error
     sample = log.samples[0]
     if mode == "filter_error":

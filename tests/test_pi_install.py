@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import anyio
+import httpx
 import pytest
 from inspect_ai._eval.task.sandbox import sandboxenv_context
 from inspect_ai._util.logger import init_logger
@@ -11,7 +12,7 @@ from inspect_swe._pi.agentbinary import pi_binary_source
 from inspect_swe._pi.config import pi_models_json, pi_result_error, pi_session_header
 from inspect_swe._util.agentbinary import ensure_agent_binary_installed
 
-from tests.conftest import skip_if_no_docker
+from tests.conftest import skip_if_github_rate_limited, skip_if_no_docker
 
 
 @pytest.mark.slow
@@ -152,4 +153,8 @@ def test_pi_offline_sandbox_install_and_cli(tmp_path: Path) -> None:
             assert entries[0]["version"] == 3
             assert entries[0]["cwd"] == pi_dir
 
-    anyio.run(check)
+    try:
+        anyio.run(check)
+    except httpx.HTTPStatusError as ex:
+        skip_if_github_rate_limited(str(ex))
+        raise

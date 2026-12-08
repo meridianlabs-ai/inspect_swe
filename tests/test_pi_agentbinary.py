@@ -1,10 +1,13 @@
 from functools import partial
 
 import anyio
+import httpx
 import pytest
 from inspect_swe import resolve_agent_version
 from inspect_swe._pi.agentbinary import _asset_name, pi_binary_source
 from inspect_swe._util.sandbox import SandboxPlatform
+
+from tests.conftest import skip_if_github_rate_limited
 
 
 @pytest.mark.parametrize(
@@ -28,7 +31,11 @@ def test_pi_rejects_musl(platform: SandboxPlatform) -> None:
 def test_pi_latest_release_has_verified_linux_assets() -> None:
     source = pi_binary_source()
     for platform in ("linux-x64", "linux-arm64"):
-        resolved = anyio.run(partial(source.resolve_version, "latest", platform))
+        try:
+            resolved = anyio.run(partial(source.resolve_version, "latest", platform))
+        except httpx.HTTPStatusError as ex:
+            skip_if_github_rate_limited(str(ex))
+            raise
         assert resolved.download_url.startswith(
             "https://github.com/earendil-works/pi/releases/"
         )

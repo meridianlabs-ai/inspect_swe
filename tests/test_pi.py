@@ -7,7 +7,12 @@ from inspect_ai.model import ChatMessageAssistant, ChatMessageUser
 from inspect_swe import pi
 from inspect_swe._pi.config import pi_models_json, pi_result_error
 
-from tests.conftest import get_available_sandboxes, run_example, skip_if_no_openai
+from tests.conftest import (
+    get_available_sandboxes,
+    run_example,
+    skip_if_eval_github_rate_limited,
+    skip_if_no_openai,
+)
 
 
 def test_pi_registration() -> None:
@@ -128,6 +133,7 @@ def test_pi_multi_call(sandbox: str) -> None:
     log = run_example(
         example="multi_call", agent="pi", model="openai/gpt-5-mini", sandbox=sandbox
     )[0]
+    skip_if_eval_github_rate_limited(log)
     assert log.status == "success", log.error
     assert log.samples
     messages = log.samples[0].messages
@@ -147,6 +153,7 @@ def test_pi_examples(example: str, sandbox: str) -> None:
     log = run_example(
         example=example, agent="pi", model="openai/gpt-5-mini", sandbox=sandbox
     )[0]
+    skip_if_eval_github_rate_limited(log)
     assert log.status == "success", log.error
     assert log.samples
     assert log.samples[0].error is None
