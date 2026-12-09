@@ -53,6 +53,7 @@ from inspect_swe._claude_code._events.stream import (
 )
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.host_mcp import host_mcp_tools, split_mcp_servers
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
@@ -335,7 +336,12 @@ def claude_code(
     pinned_filter = pin_system_prompt_filter(lambda: session_id, filter)
 
     # resolve plain Tools into specs once, so bad input fails at construction
-    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools) or []
+
+    # a server whose configuration carries a credential is connected from the
+    # host: --mcp-config is on the agent's command line, which any process
+    # in the sandbox can read (see _util/host_mcp.py)
+    sandbox_mcp_servers, host_mcp_servers = split_mcp_servers(mcp_servers)
 
     async def execute(state: AgentState) -> AgentState:
         # inside a sandbox identity scope, run as the scope's user, in its
@@ -379,6 +385,14 @@ def claude_code(
 
         async with (
             checkpointer() as cp,
+            # a scoring-only resume launches nothing, so connects to nothing
+            host_mcp_tools(
+                host_mcp_servers
+                if host_mcp_servers and cp.attempt != "resume_for_scoring"
+                else [],
+                "claude_code",
+                require_tools=False,
+            ) as host_specs,
             sandbox_agent_bridge(
                 state,
                 model=models.bridge_model,
@@ -393,7 +407,7 @@ def claude_code(
                 sandbox=sandbox,
                 retry_refusals=retry_refusals,
                 port=port,
-                bridged_tools=bridged_tools_specs,
+                bridged_tools=[*bridged_tools_specs, *host_specs] or None,
                 web_search=resolve_web_search_enabled(disallowed_tools, tools),
                 model_event_sink=consumer,
                 checkpointer=cp,
@@ -439,18 +453,28 @@ def claude_code(
                     cmd.append("--debug")
 
             cmd_allowed_tools: list[str] = []
-            static_mcp_servers = list(mcp_servers or [])
-            bridged_mcp_servers = bridge.mcp_server_configs
+            # a host-side server is served through the bridge but is still
+            # the caller's own server: `allowlist_mcp_tools` governs it
+            host_names = {server.config.name for server in host_mcp_servers}
+            static_mcp_servers = sandbox_mcp_servers + [
+                c for c in bridge.mcp_server_configs if c.name in host_names
+            ]
+            bridged_mcp_servers = [
+                c for c in bridge.mcp_server_configs if c.name not in host_names
+            ]
             all_mcp_servers = static_mcp_servers + bridged_mcp_servers
             # BRIDGED HTTP endpoints we must confirm are live before EVERY
             # launch: the bridge proxy starts asynchronously, and Claude Code
             # reads --mcp-config at startup. If the proxy isn't listening yet
-            # the agent comes up with no MCP tools and reports NO error.
-            # Static caller-provided servers are NOT probed: they may require
+            # the agent comes up with no MCP tools and reports NO error. That
+            # includes host-side servers: the agent reaches them through the
+            # bridge. Static caller-provided servers are NOT probed: they may require
             # auth headers the probe does not carry, and their availability is
             # the caller's contract, not the bridge's.
             http_mcp_configs = [
-                c for c in bridged_mcp_servers if isinstance(c, MCPServerConfigHTTP)
+                c
+                for c in bridge.mcp_server_configs
+                if isinstance(c, MCPServerConfigHTTP)
             ]
             if all_mcp_servers:
                 mcp_server_args, _ = resolve_mcp_servers(all_mcp_servers)

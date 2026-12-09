@@ -31,11 +31,9 @@ from inspect_swe._deepseek_harness.deepseek_harness import (
     _session_id,
     _turn_end_reason,
 )
-from inspect_swe._deepseek_harness.mcp import (
-    is_host_side,
-    validate_sandbox_mcp_server,
-)
+from inspect_swe._deepseek_harness.mcp import validate_sandbox_mcp_server
 from inspect_swe._deepseek_harness.reasoning import ReasoningRestorer
+from inspect_swe._util.host_mcp import is_host_side
 
 _DSH_MODULE = import_module("inspect_swe._deepseek_harness.deepseek_harness")
 _REASONING_MODULE = import_module("inspect_swe._deepseek_harness.reasoning")

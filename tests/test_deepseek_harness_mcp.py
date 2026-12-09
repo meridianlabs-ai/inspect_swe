@@ -9,11 +9,10 @@ end-to-end checks are in `tests/test_deepseek_harness_execute.py`.
 import pytest
 from inspect_ai.tool import MCPServerConfigHTTP, MCPServerConfigStdio
 from inspect_swe._deepseek_harness.mcp import (
-    _redacted_error,
-    is_host_side,
     stdio_credentials,
     validate_sandbox_mcp_server,
 )
+from inspect_swe._util.host_mcp import _redacted_error, is_host_side
 
 
 def _stdio(

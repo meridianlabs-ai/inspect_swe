@@ -43,6 +43,8 @@ For example, here we specify a custom system prompt:
 
 {{< include _snippets/agent_mcp_servers.md >}}
 
+{{< include _snippets/agent_mcp_credentials.md >}}
+
 {{< include _snippets/agent_bridged_tools.md >}}
 
 ## Installation
