@@ -49,7 +49,7 @@ from tests.dsh_shapes import (
 
 # the package re-exports the agent function under the module's name
 dsh_module = importlib.import_module("inspect_swe._deepseek_harness.deepseek_harness")
-mcp_module = importlib.import_module("inspect_swe._deepseek_harness.mcp")
+mcp_module = importlib.import_module("inspect_swe._util.host_mcp")
 
 # embedded double quotes, blank lines, a leading dash, no trailing newline
 PROMPT = '--help me write the opposite of the word "left".\n\nAnswer with one word'

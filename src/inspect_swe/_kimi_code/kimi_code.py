@@ -50,6 +50,7 @@ from inspect_swe._util._async import is_callable_coroutine
 from inspect_swe._util.agentcontext import ModelFilter, classify_filter
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.host_mcp import host_mcp_tools, split_mcp_servers
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
@@ -257,7 +258,11 @@ def kimi_code(
     resolved_disallowed = list(disallowed_tools or [])
 
     # resolve plain Tools into specs once, so bad input fails at construction
-    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools) or []
+
+    # a server whose configuration carries a credential is connected from the
+    # host: mcp.json is readable by the agent (see _util/host_mcp.py)
+    sandbox_mcp_servers, host_mcp_servers = split_mcp_servers(mcp_servers)
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("kimi_code()", sandbox)
@@ -272,19 +277,24 @@ def kimi_code(
         port = store().get(MODEL_PORT, 3100) + 1
         store().set(MODEL_PORT, port)
 
-        async with sandbox_agent_bridge(
-            state,
-            model=bridge_model,
-            model_aliases=model_aliases,
-            filter=build_kimi_filter(filter),
-            sandbox=sandbox,
-            retry_refusals=retry_refusals,
-            port=port,
-            bridged_tools=bridged_tools_specs,
-            # granted unconditionally to preserve today's behaviour; a grant is
-            # inert unless the CLI declares a native web tool
-            web_search=True,
-        ) as bridge:
+        async with (
+            host_mcp_tools(
+                host_mcp_servers, "kimi_code", require_tools=False
+            ) as host_specs,
+            sandbox_agent_bridge(
+                state,
+                model=bridge_model,
+                model_aliases=model_aliases,
+                filter=build_kimi_filter(filter),
+                sandbox=sandbox,
+                retry_refusals=retry_refusals,
+                port=port,
+                bridged_tools=[*bridged_tools_specs, *host_specs] or None,
+                # granted unconditionally to preserve today's behaviour; a grant is
+                # inert unless the CLI declares a native web tool
+                web_search=True,
+            ) as bridge,
+        ):
             # resolve sandbox
             sbox = sandbox_env(sandbox)
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
@@ -295,7 +305,7 @@ def kimi_code(
             )
 
             # combine static mcp configs with bridged tools' mcp servers
-            all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
+            all_mcp_servers = sandbox_mcp_servers + list(bridge.mcp_server_configs)
 
             # detect sandbox home directory
             home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)

@@ -29,6 +29,7 @@ from inspect_swe._util.agentcontext import (
 )
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.host_mcp import host_mcp_tools, split_mcp_servers
 from inspect_swe._util.identity import refuse_sandbox_identity
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
@@ -172,7 +173,11 @@ def gemini_cli(
     attempts = AgentAttempts(attempts) if isinstance(attempts, int) else attempts
 
     # resolve plain Tools into specs once, so bad input fails at construction
-    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools) or []
+
+    # a server whose configuration carries a credential is connected from the
+    # host: settings.json is readable by the agent (see _util/host_mcp.py)
+    sandbox_mcp_servers, host_mcp_servers = split_mcp_servers(mcp_servers)
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("gemini_cli()", sandbox)
@@ -182,17 +187,22 @@ def gemini_cli(
         port = store().get(MODEL_PORT, 3000) + 1
         store().set(MODEL_PORT, port)
 
-        async with sandbox_agent_bridge(
-            state,
-            model=model,
-            model_aliases=model_aliases,
-            filter=build_gemini_filter(filter, gemini_model),
-            sandbox=sandbox,
-            retry_refusals=retry_refusals,
-            port=port,
-            bridged_tools=bridged_tools_specs,
-            web_search=web_search,
-        ) as bridge:
+        async with (
+            host_mcp_tools(
+                host_mcp_servers, "gemini_cli", require_tools=False
+            ) as host_specs,
+            sandbox_agent_bridge(
+                state,
+                model=model,
+                model_aliases=model_aliases,
+                filter=build_gemini_filter(filter, gemini_model),
+                sandbox=sandbox,
+                retry_refusals=retry_refusals,
+                port=port,
+                bridged_tools=[*bridged_tools_specs, *host_specs] or None,
+                web_search=web_search,
+            ) as bridge,
+        ):
             # resolve sandbox
             sbox = sandbox_env(sandbox)
 
@@ -210,7 +220,7 @@ def gemini_cli(
             )
 
             # mcp servers
-            all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
+            all_mcp_servers = sandbox_mcp_servers + list(bridge.mcp_server_configs)
 
             # detect sandbox home directory
             home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)

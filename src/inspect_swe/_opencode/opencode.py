@@ -30,6 +30,7 @@ from inspect_swe._util.agentcontext import (
 )
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.host_mcp import host_mcp_tools, split_mcp_servers
 from inspect_swe._util.identity import refuse_sandbox_identity
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
@@ -501,7 +502,11 @@ def opencode(
     )
 
     # resolve plain Tools into specs once, so bad input fails at construction
-    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools) or []
+
+    # a server whose configuration carries a credential is connected from the
+    # host: opencode.json is readable by the agent (see _util/host_mcp.py)
+    sandbox_mcp_servers, host_mcp_servers = split_mcp_servers(mcp_servers)
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("opencode()", sandbox)
@@ -513,23 +518,28 @@ def opencode(
 
         bridge_model = f"inspect/{model}" if model is not None else "inspect"
 
-        async with sandbox_agent_bridge(
-            state,
-            model=bridge_model,
-            # the subagent sentinel follows a caller alias on the primary
-            # slug; otherwise the bridge's fallback `model` serves the
-            # sentinels like any unaliased slug (`resolve_inspect_model`), and
-            # resolves `inspect/<role>` names that `get_model(model)` would not
-            model_aliases=bridge_aliases,
-            filter=opencode_filter,
-            sandbox=sandbox,
-            retry_refusals=retry_refusals,
-            port=port,
-            bridged_tools=bridged_tools_specs,
-            # granted unconditionally to preserve today's behaviour; a grant is
-            # inert unless the CLI declares a native web tool
-            web_search=True,
-        ) as bridge:
+        async with (
+            host_mcp_tools(
+                host_mcp_servers, "opencode", require_tools=False
+            ) as host_specs,
+            sandbox_agent_bridge(
+                state,
+                model=bridge_model,
+                # the subagent sentinel follows a caller alias on the primary
+                # slug; otherwise the bridge's fallback `model` serves the
+                # sentinels like any unaliased slug (`resolve_inspect_model`), and
+                # resolves `inspect/<role>` names that `get_model(model)` would not
+                model_aliases=bridge_aliases,
+                filter=opencode_filter,
+                sandbox=sandbox,
+                retry_refusals=retry_refusals,
+                port=port,
+                bridged_tools=[*bridged_tools_specs, *host_specs] or None,
+                # granted unconditionally to preserve today's behaviour; a grant is
+                # inert unless the CLI declares a native web tool
+                web_search=True,
+            ) as bridge,
+        ):
             # resolve sandbox
             sbox = sandbox_env(sandbox)
 
@@ -542,7 +552,7 @@ def opencode(
             )
 
             # combine static mcp configs with bridged tools' mcp servers
-            all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
+            all_mcp_servers = sandbox_mcp_servers + list(bridge.mcp_server_configs)
 
             # detect sandbox home directory
             home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
@@ -566,7 +576,7 @@ def opencode(
                 agent_context_config,
                 resolved_skills is not None,
                 all_mcp_servers,
-                bridged_tools_specs or [],
+                [*bridged_tools_specs, *host_specs],
             )
 
             opencode_config_dir = f"{sandbox_home}/.config/opencode"

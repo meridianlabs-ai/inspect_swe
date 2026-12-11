@@ -45,6 +45,7 @@ from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 from inspect_swe._util._async import is_callable_coroutine
 from inspect_swe._util.agentcontext import ModelFilter, classify_filter
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
+from inspect_swe._util.host_mcp import host_mcp_tools, is_host_side
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
@@ -59,8 +60,6 @@ from ._events.consumer import DshConsumer
 from .agentbinary import deepseek_harness_binary_source
 from .mcp import (
     host_mcp_server,
-    host_mcp_tools,
-    is_host_side,
     validate_mcp_server_name,
     validate_sandbox_mcp_server,
 )
@@ -230,7 +229,7 @@ def deepseek_harness(
         consumer = DshConsumer()
 
         async with (
-            host_mcp_tools(host_mcp_servers) as host_specs,
+            host_mcp_tools(host_mcp_servers, "deepseek_harness") as host_specs,
             sandbox_agent_bridge(
                 state,
                 model=bridge_model,
