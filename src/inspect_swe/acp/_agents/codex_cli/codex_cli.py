@@ -1,14 +1,21 @@
 """Codex CLI agent via the ``codex-acp`` ACP adapter."""
 
 import logging
+import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
-from inspect_ai.agent import AgentState, SandboxAgentBridge, agent, sandbox_agent_bridge
-from inspect_ai.model import get_model
-from inspect_ai.tool import Skill, install_skills, read_skills
+from inspect_ai.agent import (
+    AgentBridgeContext,
+    AgentState,
+    SandboxAgentBridge,
+    agent,
+    sandbox_agent_bridge,
+)
+from inspect_ai.model import ChatMessage, GenerateFilter, Model, get_model
+from inspect_ai.tool import Skill, ToolInfo, install_skills, read_skills
 from inspect_ai.util import (
     ExecRemoteProcess,
     ExecRemoteStreamingOptions,
@@ -18,7 +25,9 @@ from inspect_ai.util import (
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
 
+from inspect_swe._codex_cli._events.detection import agent_message_recipients
 from inspect_swe._codex_cli.config import (
+    GUARDIAN_MODEL_SLUG,
     CodexAutoReview,
     CodexDeprecatedArgs,
     CodexWebSearch,
@@ -27,6 +36,11 @@ from inspect_swe._codex_cli.config import (
     resolve_codex_auto_review_model_aliases,
     resolve_codex_deprecated_args,
     resolve_codex_web_search,
+)
+from inspect_swe._util.agentcontext import (
+    ModelFilter,
+    classify_filter,
+    slug_map_classifier,
 )
 from inspect_swe._util.path import join_path
 from inspect_swe._util.sandbox import sandbox_exec
@@ -37,6 +51,50 @@ from inspect_swe.acp.agent import ACPAgentParams
 from .agentbinary import ensure_codex_acp_setup
 
 logger = logging.getLogger(__name__)
+
+
+def _config_override_line(key: str, value: str) -> str:
+    try:
+        if len(tomllib.loads(f"value = {value}")) == 1:
+            return f"{key} = {value}"
+    except tomllib.TOMLDecodeError:
+        pass
+    return to_toml({key: value})
+
+
+def build_codex_acp_filter(
+    filter: GenerateFilter | None, default_model: str
+) -> ModelFilter:
+    """Codex CLI (ACP) bridge filter: agent-context classification by requested slug.
+
+    ``codex-acp`` has no JSONL/event stream for a `CodexConsumer` to parse,
+    so there's no spawn_agent thread tracking or compaction-marker detection
+    available here -- just the two stateless checks from
+    `CodexConsumer.classify` (see `_codex_cli/_events/consumer.py`): the
+    guardian slug, and under Multi-Agent V2 an inbound `agent_message`
+    addressed to a path other than "/root", which only a sub-agent's
+    request carries. Under V1 there is NO sub-agent detection: Codex's
+    `spawn_agent` takes no per-agent model, so a spawned sub-agent requests
+    the same ``default_model`` as the root thread and classifies "root". A
+    filter gated on `is_root_agent()` therefore also steers V1 codex-acp
+    sub-agents; the native `codex_cli` tracks spawned threads from model
+    outputs the bridge hands its event sink.
+    """
+    by_slug = slug_map_classifier({default_model}, {GUARDIAN_MODEL_SLUG: "utility"})
+
+    def classify(
+        model: Model, messages: list[ChatMessage], tools: list[ToolInfo]
+    ) -> AgentBridgeContext:
+        context = by_slug(model, messages, tools)
+        paths = agent_message_recipients(messages) - {"/root"}
+        if context.kind != "utility" and paths:
+            # the agent's path is its id, as for the native codex_cli
+            return AgentBridgeContext(
+                "subagent", subagent_id=paths.pop() if len(paths) == 1 else None
+            )
+        return context
+
+    return classify_filter(filter, classify)
 
 
 class CodexACPAgentParams(ACPAgentParams, CodexDeprecatedArgs, total=False):
@@ -78,7 +136,8 @@ class CodexCli(ACPAgent):
         self, state: AgentState
     ) -> AsyncIterator[tuple[ExecRemoteProcess, SandboxAgentBridge]]:
         sbox = sandbox_env(self.sandbox)
-        default_model = get_model(self.model).canonical_name()
+        model = get_model(self.model)
+        default_model = model.canonical_name()
 
         # Use a unique port per sample to avoid conflicts with codex-core's
         # internal services (mirrors the non-ACP codex_cli approach).
@@ -88,16 +147,14 @@ class CodexCli(ACPAgent):
 
         async with sandbox_agent_bridge(
             state,
-            model=None,
+            # Serve every name outside model_aliases with this agent's own
+            # Model instance (and its config, base URL and model args) rather
+            # than the eval's model.
+            model_resolver=lambda _name: model,
             model_aliases=resolve_codex_auto_review_model_aliases(
-                self._auto_review,
-                self.model_map,
-                # the ACP bridge has no fallback model (model=None), so the
-                # guardian slug must be bound explicitly; default guardian
-                # requests to this agent's model
-                default=get_model(self.model),
+                self._auto_review, self.model_map
             ),
-            filter=self.filter,
+            filter=build_codex_acp_filter(self.filter, default_model),
             retry_refusals=self.retry_refusals,
             bridged_tools=self.bridged_tools or None,
             web_search=self._web_search != "disabled",
@@ -154,11 +211,18 @@ class CodexCli(ACPAgent):
                     "stream_idle_timeout_ms": 3_600_000,
                 },
             }
-            toml_config.update(self._config_overrides)
-            toml_config.update(
-                codex_config_options(self._web_search, self._goals, self._auto_review)
+            options = codex_config_options(
+                self._web_search, self._goals, self._auto_review
             )
-            await sbox.write_file(config_toml_path, to_toml(toml_config))
+            override_lines = []
+            for key, value in self._config_overrides.items():
+                if key not in options:
+                    toml_config.pop(key, None)
+                    override_lines.append(_config_override_line(key, value))
+            toml_config.update(options)
+            await sbox.write_file(
+                config_toml_path, "\n".join([*override_lines, to_toml(toml_config)])
+            )
 
             # Environment variables (same as the non-ACP codex agent).
             agent_env = {

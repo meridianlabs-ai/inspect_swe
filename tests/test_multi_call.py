@@ -1,8 +1,9 @@
 from typing import Any, Literal
 
 import pytest
+from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalSample, resolve_sample_attachments
-from inspect_ai.model import ChatMessageAssistant, ChatMessageUser
+from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 
 from tests.conftest import (
     get_available_sandboxes,
@@ -18,7 +19,7 @@ from tests.conftest import (
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_claude_code_multi_call(sandbox: str) -> None:
-    check_multi_call("claude_code", "anthropic/claude-sonnet-4-0", sandbox)
+    check_multi_call("claude_code", "anthropic/claude-sonnet-5-5", sandbox)
 
 
 @skip_if_no_anthropic
@@ -35,7 +36,7 @@ def test_claude_code_system_prompt_not_duplicated(sandbox: str) -> None:
     (``ModelEvent.call.request``).
     """
     log = run_example(
-        "multi_call", "claude_code", "anthropic/claude-sonnet-4-0", sandbox=sandbox
+        "multi_call", "claude_code", "anthropic/claude-sonnet-5-5", sandbox=sandbox
     )[0]
     assert log.samples
     sample = log.samples[0]
@@ -86,7 +87,7 @@ def _env_block_counts(sample: EvalSample) -> list[int]:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_codex_cli_multi_call(sandbox: str) -> None:
-    check_multi_call("codex_cli", "openai/gpt-5", sandbox)
+    check_multi_call("codex_cli", "openai/gpt-6-luna", sandbox)
 
 
 @skip_if_no_google
@@ -100,7 +101,7 @@ def test_gemini_cli_multi_call(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_mini_swe_agent_multi_call_openai(sandbox: str) -> None:
-    check_multi_call("mini_swe_agent", "openai/gpt-5-mini", sandbox)
+    check_multi_call("mini_swe_agent", "openai/gpt-6-luna", sandbox)
 
 
 @skip_if_no_anthropic
@@ -114,12 +115,65 @@ def test_mini_swe_agent_multi_call_anthropic(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_opencode_multi_call(sandbox: str) -> None:
-    check_multi_call("opencode", "anthropic/claude-sonnet-4-0", sandbox)
+    check_multi_call("opencode", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_deepseek_harness_multi_call(sandbox: str) -> None:
+    check_multi_call("deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_deepseek_harness_resumed_turns_are_consistent(sandbox: str) -> None:
+    check_deepseek_harness_resumed_turns("anthropic/claude-sonnet-5-5", sandbox)
+
+
+def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
+    """Each later turn resumes dsh's session (`--session-id`) in a new process.
+
+    The model must see one growing conversation: the same system prompt on
+    every call (dsh rebuilds it per process), and the caller's system prompt,
+    which is sent as part of the first turn's task, exactly once.
+    """
+    log = run_example("multi_call", "deepseek_harness", model, sandbox=sandbox)[0]
+    assert log.samples
+    sample = resolve_sample_attachments(log.samples[0], "full")
+    calls = [event for event in sample.events if isinstance(event, ModelEvent)]
+    assert len(calls) >= 4
+
+    system_prompts = {
+        message.text
+        for call in calls
+        for message in call.input
+        if isinstance(message, ChatMessageSystem)
+    }
+    assert len(system_prompts) == 1, "dsh's system prompt changed between calls"
+
+    appended = "Answer simple questions concisely"
+    for call in calls:
+        text = "\n".join(
+            message.text
+            for message in call.input
+            if isinstance(message, ChatMessageUser)
+        )
+        assert text.count(appended) == 1, "caller's system prompt sent again on resume"
+    # one conversation: every call's input extends the one before
+    sizes = [len(call.input) for call in calls]
+    assert sizes == sorted(set(sizes)), f"history was not continued: {sizes}"
 
 
 def check_multi_call(
     agent: Literal[
-        "claude_code", "codex_cli", "gemini_cli", "mini_swe_agent", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "mini_swe_agent",
+        "opencode",
     ],
     model: str,
     sandbox: str,
@@ -140,8 +194,15 @@ def check_multi_call(
             assert len(user_messages) == 4
             assert len(assistant_messages) == 4
         case "codex_cli":
-            assert len(user_messages) == 5
+            # scaffold count varies by codex version (e.g. newer versions
+            # inject an "# AGENTS.md instructions" user message), so only
+            # lower-bound the user messages
+            assert len(user_messages) >= 4
             assert len(assistant_messages) == 4
+        case "deepseek_harness":
+            # one user turn per question; dsh adds none of its own
+            assert len(user_messages) == 4
+            assert len(assistant_messages) >= 4
         case "gemini_cli":
             assert len(user_messages) >= 4
             assert len(assistant_messages) >= 4

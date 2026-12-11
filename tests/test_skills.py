@@ -12,7 +12,7 @@ from tests.conftest import (
 @skip_if_no_anthropic
 @skip_if_no_docker
 def test_claude_code_skills() -> None:
-    check_skills("claude_code", "anthropic/claude-sonnet-4-5")
+    check_skills("claude_code", "anthropic/claude-sonnet-5-5")
 
 
 @skip_if_no_openai
@@ -33,14 +33,22 @@ def test_gemini_cli_skills() -> None:
 @skip_if_no_anthropic
 @skip_if_no_docker
 def test_opencode_skills() -> None:
-    check_skills("opencode", "anthropic/claude-sonnet-4-5")
+    check_skills("opencode", "anthropic/claude-sonnet-5-5")
+
+
+@skip_if_no_anthropic
+@skip_if_no_docker
+def test_deepseek_harness_skills() -> None:
+    check_skills("deepseek_harness", "anthropic/claude-sonnet-5-5")
 
 
 def check_skills(
-    agent: Literal["claude_code", "codex_cli", "gemini_cli", "opencode"], model: str
+    agent: Literal[
+        "claude_code", "codex_cli", "deepseek_harness", "gemini_cli", "opencode"
+    ],
+    model: str,
 ) -> None:
     log = run_example("skills", agent, model)[0]
-    assert log.status == "success"
     assert log.samples
 
     # Find all assistant messages and tool outputs to check content

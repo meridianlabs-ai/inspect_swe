@@ -23,12 +23,19 @@ from inspect_ai.model import (
     Model,
     ModelOutput,
 )
-from inspect_ai.tool import MCPServerConfig, ToolChoice, ToolInfo
+from inspect_ai.tool import MCPServerConfig, Tool, ToolChoice, ToolInfo
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
+from inspect_swe._util.agentcontext import classify_filter, static_root_classifier
+from inspect_swe._util.bridged_tools import resolve_bridged_tools
+from inspect_swe._util.identity import refuse_sandbox_identity
+from inspect_swe._util.mcp_ready import (
+    DEFAULT_MCP_READY_TIMEOUT,
+    wait_for_mcp_endpoints,
+)
 from inspect_swe._util.messages import build_user_prompt
 from inspect_swe._util.path import join_path
 from inspect_swe._util.sandbox import resolve_agent_cwd
@@ -178,6 +185,13 @@ def _confine_declared_tools(
     return _filter
 
 
+def build_antigravity_filter(
+    filter: _ModelGenerateFilter | None,
+) -> _ModelGenerateFilter:
+    """Antigravity bridge filter: tool confinement + static root agent context."""
+    return classify_filter(_confine_declared_tools(filter), static_root_classifier)
+
+
 @dataclass(frozen=True, slots=True)
 class SDKExecutionSpec:
     command: list[str]
@@ -259,7 +273,8 @@ def antigravity(
     description: str = "Sandboxed Google Antigravity SDK coding agent.",
     system_prompt: str | None = None,
     mcp_servers: Sequence[MCPServerConfig] | None = None,
-    bridged_tools: Sequence[BridgedToolsSpec] | None = None,
+    bridged_tools: Sequence[Tool | BridgedToolsSpec] | None = None,
+    mcp_ready_timeout: float = DEFAULT_MCP_READY_TIMEOUT,
     model: str | None = None,
     model_aliases: dict[str, str | Model] | None = None,
     filter: _ModelGenerateFilter | None = None,
@@ -286,6 +301,10 @@ def antigravity(
         mcp_servers: MCP servers to make available to the agent (HTTP configs;
             localharness reaches servers over streamable HTTP).
         bridged_tools: Host-side Inspect tools to expose to the agent via MCP.
+            Each BridgedToolsSpec creates an MCP server; plain Tools are
+            grouped into one MCP server named `tools`.
+        mcp_ready_timeout: Seconds to wait for bridged MCP endpoints to serve
+            tools before the agent launch errors.
         model: Model name to use for the inspect bridge (defaults to the task model).
         model_aliases: Optional mapping of model names to Model instances/strings.
             Alias keys resolve against the client-sent model name, which for this
@@ -293,8 +312,8 @@ def antigravity(
         filter: Filter for intercepting bridged model requests. Note this agent's
             filter is typed Model-first (the non-deprecated GenerateFilter form);
             the deprecated str-first form is not accepted, unlike sibling agents,
-            because the confinement wrapper dispatches on the outermost filter's
-            first-parameter annotation.
+            because the confinement wrapper invokes the user filter Model-first
+            directly, with no legacy-dispatch branching of its own.
         retry_refusals: Should refusals be retried? (pass number of times to retry)
         user: Sandbox user to run the SDK as (defaults to the sandbox default user).
         cwd: Working directory for the SDK (defaults to the user's home directory).
@@ -306,7 +325,12 @@ def antigravity(
     """
     bridge_model = f"inspect/{model}" if model else "inspect"
 
+    # resolve plain Tools into specs once, so bad input fails at construction
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+
     async def execute(state: AgentState) -> AgentState:
+        refuse_sandbox_identity("antigravity()", sandbox)
+
         bridge_port = store().get(_BRIDGE_PORT_KEY, 3000) + 1
         store().set(_BRIDGE_PORT_KEY, bridge_port)
 
@@ -314,11 +338,11 @@ def antigravity(
             state,
             model=bridge_model,
             model_aliases=model_aliases,
-            filter=_confine_declared_tools(filter),
+            filter=build_antigravity_filter(filter),
             sandbox=sandbox,
             retry_refusals=retry_refusals,
             port=bridge_port,
-            bridged_tools=bridged_tools,
+            bridged_tools=bridged_tools_specs,
             # granted unconditionally to preserve today's behaviour; a grant is
             # inert unless the CLI declares a native web tool
             web_search=True,
@@ -347,6 +371,27 @@ def antigravity(
             server_entries = _mcp_server_entries(
                 [*(mcp_servers or []), *bridge.mcp_server_configs]
             )
+
+            # Gate the launch on the bridged MCP endpoints actually serving a
+            # tool listing. The SDK reads its MCP config once at startup while
+            # the bridge proxy comes up asynchronously, so launching early
+            # yields an agent with no environment tools and NO error -- a
+            # toolless trajectory that scores as an ordinary one. Raises if the
+            # endpoints never come up. Static caller-provided servers are the
+            # caller's contract and are not gated, mirroring gemini_cli.
+            bridged_http_configs = [
+                config
+                for config in bridge.mcp_server_configs
+                if isinstance(config, MCPServerConfigHTTP)
+            ]
+            if bridged_http_configs:
+                await wait_for_mcp_endpoints(
+                    bridged_http_configs,
+                    bridge,
+                    sandbox=sandbox,
+                    timeout=mcp_ready_timeout,
+                    required=True,
+                )
 
             prompt, has_assistant_response = build_user_prompt(state.messages)
             system_messages = [

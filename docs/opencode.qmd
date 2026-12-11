@@ -19,15 +19,17 @@ The following options are supported for customizing the behavior of the agent:
 | `skills` | Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent. |
 | `mcp_servers` | MCP servers (see [MCP Servers](#mcp-servers) below for details). |
 | `bridged_tools` | Host-side Inspect tools to expose via MCP (see [Bridged Tools](#bridged-tools) below for details). |
+| `mcp_ready_timeout` | Seconds to wait for bridged MCP endpoints to serve tools before the agent launch errors. |
 | `centaur` | Run in [Centaur Mode](#centaur-mode), which makes OpenCode available to an Inspect `human_cli()` agent rather than running it unattended. |
 | `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
 | `model` | Model name to use for agent (defaults to main model for task). |
-| `opencode_model` | OpenCode model identifier (`provider/model`) passed to the CLI. Default: `"anthropic/claude-sonnet-4-5"`. The actual model calls still go through the Inspect bridge; this just selects which provider client OpenCode uses to format the request. |
+| `opencode_model` | OpenCode model identifier (`provider/model`) passed to the CLI. Default: `"anthropic/claude-sonnet-4-6"`. The actual model calls still go through the Inspect bridge; this just selects which provider client OpenCode uses to format the request. |
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `session_title` | Fixed title for the {{< meta agent_name >}} session (default `"Inspect eval"`). A fixed title makes {{< meta agent_name >}} skip its automatic title-generation model call; pass `None` to restore it. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -43,6 +45,12 @@ For example, here we specify a custom system prompt:
 
 {{< include _snippets/agent_bridged_tools.md >}}
 
+### Code Mode
+
+By default, OpenCode 2.x gives MCP tools to the model only through Code Mode. The model writes code for an `execute` tool, and that code calls the MCP tools. The bridge runs a bridged tool only for a call that the model proposed. In Code Mode, the model proposes only the `execute` call, so the bridge would deny every bridged tool call.
+
+For this reason, `opencode()` sets `"codemode": false` on each bridged server whose `BridgedToolsSpec` keeps `require_proposal=True`. The model then calls those tools directly. A `BridgedToolsSpec` with `require_proposal=False`, and each server in `mcp_servers`, keep the OpenCode default.
+
 ## Installation
 
 By default, the agent will download the current latest version of {{< meta agent_name >}} and copy it to the sandbox. You can override this behaviour using the `version` option:
@@ -56,7 +64,13 @@ By default, the agent will download the current latest version of {{< meta agent
 
 : {tbl-colwidths=\[25,75\]}
 
+::: callout-note
+The task prompt is delivered to `opencode run` on stdin, which requires {{< meta agent_name >}} 1.14.42 or later (released May 2026). Earlier versions prepend a newline to piped input, and for very short prompts (under 20 characters) that can keep the agent's main conversation from being recognised in the Inspect transcript. This only matters when an older version is already installed in your sandbox image and picked up via `"auto"` or `"sandbox"`; downloaded versions are always recent enough.
+:::
+
 {{< include _snippets/agent_installation.md >}}
+
+{{< include _snippets/agent_binary_provenance.md >}}
 
 {{< include _snippets/agent_centaur.md >}}
 

@@ -1,14 +1,22 @@
+import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Literal, NamedTuple
+from typing import Awaitable, Callable, Literal, NamedTuple, TypeAlias
 
+import anyio
+from inspect_ai.log import transcript
 from inspect_ai.util import SandboxEnvironment, concurrency
 from inspect_ai.util import sandbox as sandbox_env
+from inspect_ai.util._sandbox.identity import (
+    SandboxIdentityError,
+    sandbox_identity_active,
+)
+from pydantic import BaseModel
 
 from inspect_swe._util.trace import trace
 
-from .checksum import verify_checksum
+from .checksum import ChecksumMismatchError, sha256_checksum, verify_checksum
 from .download import download_file
 from .sandbox import (
     SANDBOX_INSTALL_DIR,
@@ -17,6 +25,63 @@ from .sandbox import (
     detect_sandbox_platform,
     sandbox_exec,
 )
+from .shared_install import install_shared_artifact
+
+logger = logging.getLogger(__name__)
+
+# source identifier for the InfoEvents this module writes to the transcript
+AGENT_BINARY_EVENT_SOURCE = "inspect_swe"
+
+AgentBinaryOrigin: TypeAlias = Literal[
+    "download", "cache", "sandbox", "cache_unverified"
+]
+"""Where the agent binary a sample ran came from."""
+
+
+class AgentBinaryInstall(BaseModel):
+    """Provenance of the agent binary a sample actually ran.
+
+    Recorded as the `data` of an `InfoEvent` (`source="inspect_swe"`) each time
+    an agent resolves its binary, so a sample that invokes two agents (or the
+    same agent twice) carries one record per invocation. The event exists
+    because the installed version can differ from the one the task appears to
+    request, and can differ between samples of a single eval:
+    `"stable"`/`"latest"` resolve through a per-process cache with no expiry,
+    so a resumed run, an `eval_set` retry, or a multi-process run can install a
+    newer release for the remaining samples, and `"auto"` takes whatever the
+    sandbox image happens to contain.
+    """
+
+    agent: str
+    """Agent the binary belongs to (e.g. `"claude_code"`)."""
+
+    requested: str
+    """`version=` as the caller passed it: `"auto"`, `"sandbox"`, `"stable"`, `"latest"`, or an explicit version."""
+
+    version: str | None
+    """Concrete version installed. When `origin="sandbox"` the binary was already in the image, so this is the version `codex_cli` reads from `codex --version`, and `None` for the other agents, which do not run the binary to ask."""
+
+    platform: SandboxPlatform | None
+    """Platform the artifact was resolved for. `None` when `origin="sandbox"`, where no platform-specific artifact is chosen and detection would add three sandbox execs to the default path."""
+
+    checksum: str | None
+    """SHA-256 of the host-side artifact this install resolved: the binary itself, or the package archive extracted into the sandbox. `None` when `origin="sandbox"`, where the host never reads the binary.
+
+    Two caveats. It is not always the digest published upstream: an agent that transforms its download (`codex_cli` extracting a single binary from a tarball on pre-`rust-v0.133.0` releases) installs bytes the manifest never described, while a package archive is cached and extracted verbatim and so does match when a manifest was resolved at all.
+
+    An agent whose package is published in another format (`deepseek_harness`, a wheel) records the digest of that downloaded artifact, which does match the one published upstream; the archive extracted into the sandbox is repacked from it.
+
+    And it describes the artifact on the host, not a re-read of the sandbox. When a package for this version is already extracted in the sandbox the write and extract are skipped, so the digest is of the cached archive that install came from rather than of bytes this call placed there.
+    """
+
+    origin: AgentBinaryOrigin
+    """How the binary got into the sandbox.
+
+    - `"download"`: fetched over the network and verified against the resolved digest.
+    - `"cache"`: served from the local cache. This is not a claim of verification. A pinned version read on the fast path is not checked against a digest because none is resolved for it, and neither is a cached artifact for an agent with a `post_download` transform, whose installed bytes cannot be compared against the download digest.
+    - `"sandbox"`: already present in the image; nothing was installed.
+    - `"cache_unverified"`: resolution or download failed; the cached fallback was installed without checksum verification.
+    """
 
 
 class AgentBinaryVersion(NamedTuple):
@@ -27,6 +92,20 @@ class AgentBinaryVersion(NamedTuple):
     # a single binary. requires the source to define package_entrypoint and
     # cached_package_path.
     package: bool = False
+
+
+class AgentBinaryDownload(NamedTuple):
+    """Result of resolving and fetching an agent binary."""
+
+    data: bytes
+    resolved: AgentBinaryVersion
+    # the bytes came off the local cache rather than the network. the caller
+    # cannot infer this: resolution has to run before the cache path is known,
+    # so a successful resolve says nothing about whether anything was fetched.
+    from_cache: bool
+    # digest `data` was verified against (by the download or the cache read),
+    # or None when post_download transformed it after verification
+    verified_checksum: str | None
 
 
 @dataclass
@@ -46,6 +125,35 @@ class AgentBinarySource:
     # archives. required when resolve_version can return package=True.
     package_entrypoint: str | None = None
     cached_package_path: Callable[[str, SandboxPlatform], Path] | None = None
+    # converts a package archive in another format (e.g. a wheel) to tar.gz at
+    # install time, so the cache keeps the checksum-verifiable original
+    package_to_tar_gz: Callable[[bytes], bytes] | None = None
+
+
+def _agent_event_name(source: AgentBinarySource) -> str:
+    """Registry name of the agent (`claude_code`) from its display name ("claude code")."""
+    return source.agent.replace(" ", "_")
+
+
+def record_agent_binary_install(
+    binary_source: AgentBinarySource,
+    *,
+    requested: str,
+    version: str | None,
+    platform: SandboxPlatform | None,
+    checksum: str | None,
+    origin: AgentBinaryOrigin,
+) -> None:
+    """Record which agent binary this sample ran as a transcript `InfoEvent`."""
+    install = AgentBinaryInstall(
+        agent=_agent_event_name(binary_source),
+        requested=requested,
+        version=version,
+        platform=platform,
+        checksum=checksum,
+        origin=origin,
+    )
+    transcript().info(install.model_dump(mode="json"), source=AGENT_BINARY_EVENT_SOURCE)
 
 
 # In-process cache for version resolution results. When many samples run
@@ -55,11 +163,73 @@ class AgentBinarySource:
 # because it only guards synchronous dict reads/writes — never held across
 # an await — and avoids issues with module-level anyio.Lock binding to a
 # stale event loop across multiple anyio.run() calls. No expiry: entries
-# live for the process lifetime. Two callers may race on the same key and
-# both call resolve_version(), but this is benign (same result) and unlikely
-# given the per-binary concurrency(1) lock in ensure_agent_binary_installed.
+# live for the process lifetime.
 _resolve_version_lock = threading.Lock()
 _resolved_versions: dict[tuple[str, str, SandboxPlatform], AgentBinaryVersion] = {}
+# per key: (number of failed resolutions so far, exception from the latest
+# one). Lets callers already queued behind a failing resolution share its
+# exception instead of each retrying in turn — mirrors
+# versioncache.cached_version_resolution's idiom for npm-installed agents.
+_failed_resolutions: dict[tuple[str, str, SandboxPlatform], tuple[int, Exception]] = {}
+
+# SHA-256 of installed host artifacts that have no verified digest (the output
+# of post_download, pinned-version cache reads, the offline fallback), keyed by
+# the cache file the bytes came from and computed once per process: the first
+# install hashes and later ones reuse it. filled under the per-binary install
+# lock, which already serializes the hashing. every write or unlink of a cache
+# file below drops its entry, so a replaced file is hashed again.
+_artifact_checksums: dict[Path, str] = {}
+
+
+def _forget_artifact_checksum(cache_path: Path) -> None:
+    _artifact_checksums.pop(cache_path, None)
+
+
+async def resolve_agent_binary_version(
+    source: AgentBinarySource,
+    version: Literal["stable", "latest"] | str,
+    platform: SandboxPlatform,
+) -> AgentBinaryVersion:
+    """Resolve a binary's version, reusing the result for the process lifetime.
+
+    Concurrent/queued callers for the same (binary, version, platform) key
+    share a single resolution — including its failure, so a burst of samples
+    hitting a rate-limited API produces one error, not one retry per queued
+    sample. Failures are not cached: a call arriving after a failed
+    resolution has completed retries.
+    """
+    cache_key = (source.binary, version, platform)
+    with _resolve_version_lock:
+        cached = _resolved_versions.get(cache_key)
+        if cached is not None:
+            return cached
+        failure = _failed_resolutions.get(cache_key)
+        failures_at_arrival = failure[0] if failure is not None else 0
+
+    # serialize per key so a burst of samples starting together makes one
+    # request rather than one each (in addition to, and independent of, the
+    # per-binary install concurrency(1) lock in ensure_agent_binary_installed)
+    async with concurrency(
+        f"{source.binary}-version-resolution-{version}-{platform}", 1, visible=False
+    ):
+        # another sample may have resolved (or failed) while we were waiting
+        with _resolve_version_lock:
+            cached = _resolved_versions.get(cache_key)
+            if cached is not None:
+                return cached
+            failure = _failed_resolutions.get(cache_key)
+        if failure is not None and failure[0] > failures_at_arrival:
+            raise failure[1]
+
+        try:
+            resolved = await source.resolve_version(version, platform)
+        except Exception as ex:
+            with _resolve_version_lock:
+                _failed_resolutions[cache_key] = (failures_at_arrival + 1, ex)
+            raise
+        with _resolve_version_lock:
+            _resolved_versions[cache_key] = resolved
+        return resolved
 
 
 async def ensure_agent_binary_installed(
@@ -67,9 +237,34 @@ async def ensure_agent_binary_installed(
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
     user: str | None = None,
     sandbox: SandboxEnvironment | None = None,
+    *,
+    sandbox_version: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> str:
+    # `sandbox_version` probes the version of a binary found in the sandbox
+    # (given its path) for the provenance record. only an agent that runs that
+    # probe anyway passes it, so the default path gains no sandbox exec.
+
     # resolve sandbox
     sandbox = sandbox or sandbox_env()
+
+    # `version` is reassigned below ("auto" becomes "stable" when the sandbox
+    # has no binary), and the provenance event reports what the caller asked
+    # for rather than what it was rewritten to
+    requested = version
+
+    # inside a sandbox identity scope a binary found on the member's PATH may
+    # have been placed by a peer and cannot be verified, so "auto" installs a
+    # verified copy and "sandbox" is refused
+    scoped = sandbox_identity_active(sandbox)
+    if scoped and version == "sandbox":
+        raise SandboxIdentityError(
+            f"version='sandbox' is not supported inside a sandbox identity scope: "
+            f"a {source.agent} binary found in the sandbox cannot be verified. Use "
+            "'auto', 'stable', 'latest' or a version number, which install a "
+            "verified copy."
+        )
+    if scoped and version == "auto":
+        version = "stable"
 
     # look in the sandbox first if we need to
     if version == "auto" or version == "sandbox":
@@ -77,6 +272,22 @@ async def ensure_agent_binary_installed(
         if result.success:
             binary_path = result.stdout.strip()
             trace(f"Using {source.agent} installed in sandbox: {binary_path}")
+            # no checksum: the binary predates us and the host never reads
+            # it. no version unless the agent probes it anyway, and platform
+            # is left undetected because that costs three sandbox execs and
+            # this is the default path.
+            record_agent_binary_install(
+                source,
+                requested=requested,
+                version=(
+                    await sandbox_version(binary_path)
+                    if sandbox_version is not None
+                    else None
+                ),
+                platform=None,
+                checksum=None,
+                origin="sandbox",
+            )
             return binary_path
 
         # if version == "sandbox" and we don't find it that's an error
@@ -100,6 +311,8 @@ async def ensure_agent_binary_installed(
         # cache remains the offline fallback.
         binary_bytes: bytes | None = None
         package = False
+        origin: AgentBinaryOrigin = "download"
+        checksum: str | None = None
         if version not in ["stable", "latest"]:
             if source.cached_package_path is not None:
                 binary_bytes = read_cached_file(
@@ -114,37 +327,101 @@ async def ensure_agent_binary_installed(
         # download the binary
         if binary_bytes is None:
             try:
-                binary_bytes, resolved = await download_agent_binary_async(
+                downloaded = await download_agent_binary_async(
                     source, version, platform, trace
                 )
-                resolved_version = resolved.version
-                package = resolved.package
+                binary_bytes = downloaded.data
+                resolved_version = downloaded.resolved.version
+                package = downloaded.resolved.package
+                # resolution succeeding does not mean anything was fetched:
+                # "stable" resolves to a concrete version that is usually
+                # already cached from an earlier eval on this host
+                origin = "cache" if downloaded.from_cache else "download"
+                checksum = downloaded.verified_checksum
+            except ChecksumMismatchError:
+                # integrity failure: the freshly-downloaded (or shared,
+                # already-failed) bytes did not match the expected digest.
+                # never mask this by silently installing unverified bytes
+                # from the legacy single-binary cache — a corrupted cache
+                # or a poisoned download must fail loudly, not fall through.
+                raise
             except Exception:
                 # offline fallback: a pinned version with a cached single
-                # binary still installs (without companion executables)
+                # binary still installs (without companion executables) when
+                # resolution/download failed for a network or availability
+                # reason (checksum failures are excluded above and always
+                # propagate).
                 if version not in ["stable", "latest"]:
                     binary_bytes = read_cached_binary(source, version, platform, None)
                 if binary_bytes is None:
                     raise
+                cache_path = source.cached_binary_path(version, platform)
+                logger.warning(
+                    f"{source.agent} {version} could not be resolved or "
+                    f"downloaded over the network; installing the cached "
+                    f"binary at {cache_path} ({platform}) WITHOUT checksum "
+                    "verification, because no digest can be obtained "
+                    "offline to verify it."
+                )
                 trace(
                     f"Unable to resolve {source.agent} {version}; using cached "
                     f"single binary ({platform})"
                 )
                 resolved_version = version
+                origin = "cache_unverified"
         else:
             # If we got it from cache, version is already the resolved version
             resolved_version = version
+            origin = "cache"
 
-        # write it into the container and return it
+        # Hash under the cache lock so a replacement cannot leave a stale digest.
+        if checksum is None:
+            cache_path = (
+                source.cached_package_path(resolved_version, platform)
+                if package and source.cached_package_path is not None
+                else source.cached_binary_path(resolved_version, platform)
+            )
+            checksum = _artifact_checksums.get(cache_path)
+            if checksum is None:
+                checksum = await anyio.to_thread.run_sync(sha256_checksum, binary_bytes)
+                _artifact_checksums[cache_path] = checksum
+
+    # Serialize installs into the same sandbox without blocking other sandboxes.
+    async with concurrency(
+        f"{source.binary}-sandbox-install-{id(sandbox)}", 1, visible=False
+    ):
         install_path = (
             f"{SANDBOX_INSTALL_DIR}/{source.binary}-{resolved_version}-{platform}"
         )
-        if package:
-            if source.package_entrypoint is None:
-                raise RuntimeError(
-                    f"{source.agent} resolved a package archive but the source "
-                    "does not define a package_entrypoint"
-                )
+        if package and source.package_entrypoint is None:
+            raise RuntimeError(
+                f"{source.agent} resolved a package archive but the source "
+                "does not define a package_entrypoint"
+            )
+
+        async def package_archive() -> bytes:
+            # the archive extracted in the sandbox: the package itself, or its
+            # tar.gz form when the source ships another format. `binary_bytes`
+            # stays the artifact the download digest describes (hashed below).
+            if source.package_to_tar_gz is None:
+                return binary_bytes
+            # cpu-bound, so keep it off the event loop
+            return await anyio.to_thread.run_sync(
+                source.package_to_tar_gz, binary_bytes
+            )
+
+        if scoped:
+            # inside a sandbox identity scope every member runs this binary,
+            # so it is installed and verified as a shared artifact
+            entrypoint = source.package_entrypoint if package else None
+            await install_shared_artifact(
+                sandbox,
+                install_path,
+                await package_archive() if package else binary_bytes,
+                entrypoint,
+            )
+            binary_path = f"{install_path}/{entrypoint}" if entrypoint else install_path
+        elif package:
             binary_path = f"{install_path}/{source.package_entrypoint}"
             # skip write + extract if this version's package is already
             # installed (probe as root to match the extraction below, so a
@@ -157,7 +434,7 @@ async def ensure_agent_binary_installed(
                 # archive (e.g. bin/*, codex-resources/*) stay executable; only
                 # the entrypoint is chmod'd as a belt-and-suspenders measure
                 archive_path = f"{install_path}.tar.gz"
-                await sandbox.write_file(archive_path, binary_bytes)
+                await sandbox.write_file(archive_path, await package_archive())
                 await sandbox_exec(
                     sandbox,
                     f"mkdir -p {install_path} && "
@@ -174,6 +451,15 @@ async def ensure_agent_binary_installed(
             await sandbox_exec(
                 sandbox, f"{binary_path} {source.post_install}", user=user
             )
+        # Record only after the install has landed.
+        record_agent_binary_install(
+            source,
+            requested=requested,
+            version=resolved_version,
+            platform=platform,
+            checksum=checksum,
+            origin=origin,
+        )
         return binary_path
 
 
@@ -182,21 +468,15 @@ async def download_agent_binary_async(
     version: Literal["stable", "latest"] | str,
     platform: SandboxPlatform,
     logger: Callable[[str], None] | None = None,
-) -> tuple[bytes, AgentBinaryVersion]:
+) -> AgentBinaryDownload:
     # resolve logger
     logger = logger or print
 
     # determine version and checksum (cached so concurrent samples don't
-    # repeat upstream API calls that may be rate-limited)
-    cache_key = (source.binary, version, platform)
-    with _resolve_version_lock:
-        cached = _resolved_versions.get(cache_key)
-    if cached is not None:
-        resolved = cached
-    else:
-        resolved = await source.resolve_version(version, platform)
-        with _resolve_version_lock:
-            _resolved_versions[cache_key] = resolved
+    # repeat upstream API calls that may be rate-limited, sharing a failure
+    # too so a queue of samples behind a rate-limited call doesn't each
+    # retry it in turn)
+    resolved = await resolve_agent_binary_version(source, version, platform)
     version = resolved.version
     expected_checksum = resolved.expected_checksum
     download_url = resolved.download_url
@@ -217,11 +497,12 @@ async def download_agent_binary_async(
         cache_checksum = None if source.post_download else expected_checksum
 
     binary_data = read_cached_file(cache_path, cache_checksum)
+    from_cache = binary_data is not None
     if binary_data is None:
         # not in cache, download and verify checksum
         binary_data = await download_file(download_url)
         if not verify_checksum(binary_data, expected_checksum):
-            raise ValueError("Checksum verification failed")
+            raise ChecksumMismatchError("Checksum verification failed")
 
         # apply post-download processing if provided (e.g., extract from tar.gz)
         if not resolved.package and source.post_download is not None:
@@ -237,14 +518,17 @@ async def download_agent_binary_async(
             stale = source.cached_binary_path(version, platform)
             if stale.exists():
                 stale.unlink()
+                _forget_artifact_checksum(stale)
 
         # trace
         logger(f"Downloaded {source.agent} binary: {version} ({platform})")
     else:
         logger(f"Used {source.agent} binary from cache: {version} ({platform})")
 
-    # return data and resolved version
-    return binary_data, resolved
+    # return data, resolved version, whether anything was actually fetched, and
+    # the digest the data was verified against (cache_checksum is exactly the
+    # digest that still describes the returned bytes)
+    return AgentBinaryDownload(binary_data, resolved, from_cache, cache_checksum)
 
 
 def read_cached_binary(
@@ -272,6 +556,7 @@ def read_cached_file(cache_path: Path, expected_checksum: str | None) -> bytes |
         return binary_data
     else:
         cache_path.unlink()
+        _forget_artifact_checksum(cache_path)
         return None
 
 
@@ -282,6 +567,7 @@ def write_cached_file(
 ) -> None:
     with open(cache_path, "wb") as f:
         f.write(binary_data)
+    _forget_artifact_checksum(cache_path)
 
     _cleanup_binary_cache(source, keep_count=3)
 
@@ -297,3 +583,4 @@ def _cleanup_binary_cache(source: AgentBinarySource, keep_count: int = 5) -> Non
     files_to_remove = cache_files[:-keep_count]
     for file_path in files_to_remove:
         file_path.unlink()
+        _forget_artifact_checksum(file_path)

@@ -8,17 +8,22 @@ reference: inspect_swe
 
 ### claude_code
 ### codex_cli
+### deepseek_harness
 ### gemini_cli
 ### opencode
 ### mini_swe_agent
 ### antigravity
+### pi
 
 ## Binaries
 
 ### download_agent_binary
 ### cached_agent_binaries
+### resolve_agent_version
 ### download_wheels_tarball
 ### AgentBinary
+### AgentBinaryInstall
+### AgentBinaryOrigin
 ### SandboxPlatform
 
 ## ACP

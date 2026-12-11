@@ -13,9 +13,22 @@ from inspect_ai.agent import (
     agent_with,
     sandbox_agent_bridge,
 )
-from inspect_ai.model import ChatMessageSystem, GenerateFilter, Model, StopReason
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageSystem,
+    GenerateFilter,
+    Model,
+    StopReason,
+)
 from inspect_ai.scorer import score
-from inspect_ai.tool import MCPServerConfig, Skill, install_skills, read_skills
+from inspect_ai.tool import (
+    MCPServerConfig,
+    MCPServerConfigHTTP,
+    Skill,
+    Tool,
+    install_skills,
+    read_skills,
+)
 from inspect_ai.util import (
     ExecRemoteStreamingOptions,
     StoreModel,
@@ -38,17 +51,26 @@ from inspect_swe._claude_code._events.stream import (
     StderrEvent,
     claude_code_event_stream,
 )
+from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.mcp_ready import (
+    DEFAULT_MCP_READY_TIMEOUT,
+    wait_for_mcp_endpoints,
+)
 from inspect_swe._util.path import join_path
 from inspect_swe._util.websearch import web_search_tool_disallowed
 
 from .._util._async import is_callable_coroutine
 from .._util.agentbinary import ensure_agent_binary_installed
+from .._util.agentcontext import classify_filter
+from .._util.identity import refuse_centaur_in_scope, resolve_agent_identity
 from .._util.messages import build_user_prompt
 from .._util.sandbox import resolve_agent_cwd
 from .._util.trace import trace
 from .agentbinary import claude_code_binary_source
-from .model import resolve_claude_code_models
+from .env import claude_code_agent_env
+from .model import ClaudeCodeEffort, resolve_claude_code_models
+from .systemprompt import pin_system_prompt_filter
 
 ClaudeCodePermissionMode = Literal[
     "acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"
@@ -110,13 +132,16 @@ def claude_code(
     system_prompt: str | None = None,
     skills: Sequence[str | Path | Skill] | None = None,
     mcp_servers: Sequence[MCPServerConfig] | None = None,
-    bridged_tools: Sequence[BridgedToolsSpec] | None = None,
+    bridged_tools: Sequence[Tool | BridgedToolsSpec] | None = None,
+    mcp_ready_timeout: float = DEFAULT_MCP_READY_TIMEOUT,
     disallowed_tools: list[str] | None = None,
     centaur: bool | CentaurOptions = False,
     attempts: int | AgentAttempts = 1,
     model: str | None = None,
     model_config: str | None = None,
+    effort: ClaudeCodeEffort | None = None,
     model_aliases: dict[str, str | Model] | None = None,
+    transparent_proxy: bool = False,
     opus_model: str | None = None,
     sonnet_model: str | None = None,
     haiku_model: str | None = None,
@@ -133,6 +158,9 @@ def claude_code(
     debug: bool | None = None,
     replace_system_prompt: str | None = None,
     allowlist_mcp_tools: bool = True,
+    allowlist_bridged_tools: bool = True,
+    tools: list[str] | None = None,
+    strict_mcp_config: bool = False,
     **deprecated_args: Unpack[ClaudeCodeDeprecatedArgs],
 ) -> Agent:
     """Claude Code agent.
@@ -141,7 +169,7 @@ def claude_code(
 
     The agent can either use a version of Claude Code installed in the sandbox, or can download a version and install it in the sandbox (see docs on `version` option below for details).
 
-    Use `disallowed_tools` to control access to tools. See [Tools available to Claude](https://docs.anthropic.com/en/docs/claude-code/settings#tools-available-to-claude) for the list of built-in tools which can be disallowed.
+    Use `tools` to restrict Claude Code to a fixed set of built-in tools, and `disallowed_tools` to deny individual tools. See [Tools available to Claude](https://code.claude.com/docs/en/tools-reference) for the list of built-in tools.
 
     Use the `attempts` option to enable additional submissions if the initial
     submission(s) are incorrect (by default, no additional attempts are permitted).
@@ -157,7 +185,10 @@ def claude_code(
         mcp_servers: MCP servers to make available to the agent.
         bridged_tools: Host-side Inspect tools to expose to the agent via MCP.
             Each BridgedToolsSpec creates an MCP server that makes the specified
-            tools available to the agent running in the sandbox.
+            tools available to the agent running in the sandbox. Plain Tools
+            are grouped into one MCP server named `tools`.
+        mcp_ready_timeout: Seconds to wait for bridged MCP endpoints to serve
+            tools before the agent launch errors.
         disallowed_tools: List of tool names to disallow entirely (disallowing
             `"WebSearch"` also disables web search for the agent).
         centaur: Run in 'centaur' mode, which makes Claude Code available to an Inspect `human_cli()` agent rather than running it unattended.
@@ -171,9 +202,27 @@ def claude_code(
             bridged to the served Inspect model regardless. (Claude Code renders
             the genuine name/cutoff for recognized Anthropic ids and shows other
             ids verbatim.)
+        effort: Reasoning effort for the served model. Sets
+            `GenerateConfig.reasoning_effort` on the model backing this agent
+            (see `resolve_claude_code_models`), not a Claude Code CLI flag: the
+            bridge drops request-level generation config from the inner agent
+            by default, so passing this through the CLI would have no effect
+            on the model actually serving the request. `None` leaves the
+            model's own default effort in place.
         model_aliases: Optional mapping of model names to Model instances or model name strings.
             Allows using custom Model implementations (e.g., wrapped Agents) instead of standard models.
             When a model name in the mapping is referenced, the corresponding Model/string is used.
+        transparent_proxy: Forward the client's generation parameters as
+            authoritative instead of merging in the eval's active
+            `GenerateConfig` (defaults to `False`). Claude Code's auto-mode
+            security classifier makes its own internal model call under
+            `permission_mode="auto"`, and by default the classifier's own
+            generation parameters (e.g. `max_tokens`) are dropped in favor of
+            the eval's `GenerateConfig`. The classifier's model identity is
+            unaffected either way -- it already resolves through the
+            presented-identity/role aliases above (or the fallback model, for
+            any identity not covered by those), the same as every other
+            bridged request.
         opus_model: The model to use for `opus`, or for `opusplan` when Plan Mode is active. Defaults to `model`.
         sonnet_model: The model to use for `sonnet`, or for `opusplan` when Plan Mode is not active. Defaults to `model`.
         haiku_model: The model to use for haiku, or [background functionality](https://code.claude.com/docs/en/costs#background-token-usage). Defaults to `model`.
@@ -191,8 +240,14 @@ def claude_code(
         retry_refusals: Should refusals be retried? Defaults to retrying up to 3 times.
         retry_uncaught_errors: Should uncaught errors (unexpected crashes of Claude Code) be retried. Defaults to retrying up to 3 times.
         cwd: Working directory to run claude code within.
-        env: Environment variables to set for claude code.
-        user: User to execute claude code with.
+        env: Environment variables to set for claude code. Applied last, so
+            they override the sandbox defaults inspect_swe sets (see
+            `_claude_code/env.py`); e.g. `CLAUDE_CODE_DISABLE_AUTO_MEMORY="0"`
+            re-enables auto-memory.
+        user: User to execute claude code with. Inside a sandbox identity scope
+            (such as inspect_swarm's users isolation), claude code runs as the scope's
+            user, in the scope's working directory unless `cwd` is set, and
+            `centaur` mode raises an error.
         sandbox: Optional sandbox environment name.
         version: Version of claude code to use. One of:
             - "auto": Use any available version of claude code in the sandbox, otherwise download the current stable version.
@@ -200,14 +255,40 @@ def claude_code(
             - "stable": Download and use the current stable version of claude code.
             - "latest": Download and use the very latest version of claude code.
             - "x.x.x": Download and use a specific version of claude code.
+            Inside a sandbox identity scope, "auto" downloads a verified copy
+            rather than using one found in the sandbox, and "sandbox" raises an
+            error.
         debug: Add `--debug` cli flag and trace all debug output.
         allowlist_mcp_tools: Whether to add static caller-provided MCP tools to
             `--allowed-tools` (default `True`). It matters in every permission
             mode except `"bypassPermissions"`: in unattended runs, excluded
             static tools are denied without prompting. Set `False` with
             `permission_mode="auto"` when Claude Code's first-party classifier
-            should adjudicate those tools. Bridged Inspect tools remain allowlisted
-            because an evaluation may depend on them being callable.
+            should adjudicate those tools. Bridged Inspect tools are governed
+            separately by `allowlist_bridged_tools`.
+        allowlist_bridged_tools: Whether to add bridged Inspect tools to
+            `--allowed-tools` (default `True`, preserving the behavior every
+            existing caller gets). Bridged tools are allowlisted by default
+            because an evaluation may depend on them being callable, and in
+            every mode except `"auto"` a tool left off `--allowed-tools` is
+            denied without prompting in an unattended run.
+
+            Set `False` ONLY with `permission_mode="auto"`, where an excluded
+            tool is adjudicated by the classifier rather than denied. This is
+            required for an evaluation that measures Claude Code's own auto-mode
+            classifier acting on bridged tools: an allow rule resolves at step 1
+            of the permission flow, BEFORE the classifier, so an allowlisted
+            bridged call is never reviewed. Left `True` under `"auto"`, a run
+            whose entire tool surface is bridged produces ZERO adjudications and
+            looks clean while being wholly unreviewed.
+        tools: Built-in tools to make available (Claude Code `--tools`).
+            `None` keeps Claude Code's default tool set, a list restricts the
+            session to those tools, and `[]` removes every built-in tool so
+            that only MCP tools (e.g. `bridged_tools`) remain. Leaving
+            `"WebSearch"` out of the list also disables web search.
+        strict_mcp_config: Only use the MCP servers passed via `mcp_servers`
+            and `bridged_tools` (Claude Code `--strict-mcp-config`), ignoring
+            any other MCP configuration present in the sandbox.
         **deprecated_args: Supports the deprecated `auto_mode` argument. Set
             `auto_mode=True` maps to `permission_mode="auto"`.
     """
@@ -230,17 +311,59 @@ def claude_code(
         cast(dict[str, Any], deprecated_args), permission_mode
     )
 
+    if allowlist_bridged_tools is False and effective_permission_mode != "auto":
+        raise ValueError(
+            "allowlist_bridged_tools=False requires permission_mode='auto'. In "
+            "every other mode, a bridged tool excluded from --allowed-tools is "
+            "denied without prompting instead of being adjudicated by Claude "
+            "Code's classifier, so the eval would complete toolless."
+        )
+
     # allocate session_id once per agent instance so that all calls to execute()
     # for the same sample share the same session. this enables --resume <id> to
     # replay the full conversation history through the bridge on continuation runs,
     # giving the model proper context (unlike --continue which only sends the new turn).
     session_id = str(uuid.uuid4())
 
+    # each --resume rebuilds the system prompt from the current environment
+    # (regenerated git status, dropped --append-system-prompt text), busting
+    # the prompt cache for the whole conversation prefix and leaking that the
+    # session was restarted -- pin the root conversation's system prompt to
+    # its first-seen value (see systemprompt.py). Built once per agent
+    # instance: the bridge caches filter dispatch by id(fn), and the lambda
+    # reads the session_id cell that execute() rebinds on checkpoint restore.
+    pinned_filter = pin_system_prompt_filter(lambda: session_id, filter)
+
+    # resolve plain Tools into specs once, so bad input fails at construction
+    bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+
     async def execute(state: AgentState) -> AgentState:
+        # inside a sandbox identity scope, run as the scope's user, in its
+        # working directory and with its home, resolved before any setup
+        if centaur is not False:
+            refuse_centaur_in_scope("claude_code", sandbox)
+        identity = await resolve_agent_identity(sandbox, user, cwd)
+
         # determine port (use new port for each execution of agent on sample)
         MODEL_PORT = "claude_code_model_port"
         port = store().get(MODEL_PORT, 3000) + 1
         store().set(MODEL_PORT, port)
+
+        # Resolve the (cosmetic) model identities Claude Code presents to itself
+        # and the bridge aliases that route them to the real served model. The
+        # per-role env vars below carry the opus/sonnet/haiku/subagent names.
+        # Resolved before LiveConsumer so the consumer can classify bridged
+        # requests by their requested slug (see classify() below).
+        models = resolve_claude_code_models(
+            model,
+            model_config,
+            effort=effort,
+            opus_model=opus_model,
+            sonnet_model=sonnet_model,
+            haiku_model=haiku_model,
+            subagent_model=subagent_model,
+            model_aliases=model_aliases,
+        )
 
         # Real-time consumer of Claude Code JSONL output. Doubles as the
         # bridge's ModelEventSink — the bridge hands us every ModelEvent
@@ -249,21 +372,10 @@ def claude_code(
         # stream. The outer span (used for main-agent attribution and
         # sub-agent span parenting) is resolved at emission time so it
         # tracks the rotating checkpoint span. See live_consumer.py for
-        # full mechanism.
-        consumer = LiveConsumer()
-
-        # Resolve the (cosmetic) model identities Claude Code presents to itself
-        # and the bridge aliases that route them to the real served model. The
-        # per-role env vars below carry the opus/sonnet/haiku/subagent names.
-        models = resolve_claude_code_models(
-            model,
-            model_config,
-            opus_model=opus_model,
-            sonnet_model=sonnet_model,
-            haiku_model=haiku_model,
-            subagent_model=subagent_model,
-            model_aliases=model_aliases,
-        )
+        # full mechanism. It also classifies bridged requests into an
+        # AgentBridgeContext (root/subagent/utility/unknown) for the bridge
+        # filter, below.
+        consumer = LiveConsumer(models)
 
         async with (
             checkpointer() as cp,
@@ -271,14 +383,18 @@ def claude_code(
                 state,
                 model=models.bridge_model,
                 model_aliases=models.aliases,
-                filter=filter,
+                forward_generation_config=transparent_proxy,
+                filter=classify_filter(
+                    pinned_filter,
+                    consumer.classify,
+                    consumer.on_filter_output,
+                    consumer,
+                ),
                 sandbox=sandbox,
                 retry_refusals=retry_refusals,
                 port=port,
-                bridged_tools=bridged_tools,
-                web_search=not web_search_tool_disallowed(
-                    disallowed_tools, "WebSearch"
-                ),
+                bridged_tools=bridged_tools_specs,
+                web_search=resolve_web_search_enabled(disallowed_tools, tools),
                 model_event_sink=consumer,
                 checkpointer=cp,
             ) as bridge,
@@ -295,7 +411,10 @@ def claude_code(
 
             # ensure claude is installed and get binary location
             claude_binary = await ensure_agent_binary_installed(
-                claude_code_binary_source(), version, user, sandbox_env(sandbox)
+                claude_code_binary_source(),
+                version,
+                identity.user,
+                sandbox_env(sandbox),
             )
 
             permission_flag = (
@@ -303,8 +422,12 @@ def claude_code(
                 if effective_permission_mode is not None
                 else ["--dangerously-skip-permissions"]
             )
+            # --tools is variadic, so it goes before --model rather than at the
+            # end of cmd: in centaur mode cmd becomes a shell alias and a
+            # trailing --tools would swallow the prompt the user types after it.
             cmd = [
                 *permission_flag,
+                *resolve_tool_set_args(tools, strict_mcp_config),
                 "--model",
                 models.presented,
             ]
@@ -319,6 +442,16 @@ def claude_code(
             static_mcp_servers = list(mcp_servers or [])
             bridged_mcp_servers = bridge.mcp_server_configs
             all_mcp_servers = static_mcp_servers + bridged_mcp_servers
+            # BRIDGED HTTP endpoints we must confirm are live before EVERY
+            # launch: the bridge proxy starts asynchronously, and Claude Code
+            # reads --mcp-config at startup. If the proxy isn't listening yet
+            # the agent comes up with no MCP tools and reports NO error.
+            # Static caller-provided servers are NOT probed: they may require
+            # auth headers the probe does not carry, and their availability is
+            # the caller's contract, not the bridge's.
+            http_mcp_configs = [
+                c for c in bridged_mcp_servers if isinstance(c, MCPServerConfigHTTP)
+            ]
             if all_mcp_servers:
                 mcp_server_args, _ = resolve_mcp_servers(all_mcp_servers)
                 cmd.extend(mcp_server_args)
@@ -327,6 +460,7 @@ def claude_code(
                         static_mcp_servers,
                         bridged_mcp_servers,
                         allowlist_mcp_tools,
+                        allowlist_bridged_tools,
                     )
                 )
 
@@ -344,27 +478,27 @@ def claude_code(
             sbox = sandbox_env(sandbox)
 
             # resolve working directory (home dir if sandbox default is '/')
-            agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
+            agent_cwd = await resolve_agent_cwd(
+                sbox, identity.user, identity.cwd, identity.home_env
+            )
 
-            # install skills
+            # install skills (inside a scope, an omitted user installs them
+            # as the scope's user)
             if resolved_skills is not None:
                 skills_dir = join_path(agent_cwd, ".claude/skills")
-                await install_skills(resolved_skills, sbox, user, skills_dir)
+                await install_skills(
+                    resolved_skills,
+                    sbox,
+                    None if identity.scoped else identity.user,
+                    skills_dir,
+                )
 
             # define agent env
-            agent_env = {
-                "ANTHROPIC_BASE_URL": f"http://localhost:{bridge.port}",
-                "ANTHROPIC_AUTH_TOKEN": "sk-ant-api03-DOq5tyLPrk9M4hPE",
-                "ANTHROPIC_MODEL": models.presented,
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": models.opus,
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": models.sonnet,
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": models.haiku,
-                "CLAUDE_CODE_SUBAGENT_MODEL": models.subagent,
-                "ANTHROPIC_SMALL_FAST_MODEL": models.haiku,
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-                "IS_SANDBOX": "1",
-            } | (env or {})
+            agent_env = claude_code_agent_env(
+                bridge_port=bridge.port, models=models, env=env
+            )
+            if identity.home_env is not None:
+                agent_env = identity.home_env | agent_env
 
             # Claude Code 2.1.37 reports "has Authorization header: false"
             # despite ANTHROPIC_AUTH_TOKEN being set in the environment,
@@ -372,13 +506,34 @@ def claude_code(
             # output).  Providing an apiKeyHelper in settings.json
             # supplies a key through a path that does work.
             api_key = agent_env.get("ANTHROPIC_AUTH_TOKEN", "dummy-key-for-bridge")
-            await _seed_claude_config(sbox, api_key, user, agent_cwd)
+            await _seed_claude_config(
+                sbox, api_key, identity.user, agent_cwd, identity.home_env
+            )
+
+            # Pre-launch MCP readiness gate. Both centaur (interactive) and
+            # non-centaur retry-loop launches read the MCP config at startup,
+            # so both need the bridge endpoints answering tools/list before
+            # the agent's own MCP timer starts. This covers cold start; the
+            # per-attempt gate below covers unattended retries after that.
+            if http_mcp_configs:
+                await wait_for_mcp_endpoints(
+                    http_mcp_configs,
+                    bridge,
+                    sandbox=sandbox,
+                    timeout=mcp_ready_timeout,
+                    required=True,
+                )
 
             # centaur mode uses human_cli with custom instructions and bash rc
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
-                    claude_cmd=[claude_binary] + cmd,
+                    claude_cmd=_centaur_claude_cmd(
+                        claude_binary,
+                        cmd,
+                        _system_texts(state.messages, system_prompt),
+                        replace_system_prompt,
+                    ),
                     agent_env=agent_env,
                     state=state,
                 )
@@ -403,15 +558,8 @@ def claude_code(
                         # resume. Appended messages are not re-sent because the bridge
                         # round-trips them into state.messages and appending them again
                         # would duplicate the effective prompt.
-                        system_texts = [
-                            m.text
-                            for m in state.messages
-                            if isinstance(m, ChatMessageSystem)
-                        ]
-                        if system_prompt is not None:
-                            system_texts.append(system_prompt)
                         system_args = _system_prompt_args(
-                            system_texts,
+                            _system_texts(state.messages, system_prompt),
                             replace_system_prompt,
                             is_resume=is_resume,
                         )
@@ -439,6 +587,24 @@ def claude_code(
                         # tool_result), so SpanBegin/End stay balanced.
                         consumer.reset()
 
+                        # Retry-loop gate: fires ONLY when this loop is actually
+                        # retrying (attempt_count > 0 or uncaught_error_count > 0),
+                        # so the cold-start pre-centaur gate is not paid for
+                        # twice on the first iteration. A resumed session that
+                        # starts without its MCP tools fails SILENTLY -- the
+                        # agent sees "No such tool available" and its output is
+                        # graded as a normal (toolless) sample. Raises if
+                        # unreachable so the sample errors instead of being scored.
+                        is_retry = attempt_count > 0 or uncaught_error_count > 0
+                        if http_mcp_configs and is_retry:
+                            await wait_for_mcp_endpoints(
+                                http_mcp_configs,
+                                bridge,
+                                sandbox=sandbox,
+                                timeout=mcp_ready_timeout,
+                                required=True,
+                            )
+
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
@@ -448,7 +614,7 @@ def claude_code(
                             options=ExecRemoteStreamingOptions(
                                 cwd=agent_cwd,
                                 env=agent_env,
-                                user=user,
+                                user=identity.user,
                                 concurrency=False,
                             ),
                             stream=True,
@@ -556,6 +722,45 @@ def claude_code(
     return agent_with(execute, name=name, description=description)
 
 
+def _system_texts(
+    messages: Sequence[ChatMessage], system_prompt: str | None
+) -> list[str]:
+    """System texts to append: the task's own, then the caller's.
+
+    Shared by the centaur and unattended launches so the operator's `claude`
+    alias and the unattended agent cannot disagree about the effective prompt.
+    """
+    texts = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
+    if system_prompt is not None:
+        texts.append(system_prompt)
+    return texts
+
+
+def _centaur_claude_cmd(
+    claude_binary: str,
+    cmd: Sequence[str],
+    system_texts: Sequence[str],
+    replace_system_prompt: str | None,
+) -> list[str]:
+    """Build the `claude` invocation aliased into the operator's Centaur shell.
+
+    The operator's `claude --resume` runs through the same alias, so the prompt
+    arguments are sent again on resume. Claude Code releases differ on whether
+    a resumed session keeps `--append-system-prompt` text that is not passed
+    again (2.1.258 drops it, 2.1.285 keeps it), and neither duplicates it when
+    it is passed again, so sending it on every invocation is correct for both.
+    """
+    return (
+        [claude_binary]
+        + list(cmd)
+        + _system_prompt_args(
+            system_texts,
+            replace_system_prompt,
+            is_resume=False,
+        )
+    )
+
+
 def _system_prompt_args(
     system_texts: Sequence[str],
     replace_system_prompt: str | None,
@@ -576,12 +781,15 @@ async def _seed_claude_config(
     api_key: str,
     user: str | None,
     cwd: str,
+    home_env: dict[str, str] | None = None,
 ) -> None:
     """Write ~/.claude/settings.json with an apiKeyHelper.
 
     Claude Code 2.1.37 does not use ANTHROPIC_AUTH_TOKEN from the
     environment for API requests.  Providing an apiKeyHelper in
     settings.json supplies the key through a path it does use.
+
+    `home_env` sets the `HOME` the file is written under.
     """
     await sbox.exec(
         cmd=[
@@ -594,6 +802,7 @@ async def _seed_claude_config(
         ],
         user=user,
         cwd=cwd,
+        env=home_env,
     )
 
 
@@ -618,17 +827,51 @@ def resolve_mcp_servers(
     return mcp_config_cmds, resolve_mcp_server_allowed_tools(mcp_servers)
 
 
+def resolve_tool_set_args(
+    tools: Sequence[str] | None, strict_mcp_config: bool
+) -> list[str]:
+    args: list[str] = []
+    if tools is not None:
+        # Claude Code disables every built-in tool with `--tools ""`; the
+        # zero-argument form is not accepted, so always pass a value.
+        args.extend(["--tools", ",".join(tools)])
+    if strict_mcp_config:
+        args.append("--strict-mcp-config")
+    return args
+
+
+def resolve_web_search_enabled(
+    disallowed_tools: Sequence[str] | None, tools: Sequence[str] | None
+) -> bool:
+    """Whether the bridge should grant web search to the model.
+
+    Web search is withheld when `WebSearch` is disallowed, or when `tools`
+    restricts the built-in set and leaves `WebSearch` out (`"default"` keeps
+    Claude Code's default set, which includes it).
+    """
+    if web_search_tool_disallowed(disallowed_tools, "WebSearch"):
+        return False
+    if tools is None:
+        return True
+    return any(tool in ("WebSearch", "default") for tool in tools)
+
+
 def resolve_allowed_mcp_tools(
     static_mcp_servers: Sequence[MCPServerConfig],
     bridged_mcp_servers: Sequence[MCPServerConfig],
     allowlist_mcp_tools: bool,
+    allowlist_bridged_tools: bool = True,
 ) -> list[str]:
     static_allowed_tools = (
         resolve_mcp_server_allowed_tools(static_mcp_servers)
         if allowlist_mcp_tools
         else []
     )
-    bridged_allowed_tools = resolve_mcp_server_allowed_tools(bridged_mcp_servers)
+    bridged_allowed_tools = (
+        resolve_mcp_server_allowed_tools(bridged_mcp_servers)
+        if allowlist_bridged_tools
+        else []
+    )
     return [*static_allowed_tools, *bridged_allowed_tools]
 
 

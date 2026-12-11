@@ -13,17 +13,9 @@ from acp import RequestError, connect_to_agent
 from acp.client.connection import ClientSideConnection
 from acp.interfaces import Client
 from acp.schema import (
-    AgentMessageChunk,
-    AgentPlanContentUpdate,
-    AgentPlanRemovedUpdate,
-    AgentPlanUpdate,
-    AgentThoughtChunk,
     AllowedOutcome,
-    AvailableCommandsUpdate,
-    ConfigOptionUpdate,
     CreateElicitationResponse,
     CreateTerminalResponse,
-    CurrentModeUpdate,
     ElicitationMode,
     EnvVariable,
     KillTerminalResponse,
@@ -31,13 +23,8 @@ from acp.schema import (
     ReadTextFileResponse,
     ReleaseTerminalResponse,
     RequestPermissionResponse,
-    SessionInfoUpdate,
     TerminalOutputResponse,
-    ToolCallProgress,
-    ToolCallStart,
     ToolCallUpdate,
-    UsageUpdate,
-    UserMessageChunk,
     WaitForTerminalExitResponse,
     WriteTextFileResponse,
 )
@@ -92,22 +79,7 @@ class DefaultClient(Client):
         )
 
     async def session_update(
-        self,
-        session_id: str,
-        update: UserMessageChunk
-        | AgentMessageChunk
-        | AgentThoughtChunk
-        | ToolCallStart
-        | ToolCallProgress
-        | AgentPlanUpdate
-        | AgentPlanContentUpdate
-        | AgentPlanRemovedUpdate
-        | AvailableCommandsUpdate
-        | CurrentModeUpdate
-        | ConfigOptionUpdate
-        | SessionInfoUpdate
-        | UsageUpdate,
-        **kwargs: Any,
+        self, session_id: str, update: object, **kwargs: Any
     ) -> None:
         logger.debug("ACP update [%s]: %s", session_id, type(update).__name__)
 
@@ -164,6 +136,31 @@ class DefaultClient(Client):
         raise _unsupported_capability_request("elicitation/create")
 
     async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+        pass
+
+    # These MCP stubs type-check against agent-client-protocol 1.0 and 1.1.
+    # Only 1.0 has connect_mcp and disconnect_mcp, and mcp_message differs.
+    async def connect_mcp(self, server_id: str, **kwargs: Any) -> Any:
+        raise _unsupported_capability_request("mcp/connect")
+
+    async def disconnect_mcp(self, connection_id: str, **kwargs: Any) -> Any:
+        raise _unsupported_capability_request("mcp/disconnect")
+
+    async def mcp_message(self, *args: Any, **kwargs: Any) -> Any:
+        raise _unsupported_capability_request("mcp/message")
+
+    async def notify_mcp(
+        self,
+        connection_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        pass
+
+    async def auth_status_update(
+        self, state: str, accounts: list[Any] | None = None, **kwargs: Any
+    ) -> None:
         pass
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:

@@ -6,13 +6,27 @@ from inspect_ai.dataset import Sample
 from inspect_ai.model import ChatMessageUser
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import SandboxEnvironmentType
-from inspect_swe import claude_code, codex_cli, gemini_cli, mini_swe_agent, opencode
+from inspect_swe import (
+    claude_code,
+    codex_cli,
+    deepseek_harness,
+    gemini_cli,
+    mini_swe_agent,
+    opencode,
+    pi,
+)
 
 
 @solver
 def multi_call_solver(
     agent_type: Literal[
-        "claude_code", "codex_cli", "gemini_cli", "mini_swe_agent", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "mini_swe_agent",
+        "opencode",
+        "pi",
     ],
 ) -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -23,12 +37,16 @@ def multi_call_solver(
                 agent = claude_code(system_prompt=system_prompt)
             case "codex_cli":
                 agent = codex_cli(system_prompt=system_prompt)
+            case "deepseek_harness":
+                agent = deepseek_harness(system_prompt=system_prompt)
             case "gemini_cli":
                 agent = gemini_cli(system_prompt=system_prompt)
             case "mini_swe_agent":
                 agent = mini_swe_agent(system_prompt=system_prompt)
             case "opencode":
                 agent = opencode(system_prompt=system_prompt)
+            case "pi":
+                agent = pi(system_prompt=system_prompt)
 
         # first run
         agent_state = await run(agent, state.messages)
@@ -56,7 +74,13 @@ def multi_call_solver(
 @task
 def multi_call(
     agent: Literal[
-        "claude_code", "codex_cli", "gemini_cli", "mini_swe_agent", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "mini_swe_agent",
+        "opencode",
+        "pi",
     ] = "claude_code",
     sandbox: SandboxEnvironmentType | None = "docker",
 ) -> Task:

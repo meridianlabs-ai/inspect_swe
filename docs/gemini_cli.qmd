@@ -19,6 +19,7 @@ The following options are supported for customizing the behavior of the agent:
 | `skills` | Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent. |
 | `mcp_servers` | MCP servers (see [MCP Servers](#mcp-servers) below for details). |
 | `bridged_tools` | Host-side Inspect tools to expose via MCP (see [Bridged Tools](#bridged-tools) below for details). |
+| `mcp_ready_timeout` | Seconds to wait for bridged MCP endpoints to serve tools before the agent launch errors. |
 | `web_search` | Enable the agent's web search tool (defaults to `True`). |
 | `centaur` | Run in [Centaur Mode](#centaur-mode), which makes Gemini CLI available to an Inspect `human_cli()` agent rather than running it unattended. |
 | `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
@@ -46,16 +47,20 @@ For example, here we specify a custom system prompt:
 
 ## Installation
 
-By default, the agent will download the current stable version of {{< meta agent_name >}} and copy it to the sandbox. You can override this behaviour using the `version` option:
+By default, the agent will download the `"latest"` version of {{< meta agent_name >}} described below and copy it to the sandbox. You can override this behaviour using the `version` option:
 
 | Option | Description |
 |------------------------------------|------------------------------------|
-| `"auto"` | Use any available version of {{< meta agent_name >}} in the sandbox, otherwise download the latest version. |
+| `"auto"` | Use any available version of {{< meta agent_name >}} in the sandbox, otherwise download the same version as `"latest"`. |
 | `"sandbox"` | Use the version of {{< meta agent_name >}} in the sandbox (raises `RuntimeError` if not available in the sandbox) |
-| `"latest"` | Download and use the very latest version. |
-| `"x.x.x-preview.y"` | Download and use a specific version number. |
+| `"latest"` | Download and use the newest release that is at least 7 days old. |
+| `"x.x.x"` | Download and use a specific version number. |
 
 : {tbl-colwidths=\[25,75\]}
+
+{{< meta agent_name >}} is installed with `npm install` on the host and then copied to the sandbox. The install uses only releases that have been on npm for at least 7 days, for {{< meta agent_name >}} and for each of its dependencies. A specific version that is less than 7 days old fails to install. Package install scripts do not run.
+
+On npm 11.10 to 11.14, a `min-release-age` setting in your `.npmrc` makes this install fail with "--min-release-age cannot be provided when using --before". Upgrade to npm 11.15 or later, or remove the setting.
 
 {{< include _snippets/agent_installation.md >}}
 

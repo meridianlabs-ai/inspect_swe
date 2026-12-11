@@ -14,8 +14,12 @@ inspect-docs:
       contents:
         - href: claude_code.qmd
         - href: codex_cli.qmd
+        - href: deepseek_harness.qmd
         - href: gemini_cli.qmd
         - href: kimi_code.qmd
         - href: opencode.qmd
         - href: mini_swe_agent.qmd
         - href: antigravity.qmd
+        - href: pi.qmd
+    - text: Sub-Agent Context
+      href: sub-agent-context.qmd
