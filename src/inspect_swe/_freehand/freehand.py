@@ -280,9 +280,12 @@ def follow_main_thread(state: AgentState, span_id: str | None) -> None:
     The bridge picks the conversation that becomes `state.messages` by matching
     each request against the one it is tracking, which starts with the task
     message. Freehand lets the model edit its transcript, and an edit that
-    removes or rewrites the task message breaks that match: the bridge keeps the
-    last conversation that still matched, and the model's final answer never
-    reaches `state.output`. Freehand runs a single thread (its only other call,
+    removes or rewrites the task message breaks that match. The bridge does not
+    stop tracking for good: it parks the unmatched call and adopts it when the
+    next call extends it. But when the run ends within one call of the edit,
+    nothing adopts the parked call, so the state stays on the last conversation
+    that matched and the model's final answer never reaches `state.output`.
+    Freehand runs a single thread (its only other call,
     the summarizer, sends no tools), so its last call with tools in this agent's
     span is the main thread. When the bridge's output is an earlier main-thread
     call's, take the state from the last one. An output no model call produced

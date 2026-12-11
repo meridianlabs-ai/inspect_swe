@@ -1,8 +1,10 @@
 """Freehand edits of the task message, end to end in docker with a scripted model.
 
 Freehand lets the model rewrite its own transcript.json. An edit that removes or
-rewrites the task message breaks the bridge's tracking of the main thread
-(it matches requests by the conversation's opening messages), so without
+rewrites the task message breaks the bridge's match on the main thread (it
+matches requests by the conversation's opening messages). The bridge parks the
+unmatched call and adopts it when the next call extends it, but a run that ends
+within one call of the edit leaves nothing to adopt it, so without
 `follow_main_thread` the sample ends on a stale tool-call turn instead of the
 model's final answer. No API key is needed: mockllm scripts the model.
 """
