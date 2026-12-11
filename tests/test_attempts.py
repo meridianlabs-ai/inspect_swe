@@ -55,11 +55,33 @@ def test_deepseek_harness_attempts(sandbox: str) -> None:
     check_attempts("deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_attempts_anthropic(sandbox: str) -> None:
+    check_attempts("freehand", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@skip_if_no_openai
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_attempts_openai(sandbox: str) -> None:
+    check_attempts("freehand", "openai/gpt-6-luna", sandbox)
+
+
+@skip_if_no_google
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_attempts_google(sandbox: str) -> None:
+    check_attempts("freehand", "google/gemini-3.1-pro-preview", sandbox)
+
+
 def check_attempts(
     agent: Literal[
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "mini_swe_agent",
         "opencode",

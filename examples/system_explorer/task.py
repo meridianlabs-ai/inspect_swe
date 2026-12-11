@@ -8,6 +8,7 @@ from inspect_swe import (
     claude_code,
     codex_cli,
     deepseek_harness,
+    freehand,
     gemini_cli,
     kimi_code,
     mini_swe_agent,
@@ -22,6 +23,7 @@ def system_explorer(
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "kimi_code",
         "mini_swe_agent",
@@ -37,6 +39,8 @@ def system_explorer(
             solver = codex_cli()
         case "deepseek_harness":
             solver = deepseek_harness()
+        case "freehand":
+            solver = freehand()
         case "gemini_cli":
             solver = gemini_cli()
         case "kimi_code":

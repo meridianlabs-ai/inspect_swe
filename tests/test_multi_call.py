@@ -166,11 +166,33 @@ def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
     assert sizes == sorted(set(sizes)), f"history was not continued: {sizes}"
 
 
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_multi_call_anthropic(sandbox: str) -> None:
+    check_multi_call("freehand", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@skip_if_no_openai
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_multi_call_openai(sandbox: str) -> None:
+    check_multi_call("freehand", "openai/gpt-6-luna", sandbox)
+
+
+@skip_if_no_google
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_freehand_multi_call_google(sandbox: str) -> None:
+    check_multi_call("freehand", "google/gemini-3.1-pro-preview", sandbox)
+
+
 def check_multi_call(
     agent: Literal[
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "mini_swe_agent",
         "opencode",
