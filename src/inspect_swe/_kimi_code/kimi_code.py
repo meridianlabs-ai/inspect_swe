@@ -43,7 +43,6 @@ from inspect_ai.tool import (
     read_skills,
 )
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util._async import is_callable_coroutine
@@ -59,7 +58,7 @@ from inspect_swe._util.trace import trace
 
 from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.identity import refuse_sandbox_identity
-from .._util.sandbox import resolve_agent_cwd
+from .._util.sandbox import next_bridge_port, resolve_agent_cwd
 from .._util.toml import _format_value
 from .agentbinary import kimi_code_binary_source
 
@@ -267,10 +266,8 @@ def kimi_code(
             model=resolved_model, max_context_size=max_context_size
         )
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "kimi_code_model_port"
-        port = store().get(MODEL_PORT, 3100) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         async with sandbox_agent_bridge(
             state,

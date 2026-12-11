@@ -54,7 +54,11 @@ from inspect_swe._util.mcp_ready import (
 )
 from inspect_swe._util.messages import build_user_prompt, collect_user_images
 from inspect_swe._util.path import join_path
-from inspect_swe._util.sandbox import resolve_agent_cwd, sandbox_exec
+from inspect_swe._util.sandbox import (
+    next_bridge_port,
+    resolve_agent_cwd,
+    sandbox_exec,
+)
 from inspect_swe._util.toml import to_toml
 from inspect_swe._util.trace import trace
 
@@ -395,10 +399,8 @@ def codex_cli(
             refuse_centaur_in_scope("codex_cli", sandbox)
         identity = await resolve_agent_identity(sandbox, user, cwd)
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "codex_cli_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         # Bridge ModelEventSink: the bridge hands us every ModelEvent instead of
         # emitting it to the transcript, and we attribute each to the correct

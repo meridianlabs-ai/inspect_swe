@@ -21,7 +21,6 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import score
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from .._util._async import is_callable_coroutine
@@ -30,7 +29,7 @@ from .._util.agentwheel import AgentWheelSource, ensure_agent_wheel_installed
 from .._util.centaur import CentaurOptions, run_centaur
 from .._util.identity import refuse_sandbox_identity
 from .._util.messages import build_user_prompt
-from .._util.sandbox import resolve_agent_cwd
+from .._util.sandbox import next_bridge_port, resolve_agent_cwd
 from .._util.trace import trace
 from .setup import (
     RESUMABLE_AGENT_PATH,
@@ -132,10 +131,8 @@ def mini_swe_agent(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("mini_swe_agent()", sandbox)
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "mini_swe_agent_model_port"
-        port = store().get(MODEL_PORT, 4000) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         bridge_model = get_model(model)
         inspect_aliases: dict[str, str | Model] = {inspect_model: bridge_model}

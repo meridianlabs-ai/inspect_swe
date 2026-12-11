@@ -10,7 +10,7 @@ from typing import Literal
 from inspect_ai.agent import AgentState, SandboxAgentBridge, agent, sandbox_agent_bridge
 from inspect_ai.model import GenerateFilter, Model, get_model
 from inspect_ai.tool import Skill, install_skills, read_skills
-from inspect_ai.util import ExecRemoteProcess, ExecRemoteStreamingOptions, store
+from inspect_ai.util import ExecRemoteProcess, ExecRemoteStreamingOptions
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
 
@@ -22,6 +22,7 @@ from inspect_swe._util.agentcontext import (
     slug_map_classifier,
 )
 from inspect_swe._util.path import join_path
+from inspect_swe._util.sandbox import next_bridge_port
 from inspect_swe._util.websearch import web_search_tool_disallowed
 from inspect_swe.acp import ACPAgent
 from inspect_swe.acp.agent import ACPAgentParams
@@ -254,12 +255,10 @@ class ClaudeCode(ACPAgent):
         # (see model_resolver below); the presented names come from `models`
         model = get_model(self.model)
 
-        # Use a unique port per agent invocation so re-running the agent in the
-        # same sandbox doesn't collide with a stale model_proxy on 13131
-        # (mirrors the non-ACP claude_code and the ACP codex/gemini agents).
-        MODEL_PORT = "claude_code_acp_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # Use a unique port per agent invocation so re-running or running
+        # alongside another agent type in the same sandbox doesn't collide
+        # with a stale or sibling model_proxy.
+        port = next_bridge_port()
 
         async with sandbox_agent_bridge(
             state,

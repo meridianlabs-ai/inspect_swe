@@ -19,7 +19,6 @@ from inspect_ai.scorer import score
 from inspect_ai.tool import MCPServerConfig, Skill, Tool, install_skills, read_skills
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util._async import is_callable_coroutine
@@ -36,7 +35,7 @@ from inspect_swe._util.mcp_ready import (
     wait_for_mcp_endpoints,
 )
 from inspect_swe._util.messages import build_user_prompt
-from inspect_swe._util.sandbox import resolve_agent_cwd
+from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
 from inspect_swe._util.trace import trace
 
 from .agentbinary import ensure_opencode_setup
@@ -506,10 +505,8 @@ def opencode(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("opencode()", sandbox)
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "opencode_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         bridge_model = f"inspect/{model}" if model is not None else "inspect"
 

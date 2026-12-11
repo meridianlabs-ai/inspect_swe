@@ -54,7 +54,7 @@ from inspect_swe._util.trace import trace
 
 from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.identity import refuse_sandbox_identity
-from .._util.sandbox import resolve_agent_cwd
+from .._util.sandbox import next_bridge_port, resolve_agent_cwd
 from ._events.consumer import DshConsumer
 from .agentbinary import deepseek_harness_binary_source
 from .mcp import (
@@ -219,10 +219,8 @@ def deepseek_harness(
             model=served_model, context_window=resolved_context_window
         )
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "deepseek_harness_model_port"
-        port = store().get(MODEL_PORT, 3200) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         # Classifies every bridged request (root / sub-agent / compaction) and,
         # as the bridge's ModelEventSink, files each model call under the span

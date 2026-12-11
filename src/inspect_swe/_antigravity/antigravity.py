@@ -38,7 +38,7 @@ from inspect_swe._util.mcp_ready import (
 )
 from inspect_swe._util.messages import build_user_prompt
 from inspect_swe._util.path import join_path
-from inspect_swe._util.sandbox import resolve_agent_cwd
+from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
 from inspect_swe._util.trace import trace
 
 from .agentbinary import ensure_antigravity_sdk
@@ -86,7 +86,6 @@ _DATA_DIRECTORY_NAME: Final = ".antigravity"
 _STATE_DIRECTORY_NAME: Final = ".antigravity-state"
 _RUNNER_FILE: Final = "runner.py"
 _CONFIG_FILE: Final = "request.json"
-_BRIDGE_PORT_KEY: Final = "antigravity_bridge_port"
 _CONVERSATION_ID_KEY: Final = "antigravity_conversation_id"
 # The SDK client name the bridge sees on every request; model_aliases keys
 # resolve against this name.
@@ -331,8 +330,7 @@ def antigravity(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("antigravity()", sandbox)
 
-        bridge_port = store().get(_BRIDGE_PORT_KEY, 3000) + 1
-        store().set(_BRIDGE_PORT_KEY, bridge_port)
+        bridge_port = next_bridge_port()
 
         async with sandbox_agent_bridge(
             state,

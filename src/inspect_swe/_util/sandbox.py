@@ -1,8 +1,8 @@
 from logging import getLogger
 from pathlib import PurePosixPath
-from typing import Literal, TypeAlias, cast
+from typing import Final, Literal, TypeAlias, cast
 
-from inspect_ai.util import SandboxEnvironment
+from inspect_ai.util import SandboxEnvironment, store
 
 logger = getLogger(__name__)
 
@@ -12,6 +12,23 @@ SandboxPlatform: TypeAlias = Literal[
 """Target platform identifier for sandbox binary and wheel downloads."""
 
 SANDBOX_INSTALL_DIR = "/var/tmp/.5c95f967ca830048"
+
+_BRIDGE_PORT_KEY: Final = "inspect_swe_bridge_port"
+_DEFAULT_BRIDGE_PORT_BASE: Final = 3000
+
+
+def next_bridge_port() -> int:
+    """Allocate the next in-sandbox bridge port for the active store.
+
+    Starts at 3001 (`_DEFAULT_BRIDGE_PORT_BASE + 1`) and increments without
+    reuse within the active sample/subtask `store()`. All bridged agent types
+    share this counter so invocations in the same store (and therefore the same
+    sample sandbox) never bind the same port. Note that callers running inside
+    an isolated `subtask()` with a fresh `Store` get an independent counter.
+    """
+    port = store().get(_BRIDGE_PORT_KEY, _DEFAULT_BRIDGE_PORT_BASE) + 1
+    store().set(_BRIDGE_PORT_KEY, port)
+    return port
 
 
 async def detect_sandbox_platform(sandbox: SandboxEnvironment) -> SandboxPlatform:
