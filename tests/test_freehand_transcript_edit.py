@@ -180,3 +180,28 @@ def test_filter_final_answer_is_kept() -> None:
     assert log.samples
     assert calls == 2
     assert log.samples[0].output.completion == "FILTERED"
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_config_gets_the_resolved_model_name() -> None:
+    # Freehand sends config.json's model name to the bridge, which maps it back
+    # to the Inspect model; it must be the resolved name, not the alias "inspect"
+    outputs = [
+        bash('cat "$FREEHAND_SESSION/config.json"'),
+        ModelOutput.from_content("mockllm/model", "DONE"),
+    ]
+    log = eval(
+        Task(
+            dataset=[Sample(input="Show your config.")],
+            solver=freehand(),
+            sandbox="docker",
+        ),
+        model=get_model("mockllm/model", custom_outputs=outputs),
+        display="none",
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    tool_outputs = [m.text for m in log.samples[0].messages if m.role == "tool"]
+    assert len(tool_outputs) == 1
+    assert '"model": "model"' in tool_outputs[0]
