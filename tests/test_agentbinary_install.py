@@ -2,6 +2,8 @@
 
 import hashlib
 import logging
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -19,6 +21,18 @@ from inspect_swe._util.agentbinary import (
 )
 from inspect_swe._util.checksum import ChecksumMismatchError
 from inspect_swe._util.sandbox import SANDBOX_INSTALL_DIR
+
+
+@pytest.fixture(autouse=True)
+def _clear_agentbinary_caches() -> Iterator[None]:
+    """Isolate module-level resolution and checksum caches between tests."""
+    agentbinary._resolved_versions.clear()
+    agentbinary._failed_resolutions.clear()
+    agentbinary._artifact_checksums.clear()
+    yield
+    agentbinary._resolved_versions.clear()
+    agentbinary._failed_resolutions.clear()
+    agentbinary._artifact_checksums.clear()
 
 
 def _package_source(
@@ -285,7 +299,8 @@ def test_offline_pinned_version_falls_back_to_cached_binary(
         )
 
     assert binary_path == f"{SANDBOX_INSTALL_DIR}/codex-9.9.6-linux-arm64"
-    assert sandbox.written == [binary_path]
+    assert len(sandbox.written) == 1
+    assert sandbox.written[0].startswith(f"{binary_path}.tmp.")
     assert len(caplog.records) == 1
     warning = caplog.records[0].getMessage()
     assert "9.9.6" in warning
@@ -480,3 +495,447 @@ def test_concurrent_version_resolution_failure_is_shared(tmp_path: Path) -> None
         agentbinary.resolve_agent_binary_version, retry_source, "9.5.2", "linux-x64"
     )
     assert resolved.version == "9.5.2"
+
+
+def _single_binary_source(tmp_path: Path, binary: str = "claude") -> AgentBinarySource:
+    async def resolve_version(version: str, platform: str) -> AgentBinaryVersion:
+        raise AssertionError("pinned binary should be read from cache")
+
+    return AgentBinarySource(
+        agent="claude code",
+        binary=binary,
+        resolve_version=resolve_version,
+        cached_binary_path=lambda v, p: tmp_path / f"{binary}-{v}-{p}",
+        list_cached_binaries=lambda: [],
+        post_download=None,
+        post_install=None,
+    )
+
+
+def test_single_binary_install_skips_when_already_installed(tmp_path: Path) -> None:
+    payload = b"binary-bytes"
+    source = _single_binary_source(tmp_path, "claude-skip")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
+
+    probe_calls: list[tuple[list[str], str | None]] = []
+
+    class _ProbingSandbox(_FakeSandbox):
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            probe_calls.append((cmd, cast(str | None, kwargs.get("user"))))
+            return await super().exec(cmd, **kwargs)
+
+    sandbox = _ProbingSandbox(installed=True)
+    execs: list[str] = []
+
+    async def record_exec(sb: object, cmd: str, user: str | None = None) -> str:
+        execs.append(cmd)
+        return ""
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        patch.object(agentbinary, "sandbox_exec", record_exec),
+    ):
+        binary_path = anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+
+    assert binary_path == f"{SANDBOX_INSTALL_DIR}/claude-skip-2.1.332-linux-arm64"
+    assert sandbox.written == []
+    assert execs == []
+    assert probe_calls == [
+        (
+            [
+                "bash",
+                "-c",
+                f"test -x {binary_path} && test -f {binary_path} && "
+                f"[ $(wc -c < {binary_path}) -eq {len(payload)} ]",
+            ],
+            "root",
+        )
+    ]
+
+
+def test_single_binary_install_stages_via_temp_file_and_moves_atomically(
+    tmp_path: Path,
+) -> None:
+    source = _single_binary_source(tmp_path, "claude-stage")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary-bytes")
+
+    sandbox = _FakeSandbox(installed=False)
+    execs: list[tuple[str, str | None]] = []
+
+    async def record_exec(sb: object, cmd: str, user: str | None = None) -> str:
+        execs.append((cmd, user))
+        return ""
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        patch.object(agentbinary, "sandbox_exec", record_exec),
+    ):
+        binary_path = anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+
+    assert binary_path == f"{SANDBOX_INSTALL_DIR}/claude-stage-2.1.332-linux-arm64"
+    assert len(sandbox.written) == 1
+    staged_path = sandbox.written[0]
+    assert staged_path.startswith(f"{binary_path}.tmp.")
+    assert execs == [
+        (f"chmod a+x {staged_path} && mv -f {staged_path} {binary_path}", "root")
+    ]
+
+
+def test_single_binary_install_cleans_up_temp_file_on_failure(tmp_path: Path) -> None:
+    source = _single_binary_source(tmp_path, "claude-cleanup")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary-bytes")
+
+    exec_calls: list[tuple[list[str], str | None, object]] = []
+
+    class _TrackingSandbox(_FakeSandbox):
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            exec_calls.append(
+                (cmd, cast(str | None, kwargs.get("user")), kwargs.get("timeout"))
+            )
+            return await super().exec(cmd, **kwargs)
+
+    sandbox = _TrackingSandbox(installed=False)
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        patch.object(
+            agentbinary,
+            "sandbox_exec",
+            AsyncMock(side_effect=RuntimeError("chmod failed")),
+        ),
+        pytest.raises(RuntimeError, match="chmod failed"),
+    ):
+        anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+
+    assert len(sandbox.written) == 1
+    staged_path = sandbox.written[0]
+    assert any(
+        cmd[-1] == f"rm -f {staged_path}" and user == "root" and timeout == 5
+        for cmd, user, timeout in exec_calls
+    )
+
+
+def test_single_binary_install_cleans_up_temp_file_on_write_error(
+    tmp_path: Path,
+) -> None:
+    source = _single_binary_source(tmp_path, "claude-write-err")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary-bytes")
+
+    exec_calls: list[tuple[list[str], str | None]] = []
+
+    class _FailingWriteSandbox(_FakeSandbox):
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            exec_calls.append((cmd, cast(str | None, kwargs.get("user"))))
+            return await super().exec(cmd, **kwargs)
+
+        async def write_file(self, path: str, data: bytes) -> None:
+            self.written.append(path)
+            raise OSError("disk full")
+
+    sandbox = _FailingWriteSandbox(installed=False)
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+
+    assert len(sandbox.written) == 1
+    staged_path = sandbox.written[0]
+    assert any(
+        cmd[-1] == f"rm -f {staged_path}" and user == "root" for cmd, user in exec_calls
+    )
+
+
+def test_single_binary_install_cleans_up_temp_file_on_cancel(tmp_path: Path) -> None:
+    source = _single_binary_source(tmp_path, "claude-cancel")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary-bytes")
+
+    exec_calls: list[tuple[list[str], str | None]] = []
+
+    class _CancellingSandbox(_FakeSandbox):
+        def __init__(self, write_started: anyio.Event) -> None:
+            super().__init__(installed=False)
+            self._write_started = write_started
+
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            exec_calls.append((cmd, cast(str | None, kwargs.get("user"))))
+            return await super().exec(cmd, **kwargs)
+
+        async def write_file(self, path: str, data: bytes) -> None:
+            self.written.append(path)
+            self._write_started.set()
+            await anyio.sleep_forever()
+
+    written_paths: list[str] = []
+
+    async def run() -> None:
+        write_started = anyio.Event()
+        sandbox = _CancellingSandbox(write_started)
+        with (
+            patch.object(
+                agentbinary,
+                "detect_sandbox_platform",
+                AsyncMock(return_value="linux-arm64"),
+            ),
+            patch.object(agentbinary, "trace", lambda msg: None),
+            anyio.fail_after(5),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(
+                    ensure_agent_binary_installed,
+                    source,
+                    "2.1.332",
+                    None,
+                    cast(SandboxEnvironment, sandbox),
+                )
+                await write_started.wait()
+                tg.cancel_scope.cancel()
+        written_paths.extend(sandbox.written)
+
+    anyio.run(run)
+    assert len(written_paths) == 1
+    staged_path = written_paths[0]
+    assert any(
+        cmd[-1] == f"rm -f {staged_path}" and user == "root" for cmd, user in exec_calls
+    )
+
+
+class _HostDirSandbox:
+    """POSIX-backed sandbox directory that models ETXTBSY on busy paths."""
+
+    def __init__(
+        self,
+        sandbox_root: Path,
+        busy_paths: set[str] | None = None,
+        write_gate: anyio.Event | None = None,
+        on_write_entered: anyio.Event | None = None,
+    ) -> None:
+        self.sandbox_root = sandbox_root
+        self.busy_paths = busy_paths if busy_paths is not None else set()
+        self.write_gate = write_gate
+        self.on_write_entered = on_write_entered
+        self.written: list[str] = []
+
+    def host_path(self, sandbox_path: str) -> Path:
+        return Path(sandbox_path.replace(SANDBOX_INSTALL_DIR, str(self.sandbox_root)))
+
+    async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        assert cmd[:2] == ["bash", "-c"]
+        script = cmd[2].replace(SANDBOX_INSTALL_DIR, str(self.sandbox_root))
+        result = await anyio.run_process(["bash", "-c", script], check=False)
+        return SimpleNamespace(
+            success=result.returncode == 0,
+            stdout=result.stdout.decode(),
+            stderr=result.stderr.decode(),
+        )
+
+    async def write_file(self, path: str, data: bytes) -> None:
+        # Linux fails open(..., O_WRONLY | O_TRUNC) with ETXTBSY when a
+        # running executable is overwritten directly; rename() does not.
+        if path in self.busy_paths:
+            raise OSError(26, "Text file busy", path)
+        self.written.append(path)
+        if self.on_write_entered is not None:
+            self.on_write_entered.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+        target = self.host_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+def test_second_single_binary_install_skips_running_binary(
+    tmp_path: Path,
+) -> None:
+    # Regression for #314: starting a second claude_code() while the first is
+    # executing must skip rewriting the already-installed binary.
+    payload = b"#!/bin/sh\necho ok\n"
+    source = _single_binary_source(tmp_path, "claude-running")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
+
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
+    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-running-2.1.332-linux-arm64"
+
+    async def run() -> list[str]:
+        first = await ensure_agent_binary_installed(
+            source, "2.1.332", None, cast(SandboxEnvironment, sandbox)
+        )
+        sandbox.busy_paths.add(first)
+        second = await ensure_agent_binary_installed(
+            source, "2.1.332", None, cast(SandboxEnvironment, sandbox)
+        )
+        return [first, second]
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+    ):
+        paths = anyio.run(run)
+
+    assert paths == [expected_path, expected_path]
+    assert len(sandbox.written) == 1
+    assert sandbox.written[0].startswith(f"{expected_path}.tmp.")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+@pytest.mark.parametrize(
+    ("existing_bytes", "existing_mode"),
+    [
+        pytest.param(b"#!/bin/sh\n", 0o755, id="truncated-executable"),
+        pytest.param(b"#!/bin/sh\necho full-binary\n", 0o644, id="non-executable"),
+    ],
+)
+def test_single_binary_install_replaces_non_executable_or_truncated_busy_binary(
+    tmp_path: Path, existing_bytes: bytes, existing_mode: int
+) -> None:
+    payload = b"#!/bin/sh\necho full-binary\n"
+    source = _single_binary_source(tmp_path, "claude-repair")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
+
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
+    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-repair-2.1.332-linux-arm64"
+    host_binary = sandbox.host_path(expected_path)
+    host_binary.parent.mkdir(parents=True, exist_ok=True)
+    host_binary.write_bytes(existing_bytes)
+    host_binary.chmod(existing_mode)
+    sandbox.busy_paths.add(expected_path)
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+    ):
+        reinstalled = anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+
+    assert reinstalled == expected_path
+    assert len(sandbox.written) == 1
+    assert sandbox.written[0].startswith(f"{expected_path}.tmp.")
+    assert host_binary.read_bytes() == payload
+    assert host_binary.stat().st_mode & 0o111
+    assert list(sandbox.sandbox_root.glob("*.tmp.*")) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+def test_concurrent_single_binary_installs_race_safely_with_distinct_temp_files(
+    tmp_path: Path,
+) -> None:
+    # Two distinct SandboxEnvironment wrappers sharing one sandbox filesystem
+    # bypass the per-object lock, so both pass the probe before either moves
+    # into place; distinct temp paths + atomic mv prevent any collision.
+    payload = b"#!/bin/sh\necho concurrent\n"
+    source = _single_binary_source(tmp_path, "claude-race")
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
+
+    sandbox_root = tmp_path / "sandbox"
+    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-race-2.1.332-linux-arm64"
+    results: list[str] = []
+    written_a: list[str] = []
+    written_b: list[str] = []
+
+    async def run() -> None:
+        gate = anyio.Event()
+        entered_a = anyio.Event()
+        entered_b = anyio.Event()
+        sbox_a = _HostDirSandbox(
+            sandbox_root, write_gate=gate, on_write_entered=entered_a
+        )
+        sbox_b = _HostDirSandbox(
+            sandbox_root, write_gate=gate, on_write_entered=entered_b
+        )
+
+        async def run_one(sbox: _HostDirSandbox) -> None:
+            results.append(
+                await ensure_agent_binary_installed(
+                    source, "2.1.332", None, cast(SandboxEnvironment, sbox)
+                )
+            )
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_one, sbox_a)
+                tg.start_soon(run_one, sbox_b)
+                await entered_a.wait()
+                await entered_b.wait()
+                gate.set()
+
+        written_a.extend(sbox_a.written)
+        written_b.extend(sbox_b.written)
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+    ):
+        anyio.run(run)
+
+    assert results == [expected_path, expected_path]
+    assert len(written_a) == 1
+    assert len(written_b) == 1
+    assert written_a[0] != written_b[0]
+    assert written_a[0].startswith(f"{expected_path}.tmp.")
+    assert written_b[0].startswith(f"{expected_path}.tmp.")
+    host_binary = _HostDirSandbox(sandbox_root).host_path(expected_path)
+    assert host_binary.read_bytes() == payload
+    assert host_binary.stat().st_mode & 0o111
+    assert list(sandbox_root.glob("*.tmp.*")) == []
