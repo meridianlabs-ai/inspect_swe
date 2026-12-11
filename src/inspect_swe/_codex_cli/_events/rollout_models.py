@@ -138,39 +138,46 @@ class SessionMetaEvent(RolloutEvent):
 # ── response_item variants ───────────────────────────────────────────────
 
 
-class ResponseMessage(RolloutEvent):
-    """A ``message`` response item (user / assistant / developer)."""
+class ResponseItem(RolloutEvent):
+    """A ``response_item`` line: one item of the model-visible conversation.
+
+    ``id`` is the item's own id. Files written before codex recorded item
+    ids have none.
+    """
 
     id: str | None = None
+
+
+class ResponseMessage(ResponseItem):
+    """A ``message`` response item (user / assistant / developer)."""
+
     role: str = "user"
     content: list[dict[str, Any]] | str = Field(default_factory=list)
     phase: str | None = None  # assistant only: "commentary" | "final_answer"
 
 
-class ResponseReasoning(RolloutEvent):
+class ResponseReasoning(ResponseItem):
     """A ``reasoning`` response item.
 
     ``summary`` holds readable summaries; ``content`` holds plaintext
     reasoning (rare — only some providers); ``encrypted_content`` is opaque.
     """
 
-    id: str | None = None
     summary: list[dict[str, Any]] = Field(default_factory=list)
     content: list[dict[str, Any]] | None = None
     encrypted_content: str | None = None
 
 
-class ResponseFunctionCall(RolloutEvent):
+class ResponseFunctionCall(ResponseItem):
     """A ``function_call`` response item (shell, update_plan, MCP, ...)."""
 
-    id: str | None = None
     name: str = ""
     namespace: str | None = None
     arguments: str = ""  # JSON-encoded string
     call_id: str = ""
 
 
-class ResponseFunctionCallOutput(RolloutEvent):
+class ResponseFunctionCallOutput(ResponseItem):
     """A ``function_call_output`` response item.
 
     ``output`` is polymorphic on the wire: a plain string, an array of
@@ -178,54 +185,48 @@ class ResponseFunctionCallOutput(RolloutEvent):
     ``{"output": ..., "metadata": {"exit_code": ...}}``.
     """
 
-    id: str | None = None
     call_id: str = ""
     output: Any = None
 
 
-class ResponseLocalShellCall(RolloutEvent):
+class ResponseLocalShellCall(ResponseItem):
     """A ``local_shell_call`` item (models with the hosted local-shell tool)."""
 
-    id: str | None = None
     call_id: str | None = None
     status: str | None = None
     action: dict[str, Any] = Field(default_factory=dict)
 
 
-class ResponseCustomToolCall(RolloutEvent):
+class ResponseCustomToolCall(ResponseItem):
     """A ``custom_tool_call`` item (freeform tools, e.g. apply_patch)."""
 
-    id: str | None = None
     call_id: str = ""
     name: str = ""
     input: str = ""
 
 
-class ResponseCustomToolCallOutput(RolloutEvent):
+class ResponseCustomToolCallOutput(ResponseItem):
     """A ``custom_tool_call_output`` item."""
 
-    id: str | None = None
     call_id: str = ""
     name: str | None = None
     output: Any = None
 
 
-class ResponseWebSearchCall(RolloutEvent):
+class ResponseWebSearchCall(ResponseItem):
     """A ``web_search_call`` hosted-tool item (no separate output item)."""
 
-    id: str | None = None
     status: str | None = None
     action: dict[str, Any] | None = None
 
 
-class ResponseCompaction(RolloutEvent):
+class ResponseCompaction(ResponseItem):
     """A remote/server-side compaction artifact.
 
     Covers ``compaction`` (alias ``compaction_summary``) and
     ``context_compaction`` items — both carry only encrypted content.
     """
 
-    id: str | None = None
     encrypted_content: str | None = None
 
 

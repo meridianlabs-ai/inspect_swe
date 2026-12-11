@@ -287,15 +287,21 @@ def total_tokens_from_token_info(info: dict[str, Any]) -> int | None:
 # ── replacement history conversion ───────────────────────────────────────
 
 
-def history_to_messages(items: list[dict[str, Any]]) -> list[ChatMessage]:
+def history_to_messages(
+    items: list[dict[str, Any]], id_prefix: str
+) -> list[ChatMessage]:
     """Convert a compacted item's replacement_history to chat messages.
 
     Only message items are converted (function calls etc. may appear in
     replacement history but have no natural chat-message form without their
     outputs).
+
+    Each message's id is ``id_prefix`` plus the item's position. The items
+    repeat messages from before the compaction, and a repeat is a separate
+    message of the conversation, so it can't reuse the original's id.
     """
     messages: list[ChatMessage] = []
-    for item in items:
+    for position, item in enumerate(items):
         if not isinstance(item, dict) or item.get("type") != "message":
             continue
         role = item.get("role")
@@ -308,10 +314,11 @@ def history_to_messages(items: list[dict[str, Any]]) -> list[ChatMessage]:
         converted = content_items_to_content(content)
         if not converted:
             continue
+        message_id = f"{id_prefix}-{position}"
         if role == "assistant":
-            messages.append(ChatMessageAssistant(content=converted))
+            messages.append(ChatMessageAssistant(id=message_id, content=converted))
         elif is_instruction_message(role, converted):
-            messages.append(ChatMessageSystem(content=converted))
+            messages.append(ChatMessageSystem(id=message_id, content=converted))
         else:
-            messages.append(ChatMessageUser(content=converted))
+            messages.append(ChatMessageUser(id=message_id, content=converted))
     return messages

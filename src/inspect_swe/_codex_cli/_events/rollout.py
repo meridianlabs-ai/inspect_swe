@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import PurePosixPath
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeGuard
 
 from inspect_ai.event import (
     CompactionEvent,
@@ -75,6 +75,7 @@ from .rollout_models import (
     ResponseCustomToolCallOutput,
     ResponseFunctionCall,
     ResponseFunctionCallOutput,
+    ResponseItem,
     ResponseLocalShellCall,
     ResponseMessage,
     ResponseReasoning,
@@ -160,9 +161,11 @@ class _RolloutProcessor:
 
     def __init__(
         self,
+        thread_id: str | None = None,
         max_depth: int = 5,
         child_loader: ChildThreadLoader | None = None,
     ) -> None:
+        self.thread_id = thread_id or "rollout"
         self.max_depth = max_depth
         self.child_loader = child_loader
 
@@ -172,8 +175,10 @@ class _RolloutProcessor:
         self.user_turn_starts: list[int] = []
         self.pending_calls: dict[str, _PendingCall] = {}
         # Buffered assistant-side items awaiting flush into one ModelEvent
-        self.assistant_buffer: list[RolloutEvent] = []
+        self.assistant_buffer: list[ResponseItem] = []
         self.buffer_timestamp: datetime | None = None
+        # Position in the rollout of the buffer's first item
+        self.buffer_index: int = 0
         # Fallback ids issued for id-less web_search_call items (unique
         # across the whole rollout, not just one flush).
         self.web_search_count: int = 0
@@ -189,9 +194,19 @@ class _RolloutProcessor:
         self.last_timestamp = timestamp
         return timestamp
 
+    # ── ids ──────────────────────────────────────────────────────────────
+
+    def position_id(self, index: int) -> str:
+        """An id for the rollout event at ``index``, from the thread's id."""
+        return f"{self.thread_id}-{index}"
+
+    def item_id(self, item: ResponseItem, index: int) -> str:
+        """The item's own id, or its position id if the file records none."""
+        return item.id or self.position_id(index)
+
     # ── assistant-side buffering ─────────────────────────────────────────
 
-    def is_assistant_side(self, event: RolloutEvent) -> bool:
+    def is_assistant_side(self, event: RolloutEvent) -> TypeGuard[ResponseItem]:
         """Whether this item is part of a model response (buffered)."""
         if isinstance(event, ResponseMessage):
             return event.role == "assistant"
@@ -206,10 +221,13 @@ class _RolloutProcessor:
             ),
         )
 
-    def buffer_assistant(self, event: RolloutEvent, timestamp: datetime) -> None:
+    def buffer_assistant(
+        self, event: ResponseItem, timestamp: datetime, index: int
+    ) -> None:
         """Buffer an assistant-side item for the next ModelEvent flush."""
         if not self.assistant_buffer:
             self.buffer_timestamp = timestamp
+            self.buffer_index = index
         self.assistant_buffer.append(event)
 
     def flush_model(self, usage: ModelUsage | None = None) -> list[Event]:
@@ -226,6 +244,9 @@ class _RolloutProcessor:
             return []
 
         timestamp = self.buffer_timestamp or self.last_timestamp
+        # Codex gives a model call no id in its items, so the call takes its
+        # first item's.
+        response_id = self.item_id(self.assistant_buffer[0], self.buffer_index)
         content: list[Content] = []
         tool_calls: list[ToolCall] = []
         web_search_events: list[Event] = []
@@ -339,7 +360,7 @@ class _RolloutProcessor:
             output_content = content if content else ""
 
         output_message = ChatMessageAssistant(
-            id=message_id,
+            id=message_id or response_id,
             content=output_content,
             tool_calls=tool_calls if tool_calls else None,
         )
@@ -349,6 +370,7 @@ class _RolloutProcessor:
         )
         model = self.current_model or "unknown"
         model_event = ModelEvent(
+            uuid=response_id,
             model=model,
             input=list(self.accumulated_messages),
             tools=[],
@@ -371,7 +393,7 @@ class _RolloutProcessor:
 
     # ── boundary items ───────────────────────────────────────────────────
 
-    def process_user_message(self, event: ResponseMessage) -> None:
+    def process_user_message(self, event: ResponseMessage, index: int) -> None:
         """Accumulate a user/developer message (no event emitted).
 
         All model-visible messages are accumulated for ModelEvent.input
@@ -382,17 +404,23 @@ class _RolloutProcessor:
         converted = content_items_to_content(event.content)
         if not converted:
             return
+        message_id = self.item_id(event, index)
         if is_instruction_message(event.role, converted):
-            self.accumulated_messages.append(ChatMessageSystem(content=converted))
+            self.accumulated_messages.append(
+                ChatMessageSystem(id=message_id, content=converted)
+            )
         else:
             self.user_turn_starts.append(len(self.accumulated_messages))
-            self.accumulated_messages.append(ChatMessageUser(content=converted))
+            self.accumulated_messages.append(
+                ChatMessageUser(id=message_id, content=converted)
+            )
 
     async def process_call_output(
         self,
         call_id: str,
         output: Any,
         timestamp: datetime,
+        message_id: str,
     ) -> list[Event]:
         """Match a tool output to its pending call and emit the tool span."""
         pending = self.pending_calls.pop(call_id, None)
@@ -409,7 +437,7 @@ class _RolloutProcessor:
             # compaction replay or a malformed file) — record for fidelity.
             logger.debug(f"Tool output with no matching call: {call_id}")
             self.accumulated_messages.append(
-                ChatMessageTool(content=result, tool_call_id=call_id)
+                ChatMessageTool(id=message_id, content=result, tool_call_id=call_id)
             )
             return []
 
@@ -431,6 +459,7 @@ class _RolloutProcessor:
 
         self.accumulated_messages.append(
             ChatMessageTool(
+                id=message_id,
                 content=result,
                 tool_call_id=pending.call_id,
                 function=pending.function,
@@ -530,7 +559,7 @@ class _RolloutProcessor:
         return events
 
     def process_compacted(
-        self, event: CompactedEvent, timestamp: datetime
+        self, event: CompactedEvent, timestamp: datetime, index: int
     ) -> list[Event]:
         """Handle a local compaction checkpoint."""
         compaction = CompactionEvent(
@@ -540,12 +569,17 @@ class _RolloutProcessor:
             timestamp=timestamp,
         )
         # replacement_history is the exact post-compaction context
+        compacted_id = self.position_id(index)
         if event.replacement_history is not None:
-            self.accumulated_messages = history_to_messages(event.replacement_history)
+            self.accumulated_messages = history_to_messages(
+                event.replacement_history, id_prefix=compacted_id
+            )
         elif event.message:
             # Codex re-injects the summary as a user-role bridge message
             # (codex-rs build_compacted_history), so mirror that role.
-            self.accumulated_messages = [ChatMessageUser(content=event.message)]
+            self.accumulated_messages = [
+                ChatMessageUser(id=compacted_id, content=event.message)
+            ]
         else:
             self.accumulated_messages = []
         self.user_turn_starts = []
@@ -754,9 +788,19 @@ async def process_rollout_events(
 
     Yields:
         Inspect Event objects (ModelEvent, ToolEvent, SpanBeginEvent,
-        CompactionEvent, InfoEvent, ...).
+        CompactionEvent, InfoEvent, ...). Messages and model events carry
+        the ids of the rollout items they came from. Where the file has
+        none, the id is the thread id plus the item's position in
+        ``events``, so converting the same rollout again gives the same ids.
     """
-    proc = _RolloutProcessor(max_depth=max_depth, child_loader=child_loader)
+    # The file's identity is its first session_meta. A referenced parent
+    # prefix comes before it, and fork-copied files have a second one.
+    thread_id = next(
+        (e.thread_id for e in events if isinstance(e, SessionMetaEvent)), None
+    )
+    proc = _RolloutProcessor(
+        thread_id=thread_id, max_depth=max_depth, child_loader=child_loader
+    )
 
     def lookahead_usage(start: int) -> ModelUsage | None:
         """Usage for the response being flushed.
@@ -777,7 +821,7 @@ async def process_rollout_events(
         timestamp = proc.update_timestamp(event)
 
         if proc.is_assistant_side(event):
-            proc.buffer_assistant(event, timestamp)
+            proc.buffer_assistant(event, timestamp, index)
             continue
 
         # Boundary item: flush any buffered model response first (with its
@@ -787,15 +831,12 @@ async def process_rollout_events(
                 yield evt
 
         if isinstance(event, ResponseMessage):
-            proc.process_user_message(event)
-        elif isinstance(event, ResponseFunctionCallOutput):
+            proc.process_user_message(event, index)
+        elif isinstance(
+            event, (ResponseFunctionCallOutput, ResponseCustomToolCallOutput)
+        ):
             for evt in await proc.process_call_output(
-                event.call_id, event.output, timestamp
-            ):
-                yield evt
-        elif isinstance(event, ResponseCustomToolCallOutput):
-            for evt in await proc.process_call_output(
-                event.call_id, event.output, timestamp
+                event.call_id, event.output, timestamp, proc.item_id(event, index)
             ):
                 yield evt
         elif isinstance(event, TokenCountEvent):
@@ -803,7 +844,7 @@ async def process_rollout_events(
         elif isinstance(event, SubAgentActivityEvent):
             proc.process_sub_agent_activity(event)
         elif isinstance(event, CompactedEvent):
-            for evt in proc.process_compacted(event, timestamp):
+            for evt in proc.process_compacted(event, timestamp, index):
                 yield evt
         elif isinstance(event, ResponseCompaction):
             for evt in proc.process_remote_compaction(event, timestamp):
@@ -837,10 +878,6 @@ async def process_rollout_events(
                 data=review_data,
                 timestamp=timestamp,
             )
-        elif isinstance(event, SessionMetaEvent):
-            # Mid-file session_meta lines occur in fork-copied files; the
-            # file's identity is the first meta (handled by the caller).
-            pass
 
     # Flush any trailing model response and dangling tool calls
     for evt in proc.flush_model():

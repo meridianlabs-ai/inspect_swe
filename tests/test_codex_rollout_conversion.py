@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
+import pytest
 from inspect_ai.event import (
     CompactionEvent,
     Event,
@@ -635,3 +636,111 @@ def test_output_without_matching_call_is_accumulated() -> None:
     assert not [e for e in scout_events if isinstance(e, ToolEvent)]
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
     assert [m.role for m in model_events[0].input] == ["tool", "user"]
+
+
+# ── message and model call ids ───────────────────────────────────────────
+
+
+def _session_meta(thread_id: str) -> dict[str, Any]:
+    return _line("session_meta", {"id": thread_id})
+
+
+def _with_id(line: dict[str, Any], item_id: str) -> dict[str, Any]:
+    line["payload"]["id"] = item_id
+    return line
+
+
+def _conversation_ids(event: ModelEvent) -> list[str | None]:
+    return [message.id for message in [*event.input, event.output.message]]
+
+
+def test_messages_and_model_calls_take_the_rollout_item_ids() -> None:
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _turn_context(),
+            _with_id(_user("list files"), "msg_user"),
+            _with_id(_function_call("shell", "{}", "call_1"), "fc_1"),
+            _with_id(_call_output("call_1", "a.txt"), "fco_1"),
+            _with_id(_line("response_item", {"type": "reasoning"}), "rs_2"),
+            _with_id(_assistant("One file."), "msg_answer"),
+        ]
+    )
+    first, second = [e for e in scout_events if isinstance(e, ModelEvent)]
+    # A model call is named by its first item, and so is its output message
+    # when the response has no message item.
+    assert first.uuid == "fc_1"
+    assert _conversation_ids(first) == ["msg_user", "fc_1"]
+    assert second.uuid == "rs_2"
+    assert _conversation_ids(second) == ["msg_user", "fc_1", "fco_1", "msg_answer"]
+
+
+def test_items_without_ids_are_named_by_thread_and_position() -> None:
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _turn_context(),
+            _user("list files"),
+            _function_call("shell", "{}", "call_1"),
+            _call_output("call_1", "a.txt"),
+            _assistant("One file."),
+        ]
+    )
+    first, second = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert first.uuid == "thread-1-3"
+    assert _conversation_ids(first) == ["thread-1-2", "thread-1-3"]
+    assert second.uuid == "thread-1-5"
+    assert _conversation_ids(second) == [
+        "thread-1-2",
+        "thread-1-3",
+        "thread-1-4",
+        "thread-1-5",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("compacted", "expected_ids"),
+    [
+        pytest.param(
+            {
+                "message": "Summary.",
+                "replacement_history": [
+                    {
+                        "type": "message",
+                        "id": "msg_q1",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "q1"}],
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Summary."}],
+                    },
+                ],
+            },
+            ["thread-1-4-0", "thread-1-4-1", "msg_a2"],
+            id="replacement-history",
+        ),
+        pytest.param(
+            {"message": "Summary."}, ["thread-1-4", "msg_a2"], id="summary-only"
+        ),
+    ],
+)
+def test_messages_a_compaction_adds_get_their_own_ids(
+    compacted: dict[str, Any], expected_ids: list[str]
+) -> None:
+    # A retained message is sent again after the compaction. The copy is a
+    # separate entry of the transcript's messages, so it can't share the id
+    # of the original (here msg_q1).
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _turn_context(),
+            _with_id(_user("q1"), "msg_q1"),
+            _with_id(_assistant("a1"), "msg_a1"),
+            _line("compacted", compacted),
+            _with_id(_assistant("a2"), "msg_a2"),
+        ]
+    )
+    _, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _conversation_ids(after) == expected_ids
