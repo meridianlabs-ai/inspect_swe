@@ -14,8 +14,7 @@ unrelated CI.
 import anyio
 import pytest
 from inspect_swe._deepseek_harness._events.detection import (
-    COMPACTION_INSTRUCTION_MARKER,
-    COMPACTION_INSTRUCTION_PREAMBLE,
+    COMPACTION_INSTRUCTIONS,
     DELEGATION_TOOLS,
     ROOT_AGENT_NAME,
     WEB_SEARCH_REQUEST_PREFIX,
@@ -60,9 +59,9 @@ _EXPECTED: dict[str, list[str]] = {
         "`${subject} failed before it finished.`",
         "`${subject} ended abnormally (${String(stopReason)}) before it finished.`",
     ],
+    # the newest wording; released dsh keeps writing the older ones
     "packages/compaction/compaction-basic/src/summarizer.ts": [
-        COMPACTION_INSTRUCTION_PREAMBLE,
-        COMPACTION_INSTRUCTION_MARKER,
+        *COMPACTION_INSTRUCTIONS[0],
     ],
     # the model request behind web_search, and the provider the agent pins
     "packages/web/web-search-deepseek/src/provider.ts": [

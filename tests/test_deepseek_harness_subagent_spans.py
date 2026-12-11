@@ -49,6 +49,7 @@ from inspect_swe._util.agentcontext import classify_filter
 
 from tests.dsh_shapes import (
     COMPACTION_INSTRUCTION,
+    COMPACTION_INSTRUCTION_0_2_2RC2,
     agent_message,
     assistant,
     bash_call,
@@ -325,10 +326,15 @@ def test_settlement_of_an_unfinished_run_says_how_it_ended() -> None:
     ]
 
 
-def test_compaction_request_is_only_the_last_block() -> None:
+# what dsh 0.2.3a3 (and later) writes, and what 0.2.2rc2 wrote
+_COMPACTION_WORDINGS = [COMPACTION_INSTRUCTION, COMPACTION_INSTRUCTION_0_2_2RC2]
+
+
+@pytest.mark.parametrize("instruction", _COMPACTION_WORDINGS)
+def test_compaction_request_is_only_the_last_block(instruction: str) -> None:
     history: list[ChatMessage] = [root_task(TASK), assistant("working")]
     assert is_compaction_request(
-        conversation(*history, ChatMessageUser(content=COMPACTION_INSTRUCTION))
+        conversation(*history, ChatMessageUser(content=instruction))
     )
     # dsh merges the instruction into a preceding user turn
     assert is_compaction_request(
@@ -338,7 +344,7 @@ def test_compaction_request_is_only_the_last_block() -> None:
             ChatMessageUser(
                 content=[
                     *notice("alpha", "done").content,
-                    *blocks(COMPACTION_INSTRUCTION),
+                    *blocks(instruction),
                 ]
             ),
         )
@@ -346,21 +352,34 @@ def test_compaction_request_is_only_the_last_block() -> None:
     # quoted earlier, in a task, or by a tool: an ordinary request
     assert not is_compaction_request(
         conversation(
-            ChatMessageUser(content=COMPACTION_INSTRUCTION),
+            ChatMessageUser(content=instruction),
             assistant("That is dsh's compaction prompt."),
             ChatMessageUser(content="Thanks, carry on."),
         )
     )
     assert not is_compaction_request(
-        conversation(root_task(f"Explain this prompt:\n{COMPACTION_INSTRUCTION}"))
+        conversation(root_task(f"Explain this prompt:\n{instruction}"))
     )
     assert not is_compaction_request(
         conversation(
             root_task(TASK),
             assistant("", [bash_call("c1", "cat summarizer.ts")]),
-            tool_result("c1", COMPACTION_INSTRUCTION),
+            tool_result("c1", instruction),
         )
     )
+
+
+@pytest.mark.parametrize("instruction", _COMPACTION_WORDINGS)
+def test_settlement_ends_at_the_compaction_instruction(instruction: str) -> None:
+    """The instruction dsh merges into a notice's turn isn't the child's text."""
+    request = conversation(
+        root_task(TASK),
+        assistant("waiting"),
+        ChatMessageUser(
+            content=[*notice("alpha", "done").content, *blocks(instruction)]
+        ),
+    )
+    assert [(s.name, s.result) for s in settlements(request)] == [("alpha", "done")]
 
 
 def test_tool_views_render_commands_and_prompts() -> None:
