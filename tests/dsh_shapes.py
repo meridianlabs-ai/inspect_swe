@@ -52,9 +52,27 @@ _LATER = (
     "conversation summaries."
 )
 
-# opening paragraph and the line the classifier also requires; the real
-# instruction goes on with the checkpoint's section list
+# the whole instruction, from the dsh 0.2.3a3 runtime wheel (the bundled
+# `dsh-compaction-basic`)
 COMPACTION_INSTRUCTION = (
+    "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff "
+    "summary for another LLM that will resume the task.\n\n"
+    "Include:\n"
+    "- Current progress and key decisions made\n"
+    "- Important context, constraints, or user preferences\n"
+    "- What remains to be done (clear next steps)\n"
+    "- Any critical data, examples, or references needed to continue\n\n"
+    "Be concise, structured, and focused on helping the next LLM seamlessly "
+    "continue the work.\n\n"
+    "- Output only the checkpoint text: do not call any tool.\n"
+    "- If the conversation contains an earlier <compacted-summary> block, "
+    "preserve facts that are still true and merge newer information into this "
+    "summary instead of copying it forward.\n"
+)
+
+# dsh 0.2.2rc2's: opening paragraph and the line the classifier also
+# requires; the real instruction goes on with the checkpoint's section list
+COMPACTION_INSTRUCTION_0_2_2RC2 = (
     "You are now acting as a compaction engine for this AI coding assistant. "
     "Condense the conversation ABOVE into a structured checkpoint that lets "
     "another model resume the work with no loss of essential context.\n\n"

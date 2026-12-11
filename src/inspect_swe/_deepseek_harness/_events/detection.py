@@ -1,7 +1,7 @@
 """Request shapes of DeepSeek Harness (dsh) the bridge classifies and places by.
 
 Everything here reads text dsh's own runtime writes, at the position it writes
-it (dsh 0.2.2rc2; `tests/test_deepseek_harness_drift.py` checks the strings
+it (dsh 0.2.2rc2 and 0.2.3a3; `tests/test_deepseek_harness_drift.py` checks the strings
 against upstream):
 
 - **Session reminder.** dsh tells every agent who it is in a user-role
@@ -19,8 +19,8 @@ against upstream):
   (`continuation-messages.ts`). `send_message` gives a child more work; the
   recipient sees `Agent <sender> sent a message: ` and the message blocks.
 - **Compaction.** dsh's summarizer request is the span of conversation being
-  condensed followed by one final user block opening with
-  `COMPACTION_INSTRUCTION_PREAMBLE` (`compaction-basic/src/summarizer.ts`).
+  condensed followed by one final user block holding the instruction, in one
+  of the `COMPACTION_INSTRUCTIONS` wordings (`compaction-basic/src/summarizer.ts`).
   The conversation then continues from a checkpoint message holding the
   summary, with a fresh session reminder appended.
 
@@ -94,10 +94,22 @@ _CLOSING_MESSAGE = "Its closing message:"
 _CLOSING_OMITTED_PREFIX = "It sent you a message just before finishing"
 _AGENT_MESSAGE_RE = re.compile(r"Agent (\S+) sent a message:")
 
-COMPACTION_INSTRUCTION_PREAMBLE = (
-    "You are now acting as a compaction engine for this AI coding assistant."
+COMPACTION_INSTRUCTIONS = (
+    # dsh 0.2.3a3 (and upstream master as of 2026-12-11)
+    (
+        "You are performing a CONTEXT CHECKPOINT COMPACTION. "
+        "Create a handoff summary for another LLM that will resume the task.",
+        "Be concise, structured, and focused on helping the next LLM "
+        "seamlessly continue the work.",
+    ),
+    # dsh 0.2.2rc2
+    (
+        "You are now acting as a compaction engine for this AI coding assistant.",
+        "Output EXACTLY the Markdown structure below",
+    ),
 )
-COMPACTION_INSTRUCTION_MARKER = "Output EXACTLY the Markdown structure below"
+"""(preamble, marker) of each wording of dsh's compaction instruction, newest
+first: the instruction opens with the preamble and goes on to the marker."""
 
 
 WEB_SEARCH_REQUEST_PREFIX = "Perform a web search for the query: "
@@ -246,7 +258,7 @@ def _starts_harness_text(block: str) -> bool:
         _SETTLED_RE.fullmatch(stripped) is not None
         or _AGENT_MESSAGE_RE.fullmatch(stripped) is not None
         or block.startswith("<system-reminder>")
-        or block.startswith(COMPACTION_INSTRUCTION_PREAMBLE)
+        or any(block.startswith(preamble) for preamble, _ in COMPACTION_INSTRUCTIONS)
     )
 
 
@@ -368,9 +380,9 @@ def is_compaction_request(messages: list[ChatMessage]) -> bool:
     if not blocks:
         return False
     text = " ".join(blocks[-1].split())
-    return (
-        text.startswith(COMPACTION_INSTRUCTION_PREAMBLE)
-        and COMPACTION_INSTRUCTION_MARKER in text
+    return any(
+        text.startswith(preamble) and marker in text
+        for preamble, marker in COMPACTION_INSTRUCTIONS
     )
 
 
