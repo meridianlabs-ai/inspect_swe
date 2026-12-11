@@ -295,7 +295,7 @@ def follow_main_thread(state: AgentState, span_id: str | None) -> None:
             and e.span_id == span_id
             and bool(e.tools)
             and e.error is None
-            and e.output.message is not None
+            and bool(e.output.choices)
         )
 
     history = transcript().history
