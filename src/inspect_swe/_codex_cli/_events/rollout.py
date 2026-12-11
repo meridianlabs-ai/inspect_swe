@@ -24,6 +24,10 @@ parsed rollout lines in file order, reconstructing what the model saw
 Unlike Claude Code there is no uuid/parentUuid tree (rollouts are
 append-ordered) and no shared-id consolidation (one model response is a run
 of consecutive assistant-side items).
+
+``consumer.py`` builds the same agent spans and compaction events for a live
+run, from the bridge's model events. A change in how Codex spawns agents or
+compacts needs both.
 """
 
 import json
@@ -179,8 +183,8 @@ class _RolloutProcessor:
         self.buffer_timestamp: datetime | None = None
         # Position in the rollout of the buffer's first item
         self.buffer_index: int = 0
-        # Fallback ids issued for id-less web_search_call items (unique
-        # across the whole rollout, not just one flush).
+        # Fallback ids issued for id-less web_search_call items. They carry
+        # the thread id, so they stay unique when a child's events are nested.
         self.web_search_count: int = 0
         self.current_model: str | None = None
         self.last_total_tokens: int | None = None
@@ -203,6 +207,17 @@ class _RolloutProcessor:
     def item_id(self, item: ResponseItem, index: int) -> str:
         """The item's own id, or its position id if the file records none."""
         return item.id or self.position_id(index)
+
+    def model_call_id(self, first_item: ResponseItem, index: int) -> str:
+        """An id for the model call whose response starts with ``first_item``.
+
+        Codex's items give a model call no id, so it takes its first item's.
+        The thread id is added because a forked child's rollout repeats its
+        parent's items, and both threads' calls land in one transcript.
+        """
+        if first_item.id:
+            return f"{self.thread_id}-{first_item.id}"
+        return self.position_id(index)
 
     # ── assistant-side buffering ─────────────────────────────────────────
 
@@ -244,13 +259,10 @@ class _RolloutProcessor:
             return []
 
         timestamp = self.buffer_timestamp or self.last_timestamp
-        # Codex gives a model call no id in its items, so the call takes its
-        # first item's.
-        response_id = self.item_id(self.assistant_buffer[0], self.buffer_index)
+        model_call_id = self.model_call_id(self.assistant_buffer[0], self.buffer_index)
         content: list[Content] = []
         tool_calls: list[ToolCall] = []
         web_search_events: list[Event] = []
-        message_id: str | None = None
 
         for item in self.assistant_buffer:
             if isinstance(item, ResponseReasoning):
@@ -258,8 +270,6 @@ class _RolloutProcessor:
                 if reasoning is not None:
                     content.append(reasoning)
             elif isinstance(item, ResponseMessage):
-                if message_id is None and item.id:
-                    message_id = item.id
                 converted = content_items_to_content(item.content)
                 if isinstance(converted, str):
                     if converted:
@@ -328,7 +338,7 @@ class _RolloutProcessor:
                 if item.id:
                     call_id = item.id
                 else:
-                    call_id = f"web_search_{self.web_search_count}"
+                    call_id = f"web_search_{self.thread_id}_{self.web_search_count}"
                     self.web_search_count += 1
                 tool_calls.append(
                     ToolCall(
@@ -360,7 +370,7 @@ class _RolloutProcessor:
             output_content = content if content else ""
 
         output_message = ChatMessageAssistant(
-            id=message_id or response_id,
+            id=model_call_id,
             content=output_content,
             tool_calls=tool_calls if tool_calls else None,
         )
@@ -370,7 +380,7 @@ class _RolloutProcessor:
         )
         model = self.current_model or "unknown"
         model_event = ModelEvent(
-            uuid=response_id,
+            uuid=model_call_id,
             model=model,
             input=list(self.accumulated_messages),
             tools=[],
@@ -789,8 +799,8 @@ async def process_rollout_events(
     Yields:
         Inspect Event objects (ModelEvent, ToolEvent, SpanBeginEvent,
         CompactionEvent, InfoEvent, ...). Messages and model events carry
-        the ids of the rollout items they came from. Where the file has
-        none, the id is the thread id plus the item's position in
+        ids taken from the rollout items they came from. Where the file
+        has none, the id is the thread id plus the item's position in
         ``events``, so converting the same rollout again gives the same ids.
     """
     # The file's identity is its first session_meta. A referenced parent
@@ -808,7 +818,8 @@ async def process_rollout_events(
         The first usage-bearing token_count at/after ``start``, before the
         next model response.
         """
-        for ahead in events[start:]:
+        for position in range(start, len(events)):
+            ahead = events[position]
             if proc.is_assistant_side(ahead):
                 return None
             if isinstance(ahead, TokenCountEvent) and ahead.info:

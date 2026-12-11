@@ -41,6 +41,9 @@ Concurrency: attribution is per-request (keyed on the call's own prompt, not
 wall-clock state), so parallel sub-agents are handled correctly — each call
 routes to its own span regardless of interleaving, and each thread binds/closes
 independently via its unique spawn `tool_call_id`.
+
+`rollout.py` builds the same agent spans and compaction events from a saved
+rollout file. A change in how Codex spawns agents or compacts needs both.
 """
 
 from collections import Counter

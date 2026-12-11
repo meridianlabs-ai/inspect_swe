@@ -273,7 +273,7 @@ class TurnAbortedEvent(RolloutEvent):
 
 
 class TurnCompleteEvent(RolloutEvent):
-    """A ``turn_complete`` event — carries terminal turn errors."""
+    """A ``task_complete`` / ``turn_complete`` event — carries terminal turn errors."""
 
     turn_id: str | None = None
     last_agent_message: str | None = None
@@ -334,6 +334,8 @@ _RESPONSE_ITEM_TYPES: dict[str, type[RolloutEvent]] = {
 _EVENT_MSG_TYPES: dict[str, type[RolloutEvent]] = {
     "token_count": TokenCountEvent,
     "turn_aborted": TurnAbortedEvent,
+    # codex writes task_complete; turn_complete is the name it also reads
+    "task_complete": TurnCompleteEvent,
     "turn_complete": TurnCompleteEvent,
     "thread_rolled_back": ThreadRolledBackEvent,
     "sub_agent_activity": SubAgentActivityEvent,

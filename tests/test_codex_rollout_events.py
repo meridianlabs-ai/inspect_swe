@@ -179,7 +179,7 @@ def test_idless_web_search_fallback_ids_are_unique_across_responses() -> None:
         for event in scout_events
         if isinstance(event, ToolEvent) and event.function == "web_search"
     ]
-    assert tool_ids == ["web_search_0", "web_search_1"]
+    assert tool_ids == ["web_search_rollout_0", "web_search_rollout_1"]
 
 
 def test_review_mode_payload_is_surfaced_on_info_event() -> None:

@@ -298,6 +298,10 @@ def test_output_to_result_polymorphism() -> None:
 
     assert output_to_result(None) == ("", None)
 
+    # a damaged array entry is skipped, not fatal to the whole rollout
+    result, _ = output_to_result([None, {"type": "output_text", "text": "kept"}])
+    assert result == "kept"
+
 
 def test_parse_arguments_tolerates_bad_json() -> None:
     assert parse_arguments('{"a": 1}') == {"a": 1}
@@ -667,12 +671,17 @@ def test_messages_and_model_calls_take_the_rollout_item_ids() -> None:
         ]
     )
     first, second = [e for e in scout_events if isinstance(e, ModelEvent)]
-    # A model call is named by its first item, and so is its output message
-    # when the response has no message item.
-    assert first.uuid == "fc_1"
-    assert _conversation_ids(first) == ["msg_user", "fc_1"]
-    assert second.uuid == "rs_2"
-    assert _conversation_ids(second) == ["msg_user", "fc_1", "fco_1", "msg_answer"]
+    # A model call and its output message are named by the response's first
+    # item; the other messages by their own items.
+    assert first.uuid == "thread-1-fc_1"
+    assert _conversation_ids(first) == ["msg_user", "thread-1-fc_1"]
+    assert second.uuid == "thread-1-rs_2"
+    assert _conversation_ids(second) == [
+        "msg_user",
+        "thread-1-fc_1",
+        "fco_1",
+        "thread-1-rs_2",
+    ]
 
 
 def test_items_without_ids_are_named_by_thread_and_position() -> None:
@@ -718,11 +727,13 @@ def test_items_without_ids_are_named_by_thread_and_position() -> None:
                     },
                 ],
             },
-            ["thread-1-4-0", "thread-1-4-1", "msg_a2"],
+            ["thread-1-4-0", "thread-1-4-1", "thread-1-msg_a2"],
             id="replacement-history",
         ),
         pytest.param(
-            {"message": "Summary."}, ["thread-1-4", "msg_a2"], id="summary-only"
+            {"message": "Summary."},
+            ["thread-1-4", "thread-1-msg_a2"],
+            id="summary-only",
         ),
     ],
 )
@@ -744,3 +755,102 @@ def test_messages_a_compaction_adds_get_their_own_ids(
     )
     _, after = [e for e in scout_events if isinstance(e, ModelEvent)]
     assert _conversation_ids(after) == expected_ids
+
+
+def test_a_child_that_repeats_its_parents_items_gets_its_own_call_ids() -> None:
+    # A forked child's rollout starts with a copy of its parent's history,
+    # item ids included, and its events land in the parent's transcript.
+    child_lines = [
+        _session_meta("child-thread"),
+        _turn_context(),
+        _with_id(_user("question"), "msg_q"),
+        _with_id(_assistant("parent answer"), "msg_parent"),
+        _with_id(_user("child task"), "msg_task"),
+        _with_id(_assistant("child answer"), "msg_child"),
+    ]
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        child_events = parse_rollout_events(child_lines)
+        return [e async for e in process_rollout_events(child_events)]
+
+    parent_events = parse_rollout_events(
+        [
+            _session_meta("parent-thread"),
+            _turn_context(),
+            _with_id(_user("question"), "msg_q"),
+            _with_id(_assistant("parent answer"), "msg_parent"),
+            _with_id(_user("delegate"), "msg_delegate"),
+            _with_id(_function_call("spawn_agent", "{}", "call_sp"), "fc_sp"),
+            _call_output("call_sp", '{"agent_id": "child-thread"}'),
+        ]
+    )
+
+    async def collect() -> list[Event]:
+        return [
+            e
+            async for e in process_rollout_events(
+                parent_events, child_loader=load_child
+            )
+        ]
+
+    model_events = [e for e in asyncio.run(collect()) if isinstance(e, ModelEvent)]
+    assert [e.uuid for e in model_events] == [
+        "parent-thread-msg_parent",
+        "parent-thread-fc_sp",
+        "child-thread-msg_parent",
+        "child-thread-msg_child",
+    ]
+    assert [e.output.message.id for e in model_events] == [e.uuid for e in model_events]
+
+
+@pytest.mark.parametrize("event_type", ["task_complete", "turn_complete"])
+def test_a_turn_that_ends_in_an_error_is_recorded(event_type: str) -> None:
+    # codex writes the event as task_complete and reads turn_complete too
+    scout_events = _convert(
+        [
+            _turn_context(),
+            _user("q"),
+            _line("event_msg", {"type": event_type, "error": {"message": "boom"}}),
+        ]
+    )
+    assert [e.data for e in scout_events if isinstance(e, InfoEvent)] == [
+        {"type": "turn_error", "error": {"message": "boom"}}
+    ]
+
+
+def test_web_searches_without_ids_stay_distinct_across_threads() -> None:
+    def lines(thread_id: str, *more: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            _session_meta(thread_id),
+            _turn_context(),
+            _user("look this up"),
+            _line("response_item", {"type": "web_search_call", "status": "completed"}),
+            *more,
+        ]
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        child_events = parse_rollout_events(lines("child-thread"))
+        return [e async for e in process_rollout_events(child_events)]
+
+    parent_events = parse_rollout_events(
+        lines(
+            "parent-thread",
+            _function_call("spawn_agent", "{}", "call_sp"),
+            _call_output("call_sp", '{"agent_id": "child-thread"}'),
+        )
+    )
+
+    async def collect() -> list[Event]:
+        return [
+            e
+            async for e in process_rollout_events(
+                parent_events, child_loader=load_child
+            )
+        ]
+
+    searches = [
+        e.id
+        for e in asyncio.run(collect())
+        if isinstance(e, ToolEvent) and e.function == "web_search"
+    ]
+    assert len(searches) == 2 and len(set(searches)) == 2

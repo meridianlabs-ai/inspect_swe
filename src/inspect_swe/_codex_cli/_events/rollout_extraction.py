@@ -88,8 +88,8 @@ def is_instruction_message(role: str | None, content: str | list[Content]) -> bo
     """Whether a non-assistant message item is instructions, not user speech.
 
     True for developer/system items and for the context blocks codex injects
-    with role="user". These convert to system messages, so a transcript's
-    user messages are what the user actually said.
+    with role="user" (see ``is_context_message``). These convert to system
+    messages.
     """
     if role in ("developer", "system"):
         return True
@@ -100,12 +100,13 @@ def is_instruction_message(role: str | None, content: str | list[Content]) -> bo
 
 
 def content_items_to_content(
-    content: list[dict[str, Any]] | str,
+    content: list[Any] | str,
 ) -> str | list[Content]:
     """Convert Responses-API content items to inspect content.
 
     Text-only content collapses to a plain string (matching the Claude Code
     converter's behaviour); images preserve interleaving in a content list.
+    Entries that are not objects are skipped.
     """
     if isinstance(content, str):
         return content
@@ -113,6 +114,8 @@ def content_items_to_content(
     blocks: list[Content] = []
     has_image = False
     for item in content:
+        if not isinstance(item, dict):
+            continue
         item_type = item.get("type")
         if item_type in ("input_text", "output_text"):
             text = item.get("text")
