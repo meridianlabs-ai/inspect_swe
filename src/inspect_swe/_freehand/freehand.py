@@ -336,10 +336,13 @@ def freehand_config(
         "prompt_cache_key": False,
         # the bridge sends nothing until a generation finishes, so a long one
         # looks idle; Inspect enforces model call timeouts and retries
-        # provider errors, so Freehand neither times out nor re-sends
+        # provider errors, so the idle timeout is set to 24 hours (the runtime
+        # cannot turn it off) and Freehand's own request, stream and
+        # connection retries are off
         "stream_idle_timeout_ms": 86_400_000,
         "request_max_retries": 0,
         "stream_max_retries": 0,
+        "unbounded_connection_retries": False,
         "workdir": workdir,
     }
     # the status line ("meter") shows the window and cost when they are known

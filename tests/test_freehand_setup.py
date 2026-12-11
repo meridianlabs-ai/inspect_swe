@@ -178,6 +178,7 @@ def test_config_routes_every_call_to_the_bridge_with_a_dummy_key() -> None:
         "stream_idle_timeout_ms": 86_400_000,
         "request_max_retries": 0,
         "stream_max_retries": 0,
+        "unbounded_connection_retries": False,
         "workdir": "/work",
     }
 
