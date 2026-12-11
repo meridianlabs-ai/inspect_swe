@@ -19,7 +19,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.tool import ToolCall
 
-# Released inspect_scout imports this helper from here under this name.
+from ..._util.events import sum_model_tokens
 from .detection import (
     get_timestamp,
 )
@@ -32,6 +32,9 @@ from .models import (
 from .toolview import tool_view
 
 logger = getLogger(__name__)
+
+# Released inspect_scout imports this helper from here under this name.
+sum_scout_tokens = sum_model_tokens
 
 
 def extract_user_message(event: BaseEvent) -> ChatMessageUser | None:
