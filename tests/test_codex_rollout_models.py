@@ -3,6 +3,13 @@
 from datetime import timedelta
 from typing import Any
 
+import pytest
+from inspect_swe._codex_cli._events import (
+    first_model,
+    history_prefix,
+    parse_rollout_events,
+    parse_session_meta,
+)
 from inspect_swe._codex_cli._events.rollout import _RolloutProcessor
 from inspect_swe._codex_cli._events.rollout_extraction import parse_timestamp
 from inspect_swe._codex_cli._events.rollout_models import (
@@ -11,7 +18,6 @@ from inspect_swe._codex_cli._events.rollout_models import (
     ResponseMessage,
     SessionMetaEvent,
     parse_rollout_event,
-    parse_rollout_events,
 )
 
 THREAD_ID = "0199aaaa-0000-7000-8000-000000000001"
@@ -115,3 +121,80 @@ def test_timestamp_parsing_and_monotonicity() -> None:
     t1 = proc.update_timestamp(e1)
     t2 = proc.update_timestamp(e2)
     assert t2 == t1 + timedelta(milliseconds=1)
+
+
+# ── the importer-facing seam (inspect_swe._codex_cli._events) ────────────
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [
+        pytest.param("cli", "primary", id="cli"),
+        pytest.param("exec", "primary", id="exec"),
+        pytest.param(None, "primary", id="no-source"),
+        pytest.param({"subagent": "review"}, "review", id="review"),
+        pytest.param(
+            {"subagent": {"thread_spawn": {"parent_thread_id": "p"}}},
+            "spawned",
+            id="thread-spawn",
+        ),
+        pytest.param({"subagent": "compact"}, "internal", id="compact"),
+        pytest.param(
+            {"subagent": "memory_consolidation"}, "internal", id="memory-consolidation"
+        ),
+        pytest.param({"internal": "memory"}, "internal", id="internal-source"),
+        # an unrecognized sub-agent kind is imported, not lost
+        pytest.param({"subagent": {"other": {}}}, "primary", id="unknown-subagent"),
+    ],
+)
+def test_thread_kind(source: str | dict[str, Any] | None, kind: str) -> None:
+    meta = parse_session_meta(
+        _line("session_meta", {"id": THREAD_ID, "source": source})
+    )
+    assert meta is not None
+    assert meta.thread_kind() == kind
+
+
+@pytest.mark.parametrize(
+    "first_line",
+    [
+        # pre-v0.33 files have no envelope: the first line is the bare meta
+        pytest.param({"id": THREAD_ID, "timestamp": "2025-06-01"}, id="pre-envelope"),
+        pytest.param(
+            _line("response_item", {"type": "message", "role": "user"}),
+            id="not-session-meta",
+        ),
+        pytest.param({"type": "session_meta", "payload": "x"}, id="payload-not-dict"),
+    ],
+)
+def test_parse_session_meta_rejects_other_first_lines(
+    first_line: dict[str, Any],
+) -> None:
+    assert parse_session_meta(first_line) is None
+
+
+def test_history_prefix_stops_at_the_exclusive_ordinal() -> None:
+    def ordinal_line(ordinal: int) -> dict[str, Any]:
+        return {**_line("response_item", {"type": "message"}), "ordinal": ordinal}
+
+    parent = [
+        {**_line("session_meta", {"id": THREAD_ID}), "ordinal": 0},
+        ordinal_line(1),
+        ordinal_line(2),
+        ordinal_line(3),
+    ]
+    # the parent's own session_meta is not inherited; ordinal 3 is excluded
+    assert history_prefix(parent, end_ordinal_exclusive=3) == parent[1:3]
+
+
+def test_first_model_is_the_first_turn_contexts_model() -> None:
+    events = parse_rollout_events(
+        [
+            _line("session_meta", {"id": THREAD_ID}),
+            _line("turn_context", {"cwd": "/x"}),
+            _line("turn_context", {"model": "gpt-5.1-codex"}),
+            _line("turn_context", {"model": "gpt-5.2"}),
+        ]
+    )
+    assert first_model(events) == "gpt-5.1-codex"
+    assert first_model(events[:2]) is None

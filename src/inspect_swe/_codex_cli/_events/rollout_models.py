@@ -14,8 +14,9 @@ with a warning. Ground truth: ``codex-rs/protocol/src/protocol.rs`` and
 ``codex-rs/protocol/src/models.rs`` in openai/codex.
 """
 
+from collections.abc import Iterable, Sequence
 from logging import getLogger
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -54,6 +55,16 @@ class HistoryBase(BaseModel):
     thread_id: str
     end_ordinal_exclusive: int
     end_byte_offset: int | None = None
+
+
+ThreadKind = Literal["primary", "review", "spawned", "internal"]
+"""How a thread relates to other threads.
+
+- ``primary``: started by the user or a client (cli, exec, mcp, ...)
+- ``review``: a review-mode thread
+- ``spawned``: a sub-agent started with ``spawn_agent``
+- ``internal``: housekeeping (compaction, memory consolidation, ...)
+"""
 
 
 class SessionMetaEvent(RolloutEvent):
@@ -107,6 +118,21 @@ class SessionMetaEvent(RolloutEvent):
             if isinstance(subagent, (str, dict)):
                 return subagent
         return None
+
+    def thread_kind(self) -> ThreadKind:
+        """Classify the thread from its ``source``.
+
+        A sub-agent kind this code does not know is reported as ``primary``,
+        so importers keep the thread instead of dropping it.
+        """
+        if isinstance(self.source, dict) and "internal" in self.source:
+            return "internal"
+        subagent = self.subagent_source()
+        if subagent is None:
+            return "primary"
+        if isinstance(subagent, dict):
+            return "spawned" if "thread_spawn" in subagent else "primary"
+        return "review" if subagent == "review" else "internal"
 
 
 # ── response_item variants ───────────────────────────────────────────────
@@ -365,6 +391,49 @@ def parse_rollout_event(raw: dict[str, Any]) -> RolloutEvent | None:
     if envelope_ts is not None:
         event.timestamp = envelope_ts
     return event
+
+
+def parse_session_meta(first_line: dict[str, Any]) -> SessionMetaEvent | None:
+    """Parse a rollout file's first line as its ``session_meta``.
+
+    Returns None when the line is not an enveloped ``session_meta``: the file
+    is a pre-v0.33 rollout (no envelope) or not a rollout at all.
+    """
+    if first_line.get("type") != "session_meta":
+        return None
+    event = parse_rollout_event(first_line)
+    return event if isinstance(event, SessionMetaEvent) else None
+
+
+def history_prefix(
+    parent_lines: Iterable[dict[str, Any]], end_ordinal_exclusive: int
+) -> list[dict[str, Any]]:
+    """The raw lines of a parent rollout that a ``history_base`` inherits.
+
+    Args:
+        parent_lines: The parent rollout's raw lines, in file order.
+        end_ordinal_exclusive: The reference's ``end_ordinal_exclusive``.
+
+    Returns:
+        The parent's lines before that ordinal, without its ``session_meta``.
+    """
+    prefix: list[dict[str, Any]] = []
+    for line in parent_lines:
+        if line.get("type") == "session_meta":
+            continue
+        ordinal = line.get("ordinal")
+        if isinstance(ordinal, int) and ordinal >= end_ordinal_exclusive:
+            break
+        prefix.append(line)
+    return prefix
+
+
+def first_model(events: Sequence[RolloutEvent]) -> str | None:
+    """The model in effect at the start of a thread (its first turn_context)."""
+    for event in events:
+        if isinstance(event, TurnContextEvent) and event.model:
+            return event.model
+    return None
 
 
 def _envelope_timestamp(raw: dict[str, Any]) -> str | None:

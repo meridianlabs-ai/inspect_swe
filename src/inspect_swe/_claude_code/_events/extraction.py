@@ -19,9 +19,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.tool import ToolCall
 
-# Re-exported here because scout's claude-code importer sums tokens alongside
-# the other extraction helpers (single implementation in _util.events).
-from ..._util.events import sum_scout_tokens as sum_scout_tokens
+# Released inspect_scout imports this helper from here under this name.
 from .detection import (
     get_timestamp,
 )

@@ -1,10 +1,10 @@
-"""Helpers shared by the Scout event converters."""
+"""Helpers shared by the session-log event converters."""
 
 from inspect_ai.event import Event, ModelEvent
 
 
-def sum_scout_tokens(events: list[Event]) -> int:
-    """Sum total tokens from converted Scout ModelEvent objects.
+def sum_model_tokens(events: list[Event]) -> int:
+    """Sum total tokens across converted ModelEvent objects.
 
     Counts tokens from all ModelEvents, including loaded subagent events.
 

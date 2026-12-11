@@ -19,9 +19,6 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._model_output import ModelUsage
 
-# Re-exported here because scout's codex importer sums tokens alongside the
-# other rollout extraction helpers (single implementation in _util.events).
-from ..._util.events import sum_scout_tokens as sum_scout_tokens
 from .rollout_models import ResponseReasoning
 
 logger = getLogger(__name__)
