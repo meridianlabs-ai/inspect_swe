@@ -326,11 +326,15 @@ def test_settlement_of_an_unfinished_run_says_how_it_ended() -> None:
     ]
 
 
-# what dsh 0.2.3a3 (and later) writes, and what 0.2.2rc2 wrote
-_COMPACTION_WORDINGS = [COMPACTION_INSTRUCTION, COMPACTION_INSTRUCTION_0_2_2RC2]
+# what dsh 0.2.3a3 writes, and what 0.2.2rc2 wrote
+_COMPACTION_WORDINGS = pytest.mark.parametrize(
+    "instruction",
+    [COMPACTION_INSTRUCTION, COMPACTION_INSTRUCTION_0_2_2RC2],
+    ids=["0.2.3a3", "0.2.2rc2"],
+)
 
 
-@pytest.mark.parametrize("instruction", _COMPACTION_WORDINGS)
+@_COMPACTION_WORDINGS
 def test_compaction_request_is_only_the_last_block(instruction: str) -> None:
     history: list[ChatMessage] = [root_task(TASK), assistant("working")]
     assert is_compaction_request(
@@ -367,9 +371,14 @@ def test_compaction_request_is_only_the_last_block(instruction: str) -> None:
             tool_result("c1", instruction),
         )
     )
+    # its opening line alone: the preamble without the marker
+    opening = instruction.split("\n", 1)[0]
+    assert not is_compaction_request(
+        conversation(*history, ChatMessageUser(content=opening))
+    )
 
 
-@pytest.mark.parametrize("instruction", _COMPACTION_WORDINGS)
+@_COMPACTION_WORDINGS
 def test_settlement_ends_at_the_compaction_instruction(instruction: str) -> None:
     """The instruction dsh merges into a notice's turn isn't the child's text."""
     request = conversation(

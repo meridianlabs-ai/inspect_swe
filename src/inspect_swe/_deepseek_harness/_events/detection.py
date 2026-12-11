@@ -1,7 +1,7 @@
 """Request shapes of DeepSeek Harness (dsh) the bridge classifies and places by.
 
 Everything here reads text dsh's own runtime writes, at the position it writes
-it (dsh 0.2.2rc2; `tests/test_deepseek_harness_drift.py` checks the strings
+it (dsh 0.2.2rc2 and 0.2.3a3; `tests/test_deepseek_harness_drift.py` checks the strings
 against upstream):
 
 - **Session reminder.** dsh tells every agent who it is in a user-role
@@ -95,7 +95,7 @@ _CLOSING_OMITTED_PREFIX = "It sent you a message just before finishing"
 _AGENT_MESSAGE_RE = re.compile(r"Agent (\S+) sent a message:")
 
 COMPACTION_INSTRUCTIONS = (
-    # dsh 0.2.3a3 and later
+    # dsh 0.2.3a3 (and upstream master as of 2026-12-11)
     (
         "You are performing a CONTEXT CHECKPOINT COMPACTION. "
         "Create a handoff summary for another LLM that will resume the task.",
