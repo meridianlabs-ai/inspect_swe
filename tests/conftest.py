@@ -208,6 +208,7 @@ def run_example(
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "kimi_code",
         "mini_swe_agent",

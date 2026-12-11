@@ -10,6 +10,7 @@ from inspect_swe import (
     claude_code,
     codex_cli,
     deepseek_harness,
+    freehand,
     gemini_cli,
     mini_swe_agent,
     opencode,
@@ -23,6 +24,7 @@ def multi_call_solver(
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "mini_swe_agent",
         "opencode",
@@ -39,6 +41,8 @@ def multi_call_solver(
                 agent = codex_cli(system_prompt=system_prompt)
             case "deepseek_harness":
                 agent = deepseek_harness(system_prompt=system_prompt)
+            case "freehand":
+                agent = freehand(system_prompt=system_prompt)
             case "gemini_cli":
                 agent = gemini_cli(system_prompt=system_prompt)
             case "mini_swe_agent":
@@ -77,6 +81,7 @@ def multi_call(
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "mini_swe_agent",
         "opencode",

@@ -9,6 +9,7 @@ from inspect_swe import (
     claude_code,
     codex_cli,
     deepseek_harness,
+    freehand,
     gemini_cli,
     mini_swe_agent,
     opencode,
@@ -22,6 +23,7 @@ def multiple_attempts(
         "claude_code",
         "codex_cli",
         "deepseek_harness",
+        "freehand",
         "gemini_cli",
         "mini_swe_agent",
         "opencode",
@@ -42,6 +44,8 @@ def multiple_attempts(
             solver = codex_cli(system_prompt=system_prompt, attempts=attempts)
         case "deepseek_harness":
             solver = deepseek_harness(system_prompt=system_prompt, attempts=attempts)
+        case "freehand":
+            solver = freehand(system_prompt=system_prompt, attempts=attempts)
         case "gemini_cli":
             solver = gemini_cli(system_prompt=system_prompt, attempts=attempts)
         case "mini_swe_agent":
