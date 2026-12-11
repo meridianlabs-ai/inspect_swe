@@ -196,8 +196,9 @@ def freehand(
                 # transcript.json, so add the turn there before relaunching it
                 await append_user_message(sbox, user, session, prompt)
 
-            # every launch: the runtime reads config.json at start, and each
-            # execution of this agent has its own bridge port
+            # once per agent call (the scored attempts below relaunch with the
+            # same file): the runtime reads config.json at start, and each agent
+            # call has its own bridge port
             config = freehand_config(
                 port=bridge.port,
                 model=resolved_model.name,
@@ -282,9 +283,10 @@ def follow_main_thread(state: AgentState, span_id: str | None) -> None:
     message. Freehand lets the model edit its transcript, and an edit that
     removes or rewrites the task message breaks that match. The bridge does not
     stop tracking for good: it parks the unmatched call and adopts it when the
-    next call extends it. But when the run ends within one call of the edit,
-    nothing adopts the parked call, so the state stays on the last conversation
-    that matched and the model's final answer never reaches `state.output`.
+    next call extends it. Until a later request extends the parked
+    conversation, the state stays on the last call that matched, so a run that
+    finishes first (most often, one that finishes right after the edit) never
+    gets the model's final answer into `state.output`.
     Freehand runs a single thread (its only other call,
     the summarizer, sends no tools), so its last call with tools in this agent's
     span is the main thread. When the bridge's output is an earlier main-thread
