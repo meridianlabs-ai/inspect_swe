@@ -41,15 +41,17 @@ MCP servers, bridged tools, skills, native web search, centaur mode, sandbox ide
 
 ## How Freehand runs
 
-Freehand sends OpenAI Responses API requests to the local Inspect bridge, with streaming on. The integration writes Freehand's `config.json` on every launch, pointing it at the bridge and the resolved model name. By default, only the bridge's dummy provider key is placed in the sandbox; caller-supplied `env` values are sandbox-exposed and can be read by Freehand's tool.
+Freehand sends OpenAI Responses API requests to the local Inspect bridge, with streaming on. The integration writes Freehand's `config.json` on every launch, pointing it at the bridge and giving it the real model name, which the bridge maps back to the selected Inspect model. By default, only the bridge's dummy provider key is placed in the sandbox; caller-supplied `env` values are sandbox-exposed and can be read by Freehand's tool.
 
 Freehand's own reasoning effort setting is not forwarded. The Inspect model config governs reasoning, as for other bridged agents. When Inspect knows the model's context window and pricing, the integration passes them to Freehand's status meter. With Anthropic prompt caching the bridge currently under-reports input tokens to the agent, so the meter's context and cost figures read low.
 
-The model can rewrite or delete items in its own transcript, including the original task message. Inspect's bridge tracks the agent's main thread by matching message history, so after such an edit the integration takes `state.messages` and `state.output` from the agent's last tool-bearing model call instead. Freehand's status-line notes appear in the viewer as system messages in the middle of the conversation.
+The model can rewrite or delete items in its own transcript, including the original task message. Inspect's bridge tracks the agent's main thread by matching message history, so after such an edit the integration takes `state.messages` and `state.output` from the agent's last tool-bearing model call instead. Freehand's status-line notes reach Inspect as system messages in the middle of the conversation, and the viewer shows them there. Some providers, such as Google and Claude on Bedrock or Vertex, move such messages into the system prompt, so the system prompt changes every turn and prompt caching may help less.
 
 Freehand's context summarizer uses the selected model and is classified as a utility call by its fixed system prompt. It is off by default and runs only as a last resort when the context would no longer fit. The integration does not emit a separate compaction event. Freehand does not delegate to sub-agents. See [Sub-Agent Context](sub-agent-context.qmd) for the limits of this classification.
 
-Multi-turn calls and scored attempts reuse the session directory: the integration appends the new user message to `transcript.json` and relaunches Freehand, which resumes from it. Freehand's tool calls appear in the viewer as plain `bash` calls.
+The bridge returns a model response only once it is complete, so the integration turns off Freehand's idle timeout and its own request retries. Inspect still controls model call timeouts and retries.
+
+Multi-turn calls and scored attempts reuse the session directory: the integration appends the new user message to `transcript.json` and relaunches Freehand, which resumes from it. A call whose conversation has no assistant turn yet, such as a second call through `as_tool()`, starts a new session. Freehand's tool calls appear in the viewer as plain `bash` calls.
 
 ## Installation
 
@@ -60,7 +62,7 @@ Use `version` to control installation:
 | Option | Description |
 |------------------------------------|------------------------------------|
 | `"auto"` | Use `freehand-ai` from the sandbox's `python3` if installed, otherwise use the stable version. This is the default. |
-| `"sandbox"` | Require `freehand-ai` to be installed for the sandbox's `python3`. |
+| `"sandbox"` | Require `freehand-ai` to be installed for the sandbox's `python3`, outside user site-packages (`pip install --user` installs aren't found). |
 | `"stable"` | Use the version pinned by Inspect SWE (0.1.5). |
 | `"latest"` | Download and use the latest release from PyPI. |
 | `"x.x.x"` | Download and use a specific version. |

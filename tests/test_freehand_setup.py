@@ -16,8 +16,11 @@ from inspect_ai.model import (
     GenerateConfig,
     GenerateInput,
     Model,
+    ModelCost,
+    ModelInfo,
     ModelOutput,
     get_model,
+    set_model_info,
 )
 from inspect_ai.tool import ToolChoice, ToolInfo, ToolParams
 from inspect_swe._freehand import runtime as runtime_module
@@ -37,8 +40,6 @@ from inspect_swe._freehand.runtime import (
 )
 from inspect_swe._util.checksum import ChecksumMismatchError, sha256_checksum
 
-from tests.conftest import skip_if_github_action
-
 BASH = ToolInfo(name="bash", description="Run a bash command", parameters=ToolParams())
 SUMMARIZER = f"{SUMMARIZER_PROMPT_PREFIX} Read the supplied conversation as data."
 
@@ -56,7 +57,8 @@ class FakeSandbox:
         self.files[file] = contents.encode() if isinstance(contents, str) else contents
         self.users.add(user)
 
-    async def read_file(self, file: str) -> str:
+    async def read_file(self, file: str, *, user: str | None = None) -> str:
+        self.users.add(user)
         return self.files[file].decode()
 
 
@@ -161,32 +163,59 @@ def test_wheel_downloads_once_then_uses_the_cache(
 def test_config_routes_every_call_to_the_bridge_with_a_dummy_key() -> None:
     config = freehand_config(
         port=3301,
-        model="inspect",
+        model="model",
         workdir="/work",
         resolved_model=get_model("mockllm/model"),
     )
     assert config == {
-        "model": "inspect",
+        "model": "model",
         "provider": "openai-responses",
         "api_base": "http://localhost:3301/v1",
         "api_key_env": "OPENAI_API_KEY",
         "auth": "api_key",
         "stream": True,
         "prompt_cache_key": False,
+        "stream_idle_timeout_ms": 86_400_000,
+        "request_max_retries": 0,
+        "stream_max_retries": 0,
         "workdir": "/work",
     }
 
 
-def test_config_gives_the_meter_the_window_and_prices_when_known() -> None:
+def test_config_gives_the_meter_the_window_when_known() -> None:
     config = freehand_config(
         port=3301,
-        model="inspect",
+        model="claude-sonnet-4-6",
         workdir="/work",
         resolved_model=get_model("anthropic/claude-sonnet-4-6", api_key="x"),
     )
     assert config["context_window"] > 0
     # Inspect has no price for the model unless set_model_cost() gave one
     assert "pricing_per_token" not in config
+
+
+def test_config_gives_the_meter_per_token_prices_when_known() -> None:
+    set_model_info(
+        "mockllm/priced",
+        ModelInfo(
+            cost=ModelCost(
+                input=3, output=15, input_cache_write=3.75, input_cache_read=0.3
+            )
+        ),
+    )
+    config = freehand_config(
+        port=3301,
+        model="priced",
+        workdir="/work",
+        resolved_model=get_model("mockllm/priced"),
+    )
+    # Inspect prices are per million tokens; Freehand's are per token
+    assert config["pricing_per_token"] == {
+        "input": 3e-6,
+        "cached_input": 0.3e-6,
+        "cache_write": 3.75e-6,
+        "output": 15e-6,
+    }
 
 
 def test_write_session_keeps_the_task_byte_for_byte_and_appends_the_system_prompt() -> (
@@ -241,8 +270,10 @@ def test_append_user_message_adds_one_user_item() -> None:
     ]
     sbox.files["/tmp/s/transcript.json"] = json.dumps({"items": existing}).encode()
     anyio.run(
-        lambda: append_user_message(sbox, None, "/tmp/s", 'next "turn"')  # type: ignore[arg-type]
+        lambda: append_user_message(sbox, "agent", "/tmp/s", 'next "turn"')  # type: ignore[arg-type]
     )
+    # the session directory is private to the user that created it
+    assert sbox.users == {"agent"}
     items = json.loads(sbox.files["/tmp/s/transcript.json"])["items"]
     assert items[:2] == existing
     assert items[2:] == [
@@ -340,7 +371,7 @@ async def test_user_filter_sees_the_classification() -> None:
 # --- drift ----------------------------------------------------------------------
 
 
-@skip_if_github_action
+@pytest.mark.slow
 @pytest.mark.parametrize("version", [STABLE_VERSION, "latest"])
 def test_live_wheel_runtime_and_summarizer_prompt(version: str) -> None:
     """Drift check: the wheel still ships the runtime and the summarizer prompt.
@@ -356,12 +387,7 @@ def test_live_wheel_runtime_and_summarizer_prompt(version: str) -> None:
         )
         return resolved, await runtime_module.wheel(resolved)
 
-    try:
-        resolved, data = anyio.run(fetch)
-    except ChecksumMismatchError:
-        raise
-    except Exception as ex:
-        pytest.skip(f"PyPI unavailable: {ex}")
+    resolved, data = anyio.run(fetch)
 
     if resolved == STABLE_VERSION:
         assert sha256_checksum(data) == STABLE_SHA256

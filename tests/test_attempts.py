@@ -55,6 +55,7 @@ def test_deepseek_harness_attempts(sandbox: str) -> None:
     check_attempts("deepseek_harness", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -62,6 +63,7 @@ def test_freehand_attempts_anthropic(sandbox: str) -> None:
     check_attempts("freehand", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_openai
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -69,6 +71,7 @@ def test_freehand_attempts_openai(sandbox: str) -> None:
     check_attempts("freehand", "openai/gpt-6-luna", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_google
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())

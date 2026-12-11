@@ -58,6 +58,7 @@ def test_opencode_system_explorer(sandbox: str) -> None:
     check_system_explorer_example("opencode", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -65,6 +66,7 @@ def test_freehand_system_explorer_anthropic(sandbox: str) -> None:
     check_system_explorer_example("freehand", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_openai
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -72,6 +74,7 @@ def test_freehand_system_explorer_openai(sandbox: str) -> None:
     check_system_explorer_example("freehand", "openai/gpt-6-luna", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_google
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())

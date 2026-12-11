@@ -13,8 +13,18 @@ import pytest
 from inspect_ai import Task, eval
 from inspect_ai.agent import run
 from inspect_ai.dataset import Sample
-from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
+from inspect_ai.event import ModelEvent
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    GenerateConfig,
+    GenerateInput,
+    Model,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_swe import freehand
 
 from tests.conftest import skip_if_no_docker
@@ -92,3 +102,79 @@ def test_task_message_edit_keeps_final_answer(
         assert task_messages == []
     else:
         assert task_messages == ["(summarized) write hi to x.txt"]
+
+
+@solver
+def independent_calls() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        agent = freehand()
+        await run(agent, "First task: say ONE.")
+        agent_state = await run(agent, "Second task: say TWO.")
+        state.output = agent_state.output
+        return state
+
+    return solve
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_independent_calls_get_fresh_sessions() -> None:
+    # e.g. the same freehand() used twice through as_tool(): the second call
+    # carries no assistant turn, so it must not see the first call's history
+    outputs = [
+        ModelOutput.from_content("mockllm/model", "ONE"),
+        ModelOutput.from_content("mockllm/model", "TWO"),
+    ]
+    log = eval(
+        Task(
+            dataset=[Sample(input="unused")],
+            solver=independent_calls(),
+            sandbox="docker",
+        ),
+        model=get_model("mockllm/model", custom_outputs=outputs),
+        display="none",
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.output.completion == "TWO"
+    calls = [e for e in sample.events if isinstance(e, ModelEvent)]
+    assert len(calls) == 2
+    second = " ".join(m.text for m in calls[1].input)
+    assert "Second task" in second
+    assert "First task" not in second and "ONE" not in second
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_filter_final_answer_is_kept() -> None:
+    # a filter that answers a request itself produces no model call, so the
+    # last model call is the earlier bash turn; the filter's answer must win
+    calls = 0
+
+    async def answer_second(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | GenerateInput | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return ModelOutput.from_content("mockllm/model", "FILTERED")
+        return None
+
+    log = eval(
+        Task(
+            dataset=[Sample(input="Run echo hi.")],
+            solver=freehand(filter=answer_second),
+            sandbox="docker",
+        ),
+        model=get_model("mockllm/model", custom_outputs=[bash("echo hi")]),
+        display="none",
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    assert calls == 2
+    assert log.samples[0].output.completion == "FILTERED"

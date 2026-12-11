@@ -10,6 +10,7 @@ installed in the sandbox, which only needs a ``python3``.
 
 import io
 import json
+import os
 import zipfile
 from pathlib import Path
 from typing import Literal
@@ -115,7 +116,11 @@ async def wheel(version: str) -> bytes:
             raise ChecksumMismatchError(
                 f"freehand-ai {version} wheel failed its sha256 check."
             )
-        path.write_bytes(data)
+        # write then rename, so the cache only ever holds a whole, verified
+        # wheel (non-stable versions aren't rechecked when read back)
+        partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
+        partial.write_bytes(data)
+        partial.replace(path)
         return data
 
 

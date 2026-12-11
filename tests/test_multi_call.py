@@ -166,6 +166,7 @@ def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
     assert sizes == sorted(set(sizes)), f"history was not continued: {sizes}"
 
 
+@pytest.mark.slow
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -173,6 +174,7 @@ def test_freehand_multi_call_anthropic(sandbox: str) -> None:
     check_multi_call("freehand", "anthropic/claude-sonnet-5-5", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_openai
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -180,6 +182,7 @@ def test_freehand_multi_call_openai(sandbox: str) -> None:
     check_multi_call("freehand", "openai/gpt-6-luna", sandbox)
 
 
+@pytest.mark.slow
 @skip_if_no_google
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())

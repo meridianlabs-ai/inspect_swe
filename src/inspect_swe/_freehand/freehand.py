@@ -13,7 +13,7 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.agent._bridge.util import resolve_inspect_model
-from inspect_ai.event import ModelEvent
+from inspect_ai.event import Event, ModelEvent
 from inspect_ai.log import transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -133,7 +133,11 @@ def freehand(
         span_id = current_span_id()
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        session: str | None = store().get(session_key)
+        # a conversation without an assistant turn is a fresh call (e.g. a
+        # second as_tool() call), so it gets a new session
+        session: str | None = (
+            store().get(session_key) if has_assistant_response else None
+        )
         if session is None and has_assistant_response:
             raise ValueError(
                 "Freehand cannot import an existing conversation; resume with the "
@@ -152,7 +156,8 @@ def freehand(
         async with sandbox_agent_bridge(
             state,
             model=bridge_model,
-            model_aliases=model_aliases,
+            # Freehand is told the real model name, which maps back here
+            model_aliases=(model_aliases or {}) | {resolved_model.name: resolved_model},
             filter=build_freehand_filter(filter),
             sandbox=sandbox,
             retry_refusals=retry_refusals,
@@ -195,7 +200,7 @@ def freehand(
             # execution of this agent has its own bridge port
             config = freehand_config(
                 port=bridge.port,
-                model=requested_model,
+                model=resolved_model.name,
                 workdir=agent_cwd,
                 resolved_model=resolved_model,
             )
@@ -279,24 +284,38 @@ def follow_main_thread(state: AgentState, span_id: str | None) -> None:
     last conversation that still matched, and the model's final answer never
     reaches `state.output`. Freehand runs a single thread (its only other call,
     the summarizer, sends no tools), so its last call with tools in this agent's
-    span is the main thread. When the bridge's output is not that call's, take
-    the state from it.
+    span is the main thread. When the bridge's output is an earlier main-thread
+    call's, take the state from the last one. An output no model call produced
+    (one a `filter` returned itself) is left alone.
     """
-    last = transcript().history.find_last(
-        lambda e: (
+
+    def main_thread(e: Event) -> bool:
+        return (
             isinstance(e, ModelEvent)
             and e.span_id == span_id
             and bool(e.tools)
             and e.error is None
+            and e.output.message is not None
         )
-    )
-    if not isinstance(last, ModelEvent) or last.output.message is None:
+
+    history = transcript().history
+    last = history.find_last(main_thread)
+    if not isinstance(last, ModelEvent):
         return
-    if (
-        state.output.message is not None
-        and state.output.message.id == last.output.message.id
-    ):
-        return
+    if state.output.choices:
+        current = state.output.message.id
+        if current == last.output.message.id:
+            return
+
+        def produced_current(e: Event) -> bool:
+            return (
+                isinstance(e, ModelEvent)
+                and main_thread(e)
+                and (e.output.message.id == current)
+            )
+
+        if history.find_last(produced_current) is None:
+            return
     state.messages = [*last.input, last.output.message]
     state.output = last.output
 
@@ -315,6 +334,12 @@ def freehand_config(
         # status, which Freehand rejects as unfinished
         "stream": True,
         "prompt_cache_key": False,
+        # the bridge sends nothing until a generation finishes, so a long one
+        # looks idle; Inspect enforces model call timeouts and retries
+        # provider errors, so Freehand neither times out nor re-sends
+        "stream_idle_timeout_ms": 86_400_000,
+        "request_max_retries": 0,
+        "stream_max_retries": 0,
         "workdir": workdir,
     }
     # the status line ("meter") shows the window and cost when they are known
@@ -354,7 +379,7 @@ async def append_user_message(
     sbox: SandboxEnvironment, user: str | None, session: str, text: str
 ) -> None:
     path = f"{session}/transcript.json"
-    transcript = json.loads(await sbox.read_file(path))
+    transcript = json.loads(await sbox.read_file(path, user=user))
     items = transcript["items"] if isinstance(transcript, dict) else transcript
     items.append(
         {
