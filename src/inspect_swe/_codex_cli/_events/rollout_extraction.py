@@ -87,6 +87,18 @@ def is_context_message(text: str) -> bool:
     return stripped.startswith(_AGENTS_MD_PREFIX) and _AGENTS_MD_CLOSE in stripped
 
 
+def is_instruction_message(role: str | None, content: str | list[Content]) -> bool:
+    """Whether a non-assistant message item is instructions, not user speech.
+
+    True for developer/system items and for the context blocks codex injects
+    with role="user". These convert to system messages, so a transcript's
+    user messages are what the user actually said.
+    """
+    if role in ("developer", "system"):
+        return True
+    return isinstance(content, str) and is_context_message(content)
+
+
 # ── content conversion ───────────────────────────────────────────────────
 
 
@@ -301,7 +313,7 @@ def history_to_messages(items: list[dict[str, Any]]) -> list[ChatMessage]:
             continue
         if role == "assistant":
             messages.append(ChatMessageAssistant(content=converted))
-        elif role == "developer" or role == "system":
+        elif is_instruction_message(role, converted):
             messages.append(ChatMessageSystem(content=converted))
         else:
             messages.append(ChatMessageUser(content=converted))

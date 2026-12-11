@@ -145,14 +145,74 @@ def test_model_event_input_accumulates_context() -> None:
     )
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
     assert len(model_events) == 2
-    # first call saw both user messages (context + question)
-    assert [m.role for m in model_events[0].input] == ["user", "user"]
+    # first call saw the injected context and the question
+    assert [m.role for m in model_events[0].input] == ["system", "user"]
     # second call saw everything before it
     assert [m.role for m in model_events[1].input] == [
-        "user",
+        "system",
         "user",
         "assistant",
         "user",
+    ]
+
+
+def test_injected_context_blocks_are_system_messages() -> None:
+    agents_md = (
+        "# AGENTS.md instructions for /x\n\n<INSTRUCTIONS>\nbe nice\n</INSTRUCTIONS>"
+    )
+    environment = "<environment_context>cwd: /x</environment_context>"
+    scout_events = _convert(
+        [
+            _turn_context(),
+            _user(agents_md),
+            _user(environment),
+            _user("real question"),
+            _assistant("answer"),
+        ]
+    )
+    model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert [(m.role, m.text) for m in model_events[0].input] == [
+        ("system", agents_md),
+        ("system", environment),
+        ("user", "real question"),
+    ]
+
+
+def test_injected_context_in_replacement_history_is_a_system_message() -> None:
+    environment = "<environment_context>cwd: /x</environment_context>"
+    scout_events = _convert(
+        [
+            _turn_context(),
+            _user(environment),
+            _user("q1"),
+            _assistant("a1"),
+            _line(
+                "compacted",
+                {
+                    "message": "Summary.",
+                    "replacement_history": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": environment}],
+                        },
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Summary."}],
+                        },
+                    ],
+                },
+            ),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert [(m.role, m.text) for m in model_events[1].input] == [
+        ("system", environment),
+        ("user", "Summary."),
+        ("user", "q2"),
     ]
 
 

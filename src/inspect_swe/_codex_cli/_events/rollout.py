@@ -60,7 +60,7 @@ from .detection import SPAWN_AGENT
 from .rollout_extraction import (
     content_items_to_content,
     history_to_messages,
-    is_context_message,
+    is_instruction_message,
     output_to_result,
     parse_arguments,
     parse_timestamp,
@@ -375,20 +375,17 @@ class _RolloutProcessor:
         """Accumulate a user/developer message (no event emitted).
 
         All model-visible messages are accumulated for ModelEvent.input
-        fidelity — including injected context blocks (user_instructions,
-        environment_context, ...), which are model context even though they
-        are not user speech. Genuine user turns are tracked for rollback.
+        fidelity. Developer items and injected context blocks
+        (user_instructions, environment_context, ...) become system messages;
+        genuine user turns become user messages and are tracked for rollback.
         """
         converted = content_items_to_content(event.content)
         if not converted:
             return
-        if event.role in ("developer", "system"):
+        if is_instruction_message(event.role, converted):
             self.accumulated_messages.append(ChatMessageSystem(content=converted))
         else:
-            text = converted if isinstance(converted, str) else ""
-            genuine = not (text and is_context_message(text))
-            if genuine:
-                self.user_turn_starts.append(len(self.accumulated_messages))
+            self.user_turn_starts.append(len(self.accumulated_messages))
             self.accumulated_messages.append(ChatMessageUser(content=converted))
 
     async def process_call_output(
