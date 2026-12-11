@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.5...0.3.6) (2026-12-11)
+
+
+### Bug Fixes
+
+* DeepSeek Harness compaction calls recorded as agent turns on dsh 0.2.3a3 ([#329](https://github.com/meridianlabs-ai/inspect_swe/issues/329)) ([0c1312b](https://github.com/meridianlabs-ai/inspect_swe/commit/0c1312be2741bf812b8a982e72e8dcfca9d878ab))
+
 ## [0.3.5](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.4...0.3.5) (2026-12-08)
 
 
