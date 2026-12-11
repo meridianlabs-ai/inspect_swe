@@ -20,7 +20,6 @@ from inspect_ai.util import (
     ExecRemoteProcess,
     ExecRemoteStreamingOptions,
     SandboxEnvironment,
-    store,
 )
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
@@ -43,7 +42,7 @@ from inspect_swe._util.agentcontext import (
     slug_map_classifier,
 )
 from inspect_swe._util.path import join_path
-from inspect_swe._util.sandbox import sandbox_exec
+from inspect_swe._util.sandbox import next_bridge_port, sandbox_exec
 from inspect_swe._util.toml import to_toml
 from inspect_swe.acp import ACPAgent
 from inspect_swe.acp.agent import ACPAgentParams
@@ -139,11 +138,10 @@ class CodexCli(ACPAgent):
         model = get_model(self.model)
         default_model = model.canonical_name()
 
-        # Use a unique port per sample to avoid conflicts with codex-core's
-        # internal services (mirrors the non-ACP codex_cli approach).
-        MODEL_PORT = "codex_acp_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # Use a unique port per agent invocation across all agent types to
+        # avoid conflicts with codex-core's internal services and sibling
+        # bridged agents in the same sandbox.
+        port = next_bridge_port()
 
         async with sandbox_agent_bridge(
             state,

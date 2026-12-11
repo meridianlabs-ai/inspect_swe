@@ -33,7 +33,6 @@ from inspect_ai.util import (
     ExecRemoteStreamingOptions,
     StoreModel,
     checkpointer,
-    store,
     store_as,
 )
 from inspect_ai.util import (
@@ -65,7 +64,7 @@ from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.agentcontext import classify_filter
 from .._util.identity import refuse_centaur_in_scope, resolve_agent_identity
 from .._util.messages import build_user_prompt
-from .._util.sandbox import resolve_agent_cwd
+from .._util.sandbox import next_bridge_port, resolve_agent_cwd
 from .._util.trace import trace
 from .agentbinary import claude_code_binary_source
 from .env import claude_code_agent_env
@@ -344,10 +343,8 @@ def claude_code(
             refuse_centaur_in_scope("claude_code", sandbox)
         identity = await resolve_agent_identity(sandbox, user, cwd)
 
-        # determine port (use new port for each execution of agent on sample)
-        MODEL_PORT = "claude_code_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # determine port (shared across all agent types in the sample)
+        port = next_bridge_port()
 
         # Resolve the (cosmetic) model identities Claude Code presents to itself
         # and the bridge aliases that route them to the real served model. The

@@ -9,7 +9,7 @@ from typing import Literal
 from inspect_ai.agent import AgentState, SandboxAgentBridge, agent, sandbox_agent_bridge
 from inspect_ai.model import Model, get_model
 from inspect_ai.tool import Skill, install_skills, read_skills
-from inspect_ai.util import ExecRemoteProcess, ExecRemoteStreamingOptions, store
+from inspect_ai.util import ExecRemoteProcess, ExecRemoteStreamingOptions
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
 
@@ -19,6 +19,7 @@ from inspect_swe._gemini_cli.gemini_cli import (
     build_gemini_settings,
 )
 from inspect_swe._util.path import join_path
+from inspect_swe._util.sandbox import next_bridge_port
 from inspect_swe.acp import ACPAgent
 from inspect_swe.acp.agent import ACPAgentParams
 
@@ -65,10 +66,8 @@ class GeminiCli(ACPAgent):
         sbox = sandbox_env(self.sandbox)
         model = get_model(self.model)
 
-        # Use a unique port per sample (mirrors non-ACP gemini_cli approach).
-        MODEL_PORT = "gemini_acp_model_port"
-        port = store().get(MODEL_PORT, 3000) + 1
-        store().set(MODEL_PORT, port)
+        # Use a unique port per agent invocation across all agent types.
+        port = next_bridge_port()
 
         async with sandbox_agent_bridge(
             state,

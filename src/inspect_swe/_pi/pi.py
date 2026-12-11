@@ -43,7 +43,7 @@ from inspect_swe._util.centaur import CentaurOptions, run_centaur
 from inspect_swe._util.identity import refuse_sandbox_identity
 from inspect_swe._util.messages import build_user_prompt
 from inspect_swe._util.model_event_sink import in_filter_generation, mark_started
-from inspect_swe._util.sandbox import resolve_agent_cwd
+from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
 from inspect_swe._util.trace import trace
 
 from .agentbinary import pi_binary_source
@@ -276,8 +276,7 @@ def pi(
         sink = PiEventSink()
         pi_filter = pi_request_filter(user_filter=filter, sink=sink)
 
-        port = store().get("pi_model_port", 3200) + 1
-        store().set(key="pi_model_port", value=port)
+        port = next_bridge_port()
         async with sandbox_agent_bridge(
             state=state,
             model=bridge_model,
