@@ -177,9 +177,14 @@ class ResponseItem(RolloutEvent):
 
     ``id`` is the item's own id. Files written before codex recorded item
     ids have none.
+
+    ``outside_conversation`` is set for an item codex marks, in the line's
+    ``metadata``, as no turn of the conversation: what a compaction's model
+    call returned, or its record that a tool delivered a message to the user.
     """
 
     id: str | None = None
+    outside_conversation: bool = False
 
 
 class ResponseMessage(ResponseItem):
@@ -474,6 +479,12 @@ def parse_rollout_event(raw: dict[str, Any]) -> RolloutEvent | None:
     ordinal = raw.get("ordinal")
     if isinstance(ordinal, int) and not isinstance(ordinal, bool):
         event.ordinal = ordinal
+    metadata = raw.get("metadata")
+    if isinstance(event, ResponseItem) and isinstance(metadata, dict):
+        event.outside_conversation = bool(
+            metadata.get("compaction_output")
+            or metadata.get("delivered_assistant_message")
+        )
     return event
 
 
@@ -490,6 +501,8 @@ def _parse_payload(
         model_cls = TurnContextEvent
     elif line_type == "token_usage_record":
         model_cls = TokenUsageRecord
+    elif line_type == "inter_agent_communication":
+        return _inter_agent_message(payload)
     elif line_type == "response_item" and isinstance(payload_type, str):
         model_cls = _RESPONSE_ITEM_TYPES.get(payload_type)
     elif line_type == "event_msg" and isinstance(payload_type, str):
@@ -502,6 +515,22 @@ def _parse_payload(
             return _turn_item_event(payload)
         model_cls = _EVENT_MSG_TYPES.get(payload_type)
     return model_cls.model_validate(payload) if model_cls is not None else None
+
+
+def _inter_agent_message(payload: dict[str, Any]) -> ResponseAgentMessage:
+    """The agent message of an ``inter_agent_communication`` line.
+
+    Older codex wrote a message from another agent as a line of its own.
+    Codex reads it back as the ``agent_message`` item built here
+    (``InterAgentCommunication::to_model_input_item``).
+    """
+    encrypted_content = payload.get("encrypted_content")
+    content: dict[str, Any] = (
+        {"type": "encrypted_content", "encrypted_content": encrypted_content}
+        if isinstance(encrypted_content, str)
+        else {"type": "input_text", "text": payload.get("content")}
+    )
+    return ResponseAgentMessage.model_validate({**payload, "content": [content]})
 
 
 def parse_session_meta(first_line: dict[str, Any]) -> SessionMetaEvent | None:

@@ -23,6 +23,12 @@ parsed rollout lines in file order, reconstructing what the model saw
   context). The model call that made the compaction comes first, as a
   ``ModelEvent`` with ``origin="compaction"`` and no output message, when
   the rollout has its usage record
+- a tool call left without an output, by an interrupt or the end of the
+  thread's lines, is answered ``aborted`` in the model's next input, as codex
+  answers it
+- an item whose line marks it as no turn of the conversation (what a
+  compaction's call returned, a record of a message a tool delivered) is
+  neither a model response nor a message
 - ``thread_rolled_back`` (undo) truncates accumulated messages so subsequent
   ``ModelEvent.input`` reflects what the model actually saw; already-emitted
   events stay in the timeline with an InfoEvent marking the boundary
@@ -75,10 +81,11 @@ from .detection import SPAWN_AGENT
 from .rollout_extraction import (
     agent_message,
     content_items_to_content,
+    custom_tool_call,
+    function_tool_call,
     history_to_messages,
     is_instruction_message,
     output_to_result,
-    parse_arguments,
     parse_timestamp,
     reasoning_to_content,
     starts_user_turn,
@@ -164,6 +171,8 @@ class _Review:
 
 def _is_assistant_side(event: RolloutEvent) -> TypeGuard[ResponseItem]:
     """Whether this item is part of a model response (buffered)."""
+    if isinstance(event, ResponseItem) and event.outside_conversation:
+        return False
     if isinstance(event, ResponseMessage):
         return event.role == "assistant"
     return isinstance(
@@ -347,15 +356,9 @@ class _RolloutProcessor:
                 else:
                     content.extend(converted)
             elif isinstance(item, ResponseFunctionCall):
-                arguments = parse_arguments(item.arguments)
-                tool_calls.append(
-                    ToolCall(
-                        id=item.call_id,
-                        function=item.name,
-                        arguments=arguments,
-                        view=tool_view(item.name, arguments),
-                    )
-                )
+                call = function_tool_call(item.call_id, item.name, item.arguments)
+                tool_calls.append(call)
+                arguments = call.arguments
                 is_spawn = item.name == SPAWN_AGENT
                 self.pending_calls[item.call_id] = _PendingCall(
                     call_id=item.call_id,
@@ -385,20 +388,12 @@ class _RolloutProcessor:
                         timestamp=timestamp,
                     )
             elif isinstance(item, ResponseCustomToolCall):
-                arguments = {"input": item.input}
-                tool_calls.append(
-                    ToolCall(
-                        id=item.call_id,
-                        function=item.name,
-                        arguments=arguments,
-                        view=tool_view(item.name, arguments),
-                        type="custom",
-                    )
-                )
+                call = custom_tool_call(item.call_id, item.name, item.input)
+                tool_calls.append(call)
                 self.pending_calls[item.call_id] = _PendingCall(
                     call_id=item.call_id,
                     function=item.name,
-                    arguments=arguments,
+                    arguments=call.arguments,
                     timestamp=timestamp,
                 )
             elif isinstance(item, ResponseWebSearchCall):
@@ -770,15 +765,22 @@ class _RolloutProcessor:
         elif history is not None and history.encrypted:
             metadata["encrypted"] = True
         events: list[Event] = []
-        call = self.compaction_call(event, timestamp, f"{compacted_id}-call")
-        if call is not None:
+        tokens_before = self.context_tokens
+        record = _compaction_record(event)
+        if record is not None:
+            call = self.compaction_call(record, timestamp, f"{compacted_id}-call")
             events.append(call)
             # The key inspect's own compaction links its model calls under
             metadata["model_events"] = [call.uuid]
+            # What the call read is the context it compacted. The latest
+            # response is by now the call itself, summary included.
+            call_input = record.usage.get("input_tokens")
+            if isinstance(call_input, int):
+                tokens_before = call_input
         events.append(
             CompactionEvent(
                 source=CODEX_EVENT_SOURCE,
-                tokens_before=self.context_tokens,
+                tokens_before=tokens_before,
                 metadata=metadata or None,
                 timestamp=timestamp,
             )
@@ -800,21 +802,14 @@ class _RolloutProcessor:
         return events
 
     def compaction_call(
-        self, event: CompactedEvent, timestamp: datetime, call_id: str
-    ) -> ModelEvent | None:
-        """The model call that made a compaction, if the rollout has its usage.
+        self, record: TokenUsageRecord, timestamp: datetime, call_id: str
+    ) -> ModelEvent:
+        """The model call that made a compaction, from its usage record.
 
         It has the shape inspect gives its own native compaction call: the
         output holds the usage and no message, because what the model
         returned is not an assistant turn.
         """
-        record = event.latest_token_usage_record
-        if (
-            record is None
-            or record.response_id is None
-            or record.response_id != event.compaction_response_id
-        ):
-            return None
         model = record.model or self.current_model or "unknown"
         return ModelEvent(
             uuid=call_id,
@@ -893,9 +888,20 @@ class _RolloutProcessor:
         Dangling spawn_agent calls (aborted turn, truncated file) still get
         their agent span — a sub-agent activity event may already have named
         the child thread, so its events remain reachable.
+
+        The model's next input gets the output codex makes up for such a
+        call (``ensure_call_outputs_present`` in codex-rs).
         """
         events: list[Event] = []
         for pending in self.pending_calls.values():
+            self.accumulated_messages.append(
+                ChatMessageTool(
+                    id=f"{self.thread_id}-{pending.call_id}-aborted",
+                    content="aborted",
+                    tool_call_id=pending.call_id,
+                    function=pending.function,
+                )
+            )
             if pending.is_spawn:
                 events.extend(
                     await self._spawn_agent_span_events(
@@ -928,6 +934,22 @@ class _RolloutProcessor:
 def _latest(timestamp: datetime, events: Sequence[Event]) -> datetime:
     """The later of ``timestamp`` and the events' timestamps."""
     return max([timestamp, *(event.timestamp for event in events)])
+
+
+def _compaction_record(event: CompactedEvent) -> TokenUsageRecord | None:
+    """The usage record of the model call that made a compaction.
+
+    The ``compacted`` line repeats the thread's latest usage record. It is
+    the compaction call's own when it names the same response.
+    """
+    record = event.latest_token_usage_record
+    if (
+        record is None
+        or record.response_id is None
+        or record.response_id != event.compaction_response_id
+    ):
+        return None
+    return record
 
 
 def _review_info(
@@ -1208,7 +1230,10 @@ async def _convert(
             for evt in flushed:
                 yield evt
 
-        if isinstance(event, ResponseMessage):
+        if isinstance(event, ResponseItem) and event.outside_conversation:
+            # A compaction's call is the model event at its ``compacted`` line
+            pass
+        elif isinstance(event, ResponseMessage):
             proc.process_user_message(event, index)
         elif isinstance(event, ResponseAgentMessage):
             proc.process_agent_message(event, index)

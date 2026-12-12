@@ -3,7 +3,6 @@
 import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from logging import getLogger
 from typing import Any, NamedTuple
 
 from inspect_ai.model import (
@@ -21,11 +20,11 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._model_output import ModelUsage
+from inspect_ai.tool._tool_call import ToolCall
 
 from .detection import SUMMARY_PREFIX
 from .rollout_models import ResponseReasoning, message_content_kinds
-
-logger = getLogger(__name__)
+from .toolview import tool_view
 
 
 def parse_timestamp(timestamp_str: str | None) -> datetime | None:
@@ -227,7 +226,9 @@ def content_items_to_content(
 
     Text-only content collapses to a plain string (matching the Claude Code
     converter's behaviour); images preserve interleaving in a content list.
-    Entries that are not objects are skipped.
+    An image or audio the rollout only refers to becomes a line of text that
+    says so, so a message made of nothing else is not lost. Entries that are
+    not objects are skipped.
     """
     if isinstance(content, str):
         return content
@@ -243,13 +244,15 @@ def content_items_to_content(
             if isinstance(text, str) and text:
                 blocks.append(ContentText(text=text))
         elif item_type == "input_image":
-            image_url = item.get("image_url")
+            image_url, file_id = item.get("image_url"), item.get("file_id")
             if isinstance(image_url, str) and image_url:
                 blocks.append(ContentImage(image=image_url))
                 has_image = True
-            else:
-                logger.warning("Skipping input_image with no image_url")
-        # input_audio and unknown item types are dropped
+            elif isinstance(file_id, str):
+                blocks.append(ContentText(text=f"[image file: {file_id}]"))
+        elif item_type == "input_audio":
+            blocks.append(ContentText(text="[audio]"))
+        # unknown item types are dropped
 
     if not has_image:
         return "\n".join(
@@ -348,6 +351,26 @@ def output_to_result(
         return str(output), None
 
 
+def function_tool_call(call_id: str, name: str, arguments: str) -> ToolCall:
+    """A ``function_call`` item as a tool call."""
+    parsed = parse_arguments(arguments)
+    return ToolCall(
+        id=call_id, function=name, arguments=parsed, view=tool_view(name, parsed)
+    )
+
+
+def custom_tool_call(call_id: str, name: str, tool_input: str) -> ToolCall:
+    """A ``custom_tool_call`` item (a freeform tool) as a tool call."""
+    arguments = {"input": tool_input}
+    return ToolCall(
+        id=call_id,
+        function=name,
+        arguments=arguments,
+        view=tool_view(name, arguments),
+        type="custom",
+    )
+
+
 def parse_arguments(arguments: str) -> dict[str, Any]:
     """Parse a function_call arguments JSON string, tolerating bad JSON."""
     if not arguments:
@@ -424,9 +447,9 @@ def history_to_messages(
 ) -> ReplacementHistory:
     """Convert a compacted item's replacement_history to chat messages.
 
-    Messages, messages from other agents, tool outputs codex kept and the
-    encrypted compaction item are converted. Tool calls are not: they have
-    no chat-message form without the response they were part of.
+    Messages, messages from other agents, the tool calls and outputs codex
+    kept and the encrypted compaction item are converted. A kept tool call
+    joins the assistant message before it, as in the response it came from.
 
     Each message's id is ``id_prefix`` plus the item's position. Codex keeps
     some messages from before the compaction, under the ids they had there.
@@ -436,6 +459,8 @@ def history_to_messages(
     messages: list[ChatMessage] = []
     user_turn_starts: list[int] = []
     encrypted = False
+    # Kept call id → the function called
+    functions: dict[str, str] = {}
     for position, item in enumerate(items):
         if not isinstance(item, dict):
             continue
@@ -447,14 +472,28 @@ def history_to_messages(
             if compaction is not None:
                 encrypted = True
                 messages.append(ChatMessageUser(id=message_id, content=[compaction]))
+        elif item_type in ("function_call", "custom_tool_call"):
+            call = _kept_tool_call(item)
+            if call is None:
+                continue
+            functions[call.id] = call.function
+            previous = messages[-1] if messages else None
+            if isinstance(previous, ChatMessageAssistant):
+                previous.tool_calls = [*(previous.tool_calls or []), call]
+            else:
+                messages.append(
+                    ChatMessageAssistant(id=message_id, content="", tool_calls=[call])
+                )
         elif item_type in _TOOL_OUTPUT_ITEM_TYPES:
             call_id = item.get("call_id")
+            call_id = call_id if isinstance(call_id, str) else None
             result, _ = output_to_result(item.get("output"))
             messages.append(
                 ChatMessageTool(
                     id=message_id,
                     content=result,
-                    tool_call_id=call_id if isinstance(call_id, str) else None,
+                    tool_call_id=call_id,
+                    function=functions.get(call_id) if call_id else None,
                 )
             )
         elif not isinstance(raw_content, (list, str)):
@@ -488,4 +527,20 @@ def history_to_messages(
                 messages.append(ChatMessageUser(id=message_id, content=converted))
     return ReplacementHistory(
         messages=messages, user_turn_starts=user_turn_starts, encrypted=encrypted
+    )
+
+
+def _kept_tool_call(item: dict[str, Any]) -> ToolCall | None:
+    """A raw ``function_call`` or ``custom_tool_call`` item as a tool call."""
+    call_id, name = item.get("call_id"), item.get("name")
+    if not isinstance(call_id, str) or not isinstance(name, str):
+        return None
+    if item.get("type") == "custom_tool_call":
+        tool_input = item.get("input")
+        return custom_tool_call(
+            call_id, name, tool_input if isinstance(tool_input, str) else ""
+        )
+    arguments = item.get("arguments")
+    return function_tool_call(
+        call_id, name, arguments if isinstance(arguments, str) else ""
     )

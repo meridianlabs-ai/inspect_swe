@@ -15,7 +15,11 @@ from inspect_ai.event import (
     ToolEvent,
 )
 from inspect_ai.model import ContentData, ContentImage, ContentReasoning, ContentText
-from inspect_ai.model._chat_message import ChatMessageTool, ChatMessageUser
+from inspect_ai.model._chat_message import (
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+)
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
 from inspect_swe._codex_cli._events.detection import SUMMARY_PREFIX
@@ -1085,8 +1089,13 @@ def test_a_sub_agents_inherited_history_is_input_not_events() -> None:
     assert _roles_and_texts(model_event) == [
         ("user", "question"),
         ("assistant", "parent answer"),
+        # what codex answers a call with when its turn is interrupted
+        ("tool", "aborted"),
         ("user", "Agent message from /root:\ncount the lines"),
     ]
+    answer = model_event.input[2]
+    assert isinstance(answer, ChatMessageTool)
+    assert (answer.tool_call_id, answer.function) == ("call_sp", "spawn_agent")
     task = model_event.input[-1]
     assert task.metadata == {"author": "/root", "recipient": "/root/helper"}
     assert loaded == []
@@ -1663,7 +1672,7 @@ def _compacted(
     )
 
 
-def test_a_compaction_keeps_agent_messages_tool_outputs_and_its_encrypted_summary() -> (
+def test_a_compaction_keeps_agent_messages_tool_calls_and_its_encrypted_summary() -> (
     None
 ):
     scout_events = _convert(
@@ -1674,6 +1683,14 @@ def test_a_compaction_keeps_agent_messages_tool_outputs_and_its_encrypted_summar
                 [
                     _history_message("user", "q1"),
                     _KEPT_AGENT_MESSAGE,
+                    _assistant("running")["payload"],
+                    _function_call("shell", '{"command": ["ls"]}', "c1")["payload"],
+                    {
+                        "type": "custom_tool_call",
+                        "name": "apply_patch",
+                        "input": "*** Begin Patch",
+                        "call_id": "c2",
+                    },
                     {"type": "function_call_output", "call_id": "c1", "output": "kept"},
                     {"type": "compaction", "id": "cmp_1", "encrypted_content": "xyz"},
                 ]
@@ -1684,14 +1701,28 @@ def test_a_compaction_keeps_agent_messages_tool_outputs_and_its_encrypted_summar
     (compaction,) = [e for e in scout_events if isinstance(e, CompactionEvent)]
     assert compaction.metadata == {"encrypted": True}
     last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
-    question, from_agent, output, summary = last.input
+    question, from_agent, response, output, summary = last.input
     assert (question.role, question.text) == ("user", "q1")
     assert (from_agent.role, from_agent.text) == (
         "user",
         "Agent message from /root/helper:\nthree",
     )
+    # the kept calls are part of the response whose message comes before them
+    assert isinstance(response, ChatMessageAssistant)
+    assert response.text == "running"
+    assert [
+        (call.id, call.function, call.arguments, call.type)
+        for call in response.tool_calls or []
+    ] == [
+        ("c1", "shell", {"command": ["ls"]}, "function"),
+        ("c2", "apply_patch", {"input": "*** Begin Patch"}, "custom"),
+    ]
     assert isinstance(output, ChatMessageTool)
-    assert (output.tool_call_id, output.text) == ("c1", "kept")
+    assert (output.tool_call_id, output.function, output.text) == (
+        "c1",
+        "shell",
+        "kept",
+    )
     # the form inspect holds an OpenAI compaction item in
     assert summary.role == "user"
     assert summary.content == [
@@ -1734,12 +1765,25 @@ def test_undo_stops_at_a_turn_codex_started_that_a_compaction_kept(
     assert _roles_and_texts(last) == [("user", "q1"), ("user", "q2")]
 
 
+_COMPACTION_OUTPUT = {
+    **_assistant("the summary"),
+    "metadata": {"compaction_output": True},
+}
+
+
 @pytest.mark.parametrize(
-    ("record_response_id", "is_the_compaction_call"),
-    [("resp_compact", True), ("resp_before", False)],
+    ("record_response_id", "output_items", "is_the_compaction_call"),
+    [
+        ("resp_compact", [], True),
+        # a compaction codex makes itself also writes what the call returned
+        ("resp_compact", [_COMPACTION_OUTPUT], True),
+        ("resp_before", [], False),
+    ],
 )
 def test_the_call_that_made_a_compaction_is_a_model_event_with_its_usage(
-    record_response_id: str, is_the_compaction_call: bool
+    record_response_id: str,
+    output_items: list[dict[str, Any]],
+    is_the_compaction_call: bool,
 ) -> None:
     # The compacted line repeats the thread's latest usage record, which is
     # the compaction call's own when it names the same response.
@@ -1759,6 +1803,7 @@ def test_the_call_that_made_a_compaction_is_a_model_event_with_its_usage(
             _user("q1"),
             _assistant("a1"),
             _usage_record(50),
+            *output_items,
             _line("token_usage_record", record),
             _compacted(
                 [{"type": "compaction", "id": "cmp_1", "encrypted_content": "xyz"}],
@@ -1778,8 +1823,12 @@ def test_the_call_that_made_a_compaction_is_a_model_event_with_its_usage(
     if not is_the_compaction_call:
         assert calls == []
         assert compaction.metadata == {"encrypted": True}
+        # the size of the context at the thread's latest response
+        assert compaction.tokens_before == 100
         return
     (call,) = calls
+    # what the compaction call read, without the summary it wrote
+    assert compaction.tokens_before == 90
     assert scout_events.index(call) == scout_events.index(compaction) - 1
     assert compaction.metadata == {"encrypted": True, "model_events": [call.uuid]}
     assert call.model == "gpt-compact"
@@ -1820,3 +1869,97 @@ def test_a_sub_agent_carries_on_from_its_inherited_history() -> None:
     assert model_event.model == "gpt-parent"
     assert model_event.input == []
     assert model_event.timestamp > _utc(11, 0)
+
+
+# ── items that are no turn of the conversation ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"compaction_output": True},
+        {"delivered_assistant_message": "codex:code-mode-delivery:v1:complete"},
+    ],
+)
+def test_an_item_codex_marks_as_no_turn_is_not_a_model_call(
+    metadata: dict[str, Any],
+) -> None:
+    # It has an assistant message's form, and its line says what it is.
+    marked = {**_assistant("not a turn"), "metadata": metadata}
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q"),
+            _function_call("exec", "{}", "c1"),
+            _usage_record(50),
+            marked,
+            _call_output("c1", "done"),
+            _assistant("a"),
+            _usage_record(60),
+        ]
+    )
+    assert _total_tokens(scout_events) == [50, 60]
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [
+        ("user", "q"),
+        ("assistant", ""),
+        ("tool", "done"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("part", "text"),
+    [
+        ({"type": "input_image", "file_id": "file_1"}, "[image file: file_1]"),
+        ({"type": "input_audio", "file_id": "file_2"}, "[audio]"),
+    ],
+)
+def test_a_message_that_is_only_an_uploaded_file_keeps_its_turn(
+    part: dict[str, Any], text: str
+) -> None:
+    upload = _user("")
+    upload["payload"]["content"] = [part]
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            upload,
+            _assistant("a2"),
+            _line("event_msg", {"type": "thread_rolled_back", "num_turns": 1}),
+            _user("q3"),
+            _assistant("a3"),
+        ]
+    )
+    _, second, last = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _roles_and_texts(second)[-1] == ("user", text)
+    # the undo removes the upload's turn, not the one before it
+    assert _roles_and_texts(last) == [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q3"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fields", "text"),
+    [
+        ({"content": "three"}, "three"),
+        (
+            {"content": "", "encrypted_content": "abc"},
+            "[encrypted content: readable only by OpenAI]",
+        ),
+    ],
+)
+def test_a_message_from_another_agent_written_as_a_line_of_its_own(
+    fields: dict[str, Any], text: str
+) -> None:
+    # The form older codex wrote, before the agent_message item.
+    line = _line(
+        "inter_agent_communication",
+        {"author": "/root/helper", "recipient": "/root", "trigger_turn": True} | fields,
+    )
+    (model_event,) = _convert([line, _assistant("ok")])
+    assert isinstance(model_event, ModelEvent)
+    assert _roles_and_texts(model_event) == [
+        ("user", f"Agent message from /root/helper:\n{text}")
+    ]
