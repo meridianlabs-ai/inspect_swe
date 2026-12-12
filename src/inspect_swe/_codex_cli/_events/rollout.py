@@ -522,6 +522,7 @@ class _RolloutProcessor:
     async def process_call_output(
         self,
         call_id: str,
+        name: str | None,
         output: Any,
         timestamp: datetime,
         message_id: str,
@@ -537,11 +538,17 @@ class _RolloutProcessor:
             )
 
         if pending is None:
-            # Output with no matching call (e.g. prefix truncated by
-            # compaction replay or a malformed file) — record for fidelity.
-            logger.debug(f"Tool output with no matching call: {call_id}")
+            # A further output of a call that already has one (what a code
+            # mode script passes to ``notify``), or an output whose call a
+            # truncated file lost. The model sees it, and it has no span.
+            logger.debug(f"Tool output with no pending call: {call_id}")
             self.accumulated_messages.append(
-                ChatMessageTool(id=message_id, content=result, tool_call_id=call_id)
+                ChatMessageTool(
+                    id=message_id,
+                    content=result,
+                    tool_call_id=call_id,
+                    function=name,
+                )
             )
             return []
 
@@ -1243,7 +1250,11 @@ async def _convert(
             event, (ResponseFunctionCallOutput, ResponseCustomToolCallOutput)
         ):
             for evt in await proc.process_call_output(
-                event.call_id, event.output, timestamp, proc.item_id(event, index)
+                event.call_id,
+                event.name,
+                event.output,
+                timestamp,
+                proc.item_id(event, index),
             ):
                 yield evt
         elif isinstance(event, TokenUsageRecord):

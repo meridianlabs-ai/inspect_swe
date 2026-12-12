@@ -655,6 +655,29 @@ def test_output_without_matching_call_is_accumulated() -> None:
     ]
 
 
+def test_a_further_output_of_an_answered_call_keeps_its_tool() -> None:
+    # A code mode script's notify() adds an output to its exec call, which
+    # codex writes with the tool's name.
+    notified = _call_output("c1", "progress")
+    notified["payload"]["name"] = "exec"
+    scout_events = _convert(
+        [
+            _user("q"),
+            _function_call("exec", "{}", "c1"),
+            _call_output("c1", "Script running"),
+            notified,
+            _assistant("a"),
+        ]
+    )
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert tool_event.result == "Script running"
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert [(m.text, m.function) for m in last.input if m.role == "tool"] == [
+        ("Script running", "exec"),
+        ("progress", "exec"),
+    ]
+
+
 # ── message and model call ids ───────────────────────────────────────────
 
 

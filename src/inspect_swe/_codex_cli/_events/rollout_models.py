@@ -240,9 +240,13 @@ class ResponseFunctionCallOutput(ResponseItem):
     ``output`` is polymorphic on the wire: a plain string, an array of
     content items, or (in very old files) a JSON-encoded string of
     ``{"output": ..., "metadata": {"exit_code": ...}}``.
+
+    ``name`` is the tool the output is from. Codex sets it on an output it
+    adds to a call that already has one.
     """
 
     call_id: str = ""
+    name: str | None = None
     output: Any = None
 
 
