@@ -21,5 +21,6 @@ inspect-docs:
         - href: mini_swe_agent.qmd
         - href: antigravity.qmd
         - href: pi.qmd
+        - href: freehand.qmd
     - text: Sub-Agent Context
       href: sub-agent-context.qmd

@@ -31,6 +31,7 @@ from inspect_swe._deepseek_harness.deepseek_harness import build_dsh_filter
 
 from tests.dsh_shapes import (
     COMPACTION_INSTRUCTION,
+    COMPACTION_INSTRUCTION_0_2_2RC2,
     agent_message,
     assistant,
     bash_call,
@@ -104,6 +105,12 @@ CASES: dict[str, tuple[list[ChatMessage], AgentBridgeContext]] = {
     ),
     "root-compaction": (
         conversation(*_ROOT_HISTORY, ChatMessageUser(content=COMPACTION_INSTRUCTION)),
+        UTILITY,
+    ),
+    "root-compaction-dsh-0.2.2rc2": (
+        conversation(
+            *_ROOT_HISTORY, ChatMessageUser(content=COMPACTION_INSTRUCTION_0_2_2RC2)
+        ),
         UTILITY,
     ),
     "child-compaction": (
