@@ -198,3 +198,20 @@ def test_first_model_is_the_first_turn_contexts_model() -> None:
     )
     assert first_model(events) == "gpt-5.1-codex"
     assert first_model(events[:2]) is None
+
+
+def test_first_model_reads_the_settings_of_a_thread_with_no_turn_context() -> None:
+    # a thread that only hosts a review
+    events = parse_rollout_events(
+        [
+            _line("session_meta", {"id": THREAD_ID}),
+            _line(
+                "event_msg",
+                {
+                    "type": "thread_settings_applied",
+                    "thread_settings": {"model": "gpt-6-luna"},
+                },
+            ),
+        ]
+    )
+    assert first_model(events) == "gpt-6-luna"

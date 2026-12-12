@@ -18,6 +18,7 @@ from inspect_ai.model import ContentImage, ContentReasoning, ContentText
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
+from inspect_swe._codex_cli._events.detection import SUMMARY_PREFIX
 from inspect_swe._codex_cli._events.rollout import process_rollout_events
 from inspect_swe._codex_cli._events.rollout_extraction import (
     is_context_message,
@@ -418,7 +419,8 @@ def test_compaction_resets_input_to_replacement_history() -> None:
     )
     compactions = [e for e in scout_events if isinstance(e, CompactionEvent)]
     assert len(compactions) == 1
-    assert compactions[0].tokens_before == 50000
+    # the context's size at the last response, not the thread's running total
+    assert compactions[0].tokens_before == 50
     assert compactions[0].type == "summary"
 
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
@@ -854,3 +856,456 @@ def test_web_searches_without_ids_stay_distinct_across_threads() -> None:
         if isinstance(e, ToolEvent) and e.function == "web_search"
     ]
     assert len(searches) == 2 and len(set(searches)) == 2
+
+
+# ── paginated threads ────────────────────────────────────────────────────
+
+
+def _usage_record(total_tokens: int, model: str = "gpt-record") -> dict[str, Any]:
+    return _line(
+        "token_usage_record",
+        {
+            "model": model,
+            "usage": {
+                "input_tokens": total_tokens - 10,
+                "output_tokens": 10,
+                "total_tokens": total_tokens,
+            },
+        },
+    )
+
+
+def _token_count(last_total_tokens: int) -> dict[str, Any]:
+    return _line(
+        "event_msg",
+        {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": last_total_tokens - 10,
+                    "output_tokens": 10,
+                    "total_tokens": last_total_tokens,
+                }
+            },
+        },
+    )
+
+
+def _item_completed(
+    item: dict[str, Any], thread_id: str = "thread-1"
+) -> dict[str, Any]:
+    return _line(
+        "event_msg", {"type": "item_completed", "thread_id": thread_id, "item": item}
+    )
+
+
+def _agent_message(text: str, author: str, recipient: str) -> dict[str, Any]:
+    return _line(
+        "response_item",
+        {
+            "type": "agent_message",
+            "author": author,
+            "recipient": recipient,
+            "content": [{"type": "input_text", "text": text}],
+        },
+    )
+
+
+def _numbered(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give each line its position as the ordinal, as a paginated thread does."""
+    return [{**line, "ordinal": ordinal} for ordinal, line in enumerate(lines)]
+
+
+def _child_model_event(at: datetime) -> ModelEvent:
+    return ModelEvent(
+        model="child-model",
+        input=[ChatMessageUser(content="child task")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput.from_content("child-model", "child answer"),
+        timestamp=at,
+    )
+
+
+def _roles_and_texts(event: ModelEvent) -> list[tuple[str, str]]:
+    return [(message.role, message.text) for message in event.input]
+
+
+def test_a_usage_record_ends_a_response_and_gives_its_usage() -> None:
+    # Codex writes item events, and sometimes the previous token_count again,
+    # between the items of one response.
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _turn_context("gpt-context"),
+            _user("q"),
+            _assistant("I will look."),
+            _item_completed({"type": "AgentMessage", "id": "msg_1"}),
+            _token_count(7),
+            _function_call("exec", "{}", "call_1"),
+            _usage_record(100),
+            _call_output("call_1", "ok"),
+            _token_count(100),
+            _assistant("done"),
+            _usage_record(120),
+        ]
+    )
+    first, second = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert first.output.message.text == "I will look."
+    assert [call.id for call in first.output.message.tool_calls or []] == ["call_1"]
+    assert first.output.usage is not None and first.output.usage.total_tokens == 100
+    assert first.model == "gpt-record"
+    assert second.output.usage is not None and second.output.usage.total_tokens == 120
+
+
+def test_a_response_cut_short_has_no_usage_in_a_thread_with_usage_records() -> None:
+    # The token_count after it repeats the usage of the response before.
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q1"),
+            _assistant("a1"),
+            _usage_record(100),
+            _user("q2"),
+            _assistant("partial"),
+            _line("event_msg", {"type": "turn_aborted", "reason": "interrupted"}),
+            _token_count(100),
+        ]
+    )
+    _, cut_short = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert cut_short.output.message.text == "partial"
+    assert cut_short.output.usage is None
+
+
+def test_a_paginated_spawn_is_linked_by_its_activity_item() -> None:
+    loaded: list[str] = []
+    child_time = datetime(2026, 8, 1, 10, 5, tzinfo=timezone.utc)
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        loaded.append(thread_id)
+        return [_child_model_event(child_time)]
+
+    # The activity item arrives while the response is still open, and the
+    # call's result names a task, not a thread.
+    events = parse_rollout_events(
+        [
+            _session_meta("thread-1"),
+            _user("delegate"),
+            _function_call("spawn_agent", '{"task_name": "counter"}', "call_sp"),
+            _item_completed(
+                {
+                    "type": "SubAgentActivity",
+                    "id": "call_sp",
+                    "kind": "started",
+                    "agent_thread_id": "child-thread",
+                    "agent_path": "/root/counter",
+                }
+            ),
+            _usage_record(100),
+            _call_output("call_sp", '{"task_name": "/root/counter"}'),
+            _item_completed(
+                {
+                    "type": "SubAgentActivity",
+                    "id": "subagent-completed-1",
+                    "kind": "completed",
+                    "agent_thread_id": "child-thread",
+                    "agent_path": "/root/counter",
+                }
+            ),
+        ]
+    )
+
+    async def collect() -> list[Event]:
+        return [
+            e async for e in process_rollout_events(events, child_loader=load_child)
+        ]
+
+    scout_events = asyncio.run(collect())
+    assert loaded == ["child-thread"]
+    (span,) = [
+        e for e in scout_events if isinstance(e, SpanBeginEvent) and e.type == "agent"
+    ]
+    assert span.metadata == {
+        "task_name": "counter",
+        "thread_id": "child-thread",
+        "agent_path": "/root/counter",
+    }
+    # the child goes on working after the spawn call returns
+    (span_end,) = [
+        e for e in scout_events if isinstance(e, SpanEndEvent) and e.id == span.id
+    ]
+    assert span_end.timestamp == child_time
+
+
+def test_a_sub_agents_inherited_history_is_input_not_events() -> None:
+    loaded: list[str] = []
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        loaded.append(thread_id)
+        return []
+
+    # A sub-agent's rollout starts with its parent's lines, up to the call
+    # that spawned it.
+    events = parse_rollout_events(
+        _numbered(
+            [
+                _line(
+                    "session_meta",
+                    {"id": "child-thread", "subagent_history_start_ordinal": 6},
+                ),
+                _session_meta("parent-thread"),
+                _with_id(_user("question"), "msg_q"),
+                _with_id(_assistant("parent answer"), "msg_parent"),
+                _with_id(_function_call("spawn_agent", "{}", "call_sp"), "fc_sp"),
+                _line("event_msg", {"type": "turn_aborted", "reason": "interrupted"}),
+                _turn_context(),
+                _agent_message("count the lines", "/root", "/root/helper"),
+                _with_id(_assistant("three"), "msg_child"),
+                _usage_record(100),
+            ]
+        )
+    )
+
+    async def collect() -> list[Event]:
+        return [
+            e async for e in process_rollout_events(events, child_loader=load_child)
+        ]
+
+    (model_event,) = asyncio.run(collect())
+    assert isinstance(model_event, ModelEvent)
+    assert model_event.uuid == "child-thread-msg_child"
+    assert _roles_and_texts(model_event) == [
+        ("user", "question"),
+        ("assistant", "parent answer"),
+        ("user", "count the lines"),
+    ]
+    task = model_event.input[-1]
+    assert task.metadata == {"author": "/root", "recipient": "/root/helper"}
+    assert loaded == []
+
+
+def test_undo_stops_at_a_message_from_another_agent() -> None:
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            _agent_message("the count is three", "/root/helper", "/root"),
+            _assistant("a2"),
+            _line("event_msg", {"type": "thread_rolled_back", "num_turns": 1}),
+            _user("q2"),
+            _assistant("a3"),
+        ]
+    )
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q2"),
+    ]
+
+
+def _review_lines() -> list[dict[str, Any]]:
+    """A review as its parent's paginated rollout records it."""
+    return [
+        _session_meta("thread-1"),
+        _item_completed(
+            {
+                "type": "EnteredReviewMode",
+                "id": "item-1",
+                "target": {"type": "baseBranch", "branch": "main"},
+                "user_facing_hint": "changes against 'main'",
+            }
+        ),
+        _item_completed({"type": "UserMessage", "id": "item-2"}, "review-thread"),
+        _item_completed({"type": "Reasoning", "id": "rs_1"}, "review-thread"),
+        _with_id(_user("<user_action>The review found nothing."), "msg_note"),
+        _item_completed(
+            {
+                "type": "ExitedReviewMode",
+                "id": "item-3",
+                "review_output": {"overall_explanation": "Looks correct."},
+            }
+        ),
+        _with_id(_assistant("Looks correct."), "msg_result"),
+        _item_completed({"type": "AgentMessage", "id": "msg_result"}),
+        _line("event_msg", {"type": "task_complete"}),
+    ]
+
+
+def test_a_review_is_an_agent_span_holding_the_reviewing_thread() -> None:
+    loaded: list[str] = []
+    child_time = datetime(2026, 8, 1, 10, 0, 0, 500000, tzinfo=timezone.utc)
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        loaded.append(thread_id)
+        return [_child_model_event(child_time)]
+
+    events = parse_rollout_events(
+        [
+            *_review_lines(),
+            _with_id(_user("thanks"), "msg_thanks"),
+            _with_id(_assistant("welcome"), "msg_welcome"),
+            _usage_record(100),
+        ]
+    )
+
+    async def collect() -> list[Event]:
+        return [
+            e async for e in process_rollout_events(events, child_loader=load_child)
+        ]
+
+    entered, span, child, span_end, exited, own = asyncio.run(collect())
+    assert loaded == ["review-thread"]
+    assert isinstance(entered, InfoEvent)
+    assert entered.data == {
+        "type": "entered_review_mode",
+        "review": {
+            "target": {"type": "baseBranch", "branch": "main"},
+            "user_facing_hint": "changes against 'main'",
+        },
+    }
+    assert isinstance(span, SpanBeginEvent)
+    assert (span.type, span.name) == ("agent", "review")
+    assert span.metadata == {"thread_id": "review-thread"}
+    assert isinstance(child, ModelEvent) and child.span_id == span.id
+    assert isinstance(span_end, SpanEndEvent) and span_end.id == span.id
+    assert isinstance(exited, InfoEvent)
+    assert exited.data == {
+        "type": "exited_review_mode",
+        "review": {"review_output": {"overall_explanation": "Looks correct."}},
+    }
+    # The result is in the thread's history, and no model call of its made it.
+    assert isinstance(own, ModelEvent)
+    assert own.uuid == "thread-1-msg_welcome"
+    assert _roles_and_texts(own) == [
+        ("system", "<user_action>The review found nothing."),
+        ("assistant", "Looks correct."),
+        ("user", "thanks"),
+    ]
+
+
+def test_undo_removes_a_review_turn() -> None:
+    # Codex counts the result it records for a review as a user turn.
+    _, review_lines = _review_lines()[0], _review_lines()[1:]
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q1"),
+            _assistant("a1"),
+            *review_lines,
+            _line("event_msg", {"type": "thread_rolled_back", "num_turns": 1}),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "text", "role"),
+    [
+        (["user.text"], "<environment_context> is a tag I am asking about", "user"),
+        (["environments.environment_context"], "cwd: /x", "system"),
+        (["agents_md.instructions", "environments.environment_context"], "x", "system"),
+        (["unknown"], "plain request", "user"),
+        (["unknown"], "<user_action>The review found nothing.", "system"),
+        (None, "<turn_aborted>The user interrupted.</turn_aborted>", "system"),
+        (None, "<subagent_notification>done</subagent_notification>", "system"),
+    ],
+)
+def test_user_role_items_the_user_did_not_type_are_system_messages(
+    kinds: list[str] | None, text: str, role: str
+) -> None:
+    # Where codex says what an item is, that decides. Where it does not, the
+    # text's opening tag does.
+    message = _user(text)
+    if kinds is not None:
+        message["payload"]["internal_chat_message_metadata_passthrough"] = {
+            "content_item_kinds": kinds
+        }
+    scout_events = _convert([message, _assistant("ok")])
+    (model_event,) = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _roles_and_texts(model_event) == [(role, text)]
+
+
+def test_undo_reaches_a_user_turn_kept_across_a_compaction() -> None:
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            _line(
+                "compacted",
+                {
+                    "message": "",
+                    "replacement_history": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "q1"}],
+                        },
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": f"{SUMMARY_PREFIX}\nq1 was answered.",
+                                }
+                            ],
+                        },
+                    ],
+                },
+            ),
+            _user("q2"),
+            _assistant("a2"),
+            _line("event_msg", {"type": "thread_rolled_back", "num_turns": 2}),
+            _user("q3"),
+            _assistant("a3"),
+        ]
+    )
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [("user", "q3")]
+
+
+def test_a_compaction_keeps_what_codex_says_a_kept_message_is() -> None:
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            _line(
+                "compacted",
+                {
+                    "message": "",
+                    "replacement_history": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "cwd: /x"}],
+                            "internal_chat_message_metadata_passthrough": {
+                                "content_item_kinds": [
+                                    "environments.environment_context"
+                                ]
+                            },
+                        },
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "q1"}],
+                            "internal_chat_message_metadata_passthrough": {
+                                "content_item_kinds": ["user.text"]
+                            },
+                        },
+                    ],
+                },
+            ),
+            _assistant("a2"),
+        ]
+    )
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [("system", "cwd: /x"), ("user", "q1")]

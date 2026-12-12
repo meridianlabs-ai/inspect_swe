@@ -1,6 +1,7 @@
 """Content/usage extraction helpers for Codex rollout conversion."""
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from logging import getLogger
 from typing import Any
@@ -19,7 +20,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._model_output import ModelUsage
 
-from .rollout_models import ResponseReasoning
+from .rollout_models import ResponseReasoning, message_content_kinds
 
 logger = getLogger(__name__)
 
@@ -40,7 +41,9 @@ def parse_timestamp(timestamp_str: str | None) -> datetime | None:
 # ── pseudo-user message classification ───────────────────────────────────
 
 # Special context blocks codex injects as role="user" response items. See
-# the *_OPEN_TAG constants in codex-rs/protocol/src/protocol.rs.
+# the *_OPEN_TAG constants in codex-rs/protocol/src/protocol.rs and
+# CONTEXTUAL_USER_FRAGMENT_MATCHERS in
+# codex-rs/core/src/context/contextual_user_message.rs.
 _CONTEXT_OPEN_TAGS = (
     "<user_instructions>",
     "<environment_context>",
@@ -56,7 +59,18 @@ _CONTEXT_OPEN_TAGS = (
     "<context_window>",
     "<context_window_guidance>",
     "<turn_context>",
+    "<turn_aborted>",
+    "<subagent_notification>",
+    "<user_shell_command>",
+    "<skill>",
+    "<codex_internal_context",
+    "<goal_context>",
+    "<agent_message_board_notification>",
 )
+
+# When a review ends, codex writes its result into the reviewed thread as a
+# role="user" message that starts with this tag.
+_REVIEW_RESULT_OPEN_TAG = "<user_action>"
 
 # Injected AGENTS.md blocks are bare markdown: a "# AGENTS.md instructions"
 # heading followed by the file contents wrapped in <INSTRUCTIONS> markers.
@@ -84,16 +98,50 @@ def is_context_message(text: str) -> bool:
     return stripped.startswith(_AGENTS_MD_PREFIX) and _AGENTS_MD_CLOSE in stripped
 
 
-def is_instruction_message(role: str | None, content: str | list[Content]) -> bool:
+def is_review_result(content: str | list[Content]) -> bool:
+    """Whether a role=user message is the result codex records for a review."""
+    return isinstance(content, str) and content.lstrip().startswith(
+        _REVIEW_RESULT_OPEN_TAG
+    )
+
+
+def is_instruction_message(
+    role: str | None, content: str | list[Content], kinds: Sequence[str] = ()
+) -> bool:
     """Whether a non-assistant message item is instructions, not user speech.
 
-    True for developer/system items and for the context blocks codex injects
-    with role="user" (see ``is_context_message``). These convert to system
-    messages.
+    True for developer/system items and for what codex itself writes with
+    role="user". These convert to system messages.
+
+    Args:
+        role: The item's role.
+        content: The item's converted content.
+        kinds: What codex says each content item is
+            (``ResponseMessage.content_kinds``). Where the file says, that
+            decides. Where it does not, the text's opening tag does.
     """
     if role in ("developer", "system"):
         return True
-    return isinstance(content, str) and is_context_message(content)
+    if any(kind.startswith("user.") for kind in kinds):
+        return False
+    if kinds and not any(kind in ("", "unknown") for kind in kinds):
+        return True
+    return isinstance(content, str) and (
+        is_context_message(content) or is_review_result(content)
+    )
+
+
+def starts_user_turn(
+    role: str | None, content: str | list[Content], kinds: Sequence[str] = ()
+) -> bool:
+    """Whether a message item starts a user turn, as codex counts them for undo.
+
+    Codex counts every role=user message that is not injected context. A
+    review's result is one, though the user did not type it.
+    """
+    if role != "user":
+        return False
+    return is_review_result(content) or not is_instruction_message(role, content, kinds)
 
 
 # ── content conversion ───────────────────────────────────────────────────
@@ -244,17 +292,20 @@ def parse_arguments(arguments: str) -> dict[str, Any]:
 
 
 def usage_from_token_info(info: dict[str, Any]) -> ModelUsage | None:
-    """Build ModelUsage from a token_count event's last_token_usage.
+    """Build ModelUsage from a token_count event's last_token_usage."""
+    last = info.get("last_token_usage")
+    return usage_from_tokens(last) if isinstance(last, dict) else None
+
+
+def usage_from_tokens(tokens: dict[str, Any]) -> ModelUsage | None:
+    """Build ModelUsage from one response's token counts.
 
     Codex reports input_tokens inclusive of cached tokens (Responses API
     semantics); inspect's ModelUsage.input_tokens excludes them.
     """
-    last = info.get("last_token_usage")
-    if not isinstance(last, dict):
-        return None
 
     def _tokens(key: str) -> int:
-        value = last.get(key)
+        value = tokens.get(key)
         return value if isinstance(value, int) else 0
 
     input_tokens = _tokens("input_tokens")
@@ -277,16 +328,6 @@ def usage_from_token_info(info: dict[str, Any]) -> ModelUsage | None:
     )
 
 
-def total_tokens_from_token_info(info: dict[str, Any]) -> int | None:
-    """The cumulative total token count from a token_count event."""
-    total = info.get("total_token_usage")
-    if isinstance(total, dict):
-        value = total.get("total_tokens")
-        if isinstance(value, int):
-            return value
-    return None
-
-
 # ── replacement history conversion ───────────────────────────────────────
 
 
@@ -299,9 +340,10 @@ def history_to_messages(
     replacement history but have no natural chat-message form without their
     outputs).
 
-    Each message's id is ``id_prefix`` plus the item's position. The items
-    repeat messages from before the compaction, and a repeat is a separate
-    message of the conversation, so it can't reuse the original's id.
+    Each message's id is ``id_prefix`` plus the item's position. Codex keeps
+    some messages from before the compaction, under the ids they had there.
+    A kept message is a second entry of the transcript's messages, after the
+    compaction, so it can't share the id of the first.
     """
     messages: list[ChatMessage] = []
     for position, item in enumerate(items):
@@ -318,9 +360,12 @@ def history_to_messages(
         if not converted:
             continue
         message_id = f"{id_prefix}-{position}"
+        kinds = message_content_kinds(
+            item.get("internal_chat_message_metadata_passthrough")
+        )
         if role == "assistant":
             messages.append(ChatMessageAssistant(id=message_id, content=converted))
-        elif is_instruction_message(role, converted):
+        elif is_instruction_message(role, converted, kinds):
             messages.append(ChatMessageSystem(id=message_id, content=converted))
         else:
             messages.append(ChatMessageUser(id=message_id, content=converted))
