@@ -1249,6 +1249,8 @@ def test_undo_removes_a_review_turn() -> None:
         (["agents_md.instructions", "environments.environment_context"], "x", "system"),
         (["unknown"], "plain request", "user"),
         (["unknown"], "<user_action>The review found nothing.", "system"),
+        # a goal the user set, which codex sends as context and not as a turn
+        (["user.goal"], '<codex_internal_context source="user_goal">x', "system"),
         (None, "<turn_aborted>The user interrupted.</turn_aborted>", "system"),
         (None, "<subagent_notification>done</subagent_notification>", "system"),
     ],
@@ -1520,6 +1522,26 @@ def test_a_review_still_running_when_the_file_ends_has_its_span() -> None:
         SpanBeginEvent,
         ModelEvent,
         SpanEndEvent,
+    ]
+
+
+def test_a_review_codex_stopped_in_keeps_its_span_when_another_starts() -> None:
+    entered = _review_lines()[1]
+    lines = [
+        _session_meta("thread-1"),
+        entered,
+        _item_completed({"type": "UserMessage", "id": "item-2"}, "review-1"),
+        entered,
+        _item_completed({"type": "UserMessage", "id": "item-5"}, "review-2"),
+    ]
+    assert review_thread_ids(parse_rollout_events(lines)) == ["review-1", "review-2"]
+    scout_events = _convert_with_child(
+        lines, [_session_meta("child"), _user("review"), _assistant("reviewing")]
+    )
+    spans = [e for e in scout_events if isinstance(e, SpanBeginEvent)]
+    assert [s.metadata for s in spans] == [
+        {"thread_id": "review-1"},
+        {"thread_id": "review-2"},
     ]
 
 
@@ -1874,25 +1896,15 @@ def test_a_sub_agent_carries_on_from_its_inherited_history() -> None:
 # ── items that are no turn of the conversation ───────────────────────────
 
 
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        {"compaction_output": True},
-        {"delivered_assistant_message": "codex:code-mode-delivery:v1:complete"},
-    ],
-)
-def test_an_item_codex_marks_as_no_turn_is_not_a_model_call(
-    metadata: dict[str, Any],
-) -> None:
+def test_what_a_compaction_call_returned_is_not_a_turn() -> None:
     # It has an assistant message's form, and its line says what it is.
-    marked = {**_assistant("not a turn"), "metadata": metadata}
     scout_events = _convert(
         [
             _session_meta("thread-1"),
             _user("q"),
             _function_call("exec", "{}", "c1"),
             _usage_record(50),
-            marked,
+            _COMPACTION_OUTPUT,
             _call_output("c1", "done"),
             _assistant("a"),
             _usage_record(60),
@@ -1904,6 +1916,43 @@ def test_an_item_codex_marks_as_no_turn_is_not_a_model_call(
         ("user", "q"),
         ("assistant", ""),
         ("tool", "done"),
+    ]
+
+
+def test_a_message_a_tool_delivered_is_its_calls_output_and_no_turn() -> None:
+    # Codex also records the delivery in an assistant message's form, and
+    # can write that record while the response is still arriving.
+    delivered = "Continue?"
+    record = {
+        **_assistant(delivered),
+        "metadata": {
+            "delivered_assistant_message": "codex:code-mode-delivery:v1:complete"
+        },
+    }
+    sent = {
+        **_call_output("c1", "Sent."),
+        "metadata": {"delivered_assistant_message": delivered},
+    }
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q"),
+            _function_call("send_message", '{"text": "Continue?"}', "c1"),
+            record,
+            _usage_record(50),
+            sent,
+            _assistant("a"),
+            _usage_record(60),
+        ]
+    )
+    assert _total_tokens(scout_events) == [50, 60]
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert (tool_event.result, tool_event.error) == ("Sent.", None)
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [
+        ("user", "q"),
+        ("assistant", ""),
+        ("tool", "Sent."),
     ]
 
 

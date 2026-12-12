@@ -26,8 +26,7 @@ parsed rollout lines in file order, reconstructing what the model saw
 - a tool call left without an output, by an interrupt or the end of the
   thread's lines, is answered ``aborted`` in the model's next input, as codex
   answers it
-- an item whose line marks it as no turn of the conversation (what a
-  compaction's call returned, a record of a message a tool delivered) is
+- an item whose line marks it as what a compaction's call returned is
   neither a model response nor a message
 - ``thread_rolled_back`` (undo) truncates accumulated messages so subsequent
   ``ModelEvent.input`` reflects what the model actually saw; already-emitted
@@ -171,7 +170,7 @@ class _Review:
 
 def _is_assistant_side(event: RolloutEvent) -> TypeGuard[ResponseItem]:
     """Whether this item is part of a model response (buffered)."""
-    if isinstance(event, ResponseItem) and event.outside_conversation:
+    if isinstance(event, ResponseItem) and event.compaction_output:
         return False
     if isinstance(event, ResponseMessage):
         return event.role == "assistant"
@@ -575,14 +574,16 @@ class _RolloutProcessor:
 
     # ── reviews ──────────────────────────────────────────────────────────
 
-    def enter_review(
+    async def enter_review(
         self, event: ReviewModeEvent, timestamp: datetime, index: int
     ) -> list[Event]:
-        """Start a review."""
+        """Start a review, after closing one that codex stopped before it ended."""
+        events = await self.close_review(timestamp)
         self.review = _Review(
             started=timestamp, thread_id=self.review_threads.get(index)
         )
-        return [_review_info("entered_review_mode", event, timestamp)]
+        events.append(_review_info("entered_review_mode", event, timestamp))
+        return events
 
     async def exit_review(
         self, event: ReviewModeEvent, timestamp: datetime
@@ -1092,8 +1093,9 @@ def review_thread_ids(events: Sequence[RolloutEvent]) -> list[str]:
     """The reviewing threads whose events conversion nests in this rollout.
 
     An importer uses this to tell a review thread that is part of its
-    parent's transcript from one it has to import on its own: only a
-    paginated thread's rollout names the thread that reviewed it.
+    parent's transcript from one it has to import on its own. A rollout
+    names the thread that reviewed it only where it holds that thread's
+    items, as a paginated thread's does.
 
     Args:
         events: Rollout events in file order (from ``parse_rollout_events``).
@@ -1230,7 +1232,7 @@ async def _convert(
             for evt in flushed:
                 yield evt
 
-        if isinstance(event, ResponseItem) and event.outside_conversation:
+        if isinstance(event, ResponseItem) and event.compaction_output:
             # A compaction's call is the model event at its ``compacted`` line
             pass
         elif isinstance(event, ResponseMessage):
@@ -1274,7 +1276,7 @@ async def _convert(
                 )
         elif isinstance(event, ReviewModeEvent):
             review_events = (
-                proc.enter_review(event, timestamp, index)
+                await proc.enter_review(event, timestamp, index)
                 if event.entered
                 else await proc.exit_review(event, timestamp)
             )

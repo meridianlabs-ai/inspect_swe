@@ -11,7 +11,8 @@ A thread is written in one of two history modes. A paginated thread (the
 only mode current codex writes) records each finished turn item as an
 ``item_completed`` event and each model response's usage as a
 ``token_usage_record`` line. A legacy thread has one event type per kind of
-item and only cumulative ``token_count`` events.
+item, and cumulative ``token_count`` events from before codex wrote usage
+records.
 
 The rollout format is a moving target (there is no format-version field), so
 parsing is deliberately lenient: models use ``extra="ignore"``, unknown item
@@ -178,13 +179,13 @@ class ResponseItem(RolloutEvent):
     ``id`` is the item's own id. Files written before codex recorded item
     ids have none.
 
-    ``outside_conversation`` is set for an item codex marks, in the line's
-    ``metadata``, as no turn of the conversation: what a compaction's model
-    call returned, or its record that a tool delivered a message to the user.
+    ``compaction_output`` is set, from the line's ``metadata``, for an item
+    that a compaction's model call returned. Codex writes those when it makes
+    the compaction itself. They are no turn of the conversation.
     """
 
     id: str | None = None
-    outside_conversation: bool = False
+    compaction_output: bool = False
 
 
 class ResponseMessage(ResponseItem):
@@ -481,11 +482,24 @@ def parse_rollout_event(raw: dict[str, Any]) -> RolloutEvent | None:
         event.ordinal = ordinal
     metadata = raw.get("metadata")
     if isinstance(event, ResponseItem) and isinstance(metadata, dict):
-        event.outside_conversation = bool(
-            metadata.get("compaction_output")
-            or metadata.get("delivered_assistant_message")
-        )
+        if _is_delivery_record(event, metadata):
+            return None
+        event.compaction_output = bool(metadata.get("compaction_output"))
     return event
+
+
+def _is_delivery_record(event: ResponseItem, metadata: dict[str, Any]) -> bool:
+    """Whether a line is codex's record that a tool delivered a message.
+
+    Codex writes it in an assistant message's form, for older clients. No
+    model call made it and the model does not see it: the tool's call and
+    output are in the rollout. The output carries the same mark.
+    """
+    return (
+        isinstance(event, ResponseMessage)
+        and event.role == "assistant"
+        and bool(metadata.get("delivered_assistant_message"))
+    )
 
 
 def _parse_payload(

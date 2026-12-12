@@ -70,6 +70,10 @@ _CONTEXT_OPEN_TAGS = (
     "<agent_message_board_notification>",
 )
 
+# A goal the user set reaches the model as an internal-context block. Codex
+# gives it a ``user.`` kind, as it gives what the user typed.
+_GOAL_KINDS = ("user.goal", "user.goal.omitted")
+
 # When a review ends, codex writes its result into the reviewed thread as a
 # role="user" message that starts with this tag.
 _REVIEW_RESULT_OPEN_TAG = "<user_action>"
@@ -124,7 +128,7 @@ def is_instruction_message(
     """
     if role in ("developer", "system"):
         return True
-    if any(kind.startswith("user.") for kind in kinds):
+    if any(kind.startswith("user.") and kind not in _GOAL_KINDS for kind in kinds):
         return False
     if kinds and not any(kind in ("", "unknown") for kind in kinds):
         return True
