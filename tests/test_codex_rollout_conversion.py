@@ -14,8 +14,8 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
-from inspect_ai.model import ContentImage, ContentReasoning, ContentText
-from inspect_ai.model._chat_message import ChatMessageUser
+from inspect_ai.model import ContentData, ContentImage, ContentReasoning, ContentText
+from inspect_ai.model._chat_message import ChatMessageTool, ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
 from inspect_swe._codex_cli._events.detection import SUMMARY_PREFIX
@@ -253,7 +253,7 @@ def test_usage_attached_from_token_count() -> None:
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
     usage = model_events[0].output.usage
     assert usage is not None
-    assert usage.input_tokens == 20  # excludes cached
+    assert usage.input_tokens == 15  # excludes cache reads and writes
     assert usage.input_tokens_cache_read == 80
     assert usage.input_tokens_cache_write == 5
     assert usage.output_tokens == 20
@@ -425,6 +425,7 @@ def test_compaction_resets_input_to_replacement_history() -> None:
     # the context's size at the last response, not the thread's running total
     assert compactions[0].tokens_before == 50
     assert compactions[0].type == "summary"
+    assert compactions[0].metadata == {"message": "Summary of q1/a1."}
 
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
     second_input = model_events[1].input
@@ -444,7 +445,7 @@ def test_remote_compaction_clears_messages() -> None:
     )
     compactions = [e for e in scout_events if isinstance(e, CompactionEvent)]
     assert len(compactions) == 1
-    assert compactions[0].metadata == {"trigger": "remote", "encrypted": True}
+    assert compactions[0].metadata == {"encrypted": True}
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
     assert [m.text for m in model_events[1].input] == ["q2"]
 
@@ -644,7 +645,10 @@ def test_output_without_matching_call_is_accumulated() -> None:
     # no tool span, but message accumulated for fidelity
     assert not [e for e in scout_events if isinstance(e, ToolEvent)]
     model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
-    assert [m.role for m in model_events[0].input] == ["tool", "user"]
+    assert [(m.role, m.text) for m in model_events[0].input] == [
+        ("tool", "orphan output"),
+        ("user", "q"),
+    ]
 
 
 # ── message and model call ids ───────────────────────────────────────────
@@ -1081,7 +1085,7 @@ def test_a_sub_agents_inherited_history_is_input_not_events() -> None:
     assert _roles_and_texts(model_event) == [
         ("user", "question"),
         ("assistant", "parent answer"),
-        ("user", "count the lines"),
+        ("user", "Agent message from /root:\ncount the lines"),
     ]
     task = model_event.input[-1]
     assert task.metadata == {"author": "/root", "recipient": "/root/helper"}
@@ -1175,6 +1179,8 @@ def test_a_review_is_an_agent_span_holding_the_reviewing_thread() -> None:
     assert span.metadata == {"thread_id": "review-thread"}
     assert isinstance(child, ModelEvent) and child.span_id == span.id
     assert isinstance(span_end, SpanEndEvent) and span_end.id == span.id
+    # the reviewing thread's last event is later than the line that ends the review
+    assert span_end.timestamp == child_time
     assert isinstance(exited, InfoEvent)
     assert exited.data == {
         "type": "exited_review_mode",
@@ -1328,3 +1334,489 @@ def test_a_compaction_keeps_what_codex_says_a_kept_message_is() -> None:
     )
     last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
     assert _roles_and_texts(last) == [("system", "cwd: /x"), ("user", "q1")]
+
+
+# ── spans ────────────────────────────────────────────────────────────────
+
+
+def _at(line: dict[str, Any], ts: str) -> dict[str, Any]:
+    return {**line, "timestamp": ts}
+
+
+def _utc(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(2026, 8, 1, hour, minute, second, tzinfo=timezone.utc)
+
+
+def _spawn_lines(thread_id: str, output: str) -> list[dict[str, Any]]:
+    return [
+        _session_meta(thread_id),
+        _user("delegate"),
+        _function_call("spawn_agent", "{}", "call_sp"),
+        _call_output("call_sp", output),
+    ]
+
+
+def _convert_with_child(
+    lines: list[dict[str, Any]], child_lines: list[dict[str, Any]], max_depth: int = 5
+) -> list[Event]:
+    """Convert ``lines``, with every child thread's rollout being ``child_lines``."""
+
+    async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+        events = parse_rollout_events(child_lines)
+        return [e async for e in process_rollout_events(events)]
+
+    async def collect() -> list[Event]:
+        events = parse_rollout_events(lines)
+        return [
+            e
+            async for e in process_rollout_events(
+                events, max_depth=max_depth, child_loader=load_child
+            )
+        ]
+
+    return asyncio.run(collect())
+
+
+def test_a_tool_call_starts_when_its_own_item_was_written() -> None:
+    # A response's first item can come long before its tool call.
+    scout_events = _convert(
+        [
+            _at(_user("q"), "2026-08-01T09:59:00Z"),
+            _at(_assistant("I will look."), "2026-08-01T10:00:00Z"),
+            _at(_function_call("shell", "{}", "c1"), "2026-08-01T10:05:00Z"),
+            _at(_call_output("c1", "ok"), "2026-08-01T10:05:02Z"),
+        ]
+    )
+    (model_event,) = [e for e in scout_events if isinstance(e, ModelEvent)]
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert model_event.timestamp == _utc(10, 0)
+    assert (tool_event.timestamp, tool_event.completed) == (
+        _utc(10, 5),
+        _utc(10, 5, 2),
+    )
+
+
+def test_a_forked_childs_spans_get_ids_of_their_own() -> None:
+    # An older fork's rollout repeats its parent's spawn call, with a note to
+    # the child as the call's output.
+    scout_events = _convert_with_child(
+        _spawn_lines("parent-thread", '{"agent_id": "child-thread"}'),
+        [
+            *_spawn_lines("child-thread", "You are the newly spawned agent."),
+            _function_call("shell", "{}", "c1"),
+            _call_output("c1", "ok"),
+        ],
+    )
+    parent_span, child_span, tool_span = [
+        e for e in scout_events if isinstance(e, SpanBeginEvent)
+    ]
+    assert len({parent_span.id, child_span.id, tool_span.id}) == 3
+    # the child's top-level spans go under the span of the call that spawned it
+    assert child_span.parent_id == parent_span.id
+    assert tool_span.parent_id == parent_span.id
+    (child_tool,) = [
+        e for e in scout_events if isinstance(e, ToolEvent) and e.function == "shell"
+    ]
+    assert child_tool.span_id == tool_span.id
+
+
+def test_no_child_thread_is_loaded_at_depth_zero() -> None:
+    scout_events = _convert_with_child(
+        _spawn_lines("parent-thread", '{"agent_id": "child-thread"}'),
+        [_session_meta("child-thread"), _user("task"), _assistant("child answer")],
+        max_depth=0,
+    )
+    assert [type(e) for e in scout_events] == [
+        ModelEvent,
+        SpanBeginEvent,
+        ToolEvent,
+        SpanEndEvent,
+    ]
+
+
+@pytest.mark.parametrize("activity_first", [True, False])
+def test_a_spawn_made_inside_a_script_gets_an_agent_span(activity_first: bool) -> None:
+    # Code mode's exec runs a script that spawns the agent, so no call has
+    # the activity item's id. The item can arrive before the response ends.
+    activity = _item_completed(
+        {
+            "type": "SubAgentActivity",
+            "id": "exec-1",
+            "kind": "started",
+            "agent_thread_id": "child-thread",
+            "agent_path": "/root/counter",
+        }
+    )
+    scout_events = _convert_with_child(
+        [
+            _session_meta("thread-1"),
+            _user("delegate"),
+            _line(
+                "response_item",
+                {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "input": "spawn()",
+                    "call_id": "call_ex",
+                },
+            ),
+            *(
+                [activity, _usage_record(100)]
+                if activity_first
+                else [_usage_record(100), activity]
+            ),
+            _line(
+                "response_item",
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_ex",
+                    "output": "spawned",
+                },
+            ),
+            _item_completed(
+                {
+                    "type": "SubAgentActivity",
+                    "id": "subagent-completed-1",
+                    "kind": "completed",
+                    "agent_thread_id": "child-thread",
+                    "agent_path": "/root/counter",
+                }
+            ),
+        ],
+        [
+            _session_meta("child-thread"),
+            _user("task"),
+            _at(_assistant("child answer"), "2026-08-01T10:30:00Z"),
+        ],
+    )
+    own, span, child, span_end, *exec_span = scout_events
+    assert isinstance(own, ModelEvent)
+    assert own.output.usage is not None and own.output.usage.total_tokens == 100
+    assert isinstance(span, SpanBeginEvent)
+    assert (span.type, span.name) == ("agent", "counter")
+    assert span.metadata == {"thread_id": "child-thread", "agent_path": "/root/counter"}
+    assert isinstance(child, ModelEvent) and child.span_id == span.id
+    assert isinstance(span_end, SpanEndEvent)
+    assert (span_end.id, span_end.timestamp) == (span.id, _utc(10, 30))
+    assert [type(e) for e in exec_span] == [SpanBeginEvent, ToolEvent, SpanEndEvent]
+
+
+def test_a_review_still_running_when_the_file_ends_has_its_span() -> None:
+    scout_events = _convert_with_child(
+        _review_lines()[:5],
+        [_session_meta("review-thread"), _user("review"), _assistant("reviewing")],
+    )
+    assert [type(e) for e in scout_events] == [
+        InfoEvent,
+        SpanBeginEvent,
+        ModelEvent,
+        SpanEndEvent,
+    ]
+
+
+def test_a_fork_does_not_take_the_thread_it_forked_from_for_a_reviewer() -> None:
+    # A fork's rollout starts with the history of the thread it forked from,
+    # whose items name that thread.
+    lines = [_session_meta("fork-thread"), *_review_lines()[1:]]
+    assert review_thread_ids(parse_rollout_events(lines)) == ["review-thread"]
+
+
+# ── usage in older lines ─────────────────────────────────────────────────
+
+_ABORTED = _line("event_msg", {"type": "turn_aborted", "reason": "interrupted"})
+
+
+def _total_tokens(scout_events: list[Event]) -> list[int | None]:
+    return [
+        e.output.usage.total_tokens if e.output.usage else None
+        for e in scout_events
+        if isinstance(e, ModelEvent)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("lines", "total_tokens"),
+    [
+        # written after the tool's output
+        (
+            [
+                _function_call("shell", "{}", "c1"),
+                _call_output("c1", "ok"),
+                _token_count(50),
+                _assistant("done"),
+                _token_count(60),
+            ],
+            [50, 60],
+        ),
+        # the next response starts first, and the usage after it is its own
+        (
+            [
+                _function_call("shell", "{}", "c1"),
+                _call_output("c1", "ok"),
+                _assistant("done"),
+                _token_count(60),
+            ],
+            [None, 60],
+        ),
+        # an interrupted response has none: the token_count repeats an older one
+        (
+            [
+                _assistant("partial"),
+                _ABORTED,
+                _token_count(40),
+                _user("q2"),
+                _assistant("a2"),
+                _token_count(80),
+            ],
+            [None, 80],
+        ),
+    ],
+)
+def test_a_response_without_a_usage_record_takes_the_usage_written_for_it(
+    lines: list[dict[str, Any]], total_tokens: list[int | None]
+) -> None:
+    assert _total_tokens(_convert([_user("q"), *lines])) == total_tokens
+
+
+def test_a_migrated_thread_keeps_the_usage_of_its_older_responses() -> None:
+    # Codex migrates a legacy rollout to paginated history and keeps its
+    # lines. Only the responses made since have a usage record.
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _turn_context("gpt-context"),
+            _user("q1"),
+            _function_call("shell", "{}", "c1"),
+            _call_output("c1", "ok"),
+            _token_count(50),
+            _assistant("a1"),
+            _token_count(60),
+            _user("q2"),
+            _assistant("I will look."),
+            _token_count(60),
+            _function_call("shell", "{}", "c2"),
+            _usage_record(100),
+        ]
+    )
+    assert _total_tokens(scout_events) == [50, 60, 100]
+    assert [e.model for e in scout_events if isinstance(e, ModelEvent)] == [
+        "gpt-context",
+        "gpt-context",
+        "gpt-record",
+    ]
+
+
+# ── messages from other agents ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("content", "text"),
+    [
+        ([{"type": "input_text", "text": "three"}], "three"),
+        (
+            [{"type": "encrypted_content", "encrypted_content": "abc"}],
+            "[encrypted content: readable only by OpenAI]",
+        ),
+        ([], "[no readable content]"),
+    ],
+)
+def test_a_message_from_another_agent_names_its_author(
+    content: list[dict[str, Any]], text: str
+) -> None:
+    # The form inspect's agent bridge gives the item in a live run.
+    message = _agent_message("", "/root/helper", "/root")
+    message["payload"]["content"] = content
+    (model_event,) = _convert([message, _assistant("ok")])
+    assert isinstance(model_event, ModelEvent)
+    (received,) = model_event.input
+    assert (received.role, received.text) == (
+        "user",
+        f"Agent message from /root/helper:\n{text}",
+    )
+    assert received.metadata == {"author": "/root/helper", "recipient": "/root"}
+
+
+# ── what a compaction keeps ──────────────────────────────────────────────
+
+_KEPT_AGENT_MESSAGE = {
+    "type": "agent_message",
+    "author": "/root/helper",
+    "recipient": "/root",
+    "content": [{"type": "input_text", "text": "three"}],
+}
+
+
+def _history_message(role: str, text: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": role,
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _compacted(
+    replacement_history: list[dict[str, Any]], **fields: Any
+) -> dict[str, Any]:
+    return _line(
+        "compacted",
+        {"message": "", "replacement_history": replacement_history, **fields},
+    )
+
+
+def test_a_compaction_keeps_agent_messages_tool_outputs_and_its_encrypted_summary() -> (
+    None
+):
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            _compacted(
+                [
+                    _history_message("user", "q1"),
+                    _KEPT_AGENT_MESSAGE,
+                    {"type": "function_call_output", "call_id": "c1", "output": "kept"},
+                    {"type": "compaction", "id": "cmp_1", "encrypted_content": "xyz"},
+                ]
+            ),
+            _assistant("a2"),
+        ]
+    )
+    (compaction,) = [e for e in scout_events if isinstance(e, CompactionEvent)]
+    assert compaction.metadata == {"encrypted": True}
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    question, from_agent, output, summary = last.input
+    assert (question.role, question.text) == ("user", "q1")
+    assert (from_agent.role, from_agent.text) == (
+        "user",
+        "Agent message from /root/helper:\nthree",
+    )
+    assert isinstance(output, ChatMessageTool)
+    assert (output.tool_call_id, output.text) == ("c1", "kept")
+    # the form inspect holds an OpenAI compaction item in
+    assert summary.role == "user"
+    assert summary.content == [
+        ContentData(
+            data={
+                "compaction_metadata": {
+                    "type": "openai_compact",
+                    "id": "cmp_1",
+                    "encrypted_content": "xyz",
+                }
+            }
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        _KEPT_AGENT_MESSAGE,
+        _history_message("user", "<user_action>The review found nothing."),
+    ],
+)
+def test_undo_stops_at_a_turn_codex_started_that_a_compaction_kept(
+    kept: dict[str, Any],
+) -> None:
+    # A message from another agent and a review's result start a turn after
+    # a compaction as they do before one.
+    scout_events = _convert(
+        [
+            _user("q1"),
+            _assistant("a1"),
+            _compacted([_history_message("user", "q1"), kept]),
+            _assistant("a2"),
+            _line("event_msg", {"type": "thread_rolled_back", "num_turns": 1}),
+            _user("q2"),
+            _assistant("a3"),
+        ]
+    )
+    last = [e for e in scout_events if isinstance(e, ModelEvent)][-1]
+    assert _roles_and_texts(last) == [("user", "q1"), ("user", "q2")]
+
+
+@pytest.mark.parametrize(
+    ("record_response_id", "is_the_compaction_call"),
+    [("resp_compact", True), ("resp_before", False)],
+)
+def test_the_call_that_made_a_compaction_is_a_model_event_with_its_usage(
+    record_response_id: str, is_the_compaction_call: bool
+) -> None:
+    # The compacted line repeats the thread's latest usage record, which is
+    # the compaction call's own when it names the same response.
+    record = {
+        "response_id": record_response_id,
+        "model": "gpt-compact",
+        "usage": {
+            "input_tokens": 90,
+            "cached_input_tokens": 50,
+            "output_tokens": 10,
+            "total_tokens": 100,
+        },
+    }
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q1"),
+            _assistant("a1"),
+            _usage_record(50),
+            _line("token_usage_record", record),
+            _compacted(
+                [{"type": "compaction", "id": "cmp_1", "encrypted_content": "xyz"}],
+                compaction_response_id="resp_compact",
+                latest_token_usage_record=record,
+            ),
+            _assistant("a2"),
+            _usage_record(40),
+        ]
+    )
+    (compaction,) = [e for e in scout_events if isinstance(e, CompactionEvent)]
+    calls = [
+        e
+        for e in scout_events
+        if isinstance(e, ModelEvent) and e.origin == "compaction"
+    ]
+    if not is_the_compaction_call:
+        assert calls == []
+        assert compaction.metadata == {"encrypted": True}
+        return
+    (call,) = calls
+    assert scout_events.index(call) == scout_events.index(compaction) - 1
+    assert compaction.metadata == {"encrypted": True, "model_events": [call.uuid]}
+    assert call.model == "gpt-compact"
+    assert _roles_and_texts(call) == [("user", "q1"), ("assistant", "a1")]
+    # what the model returned is not an assistant turn
+    assert call.output.choices == []
+    usage = call.output.usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.input_tokens_cache_read) == (40, 50)
+    assert _total_tokens(scout_events) == [50, 100, 40]
+
+
+def test_a_sub_agent_carries_on_from_its_inherited_history() -> None:
+    # The model in effect, the turns an undo can reach and the clock come
+    # from the parent's lines too.
+    events = parse_rollout_events(
+        _numbered(
+            [
+                _line(
+                    "session_meta",
+                    {"id": "child-thread", "subagent_history_start_ordinal": 5},
+                ),
+                _session_meta("parent-thread"),
+                _turn_context("gpt-parent"),
+                _at(_user("question"), "2026-08-01T11:00:00Z"),
+                _assistant("parent answer"),
+                _line("event_msg", {"type": "thread_rolled_back", "num_turns": 1}),
+                _at(_assistant("child answer"), "2026-08-01T10:30:00Z"),
+            ]
+        )
+    )
+
+    async def collect() -> list[Event]:
+        return [e async for e in process_rollout_events(events)]
+
+    _, model_event = asyncio.run(collect())
+    assert isinstance(model_event, ModelEvent)
+    assert model_event.model == "gpt-parent"
+    assert model_event.input == []
+    assert model_event.timestamp > _utc(11, 0)

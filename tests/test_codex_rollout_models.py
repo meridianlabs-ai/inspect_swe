@@ -145,6 +145,7 @@ def test_timestamp_parsing_and_monotonicity() -> None:
         pytest.param({"internal": "memory"}, "internal", id="internal-source"),
         # an unrecognized sub-agent kind is imported, not lost
         pytest.param({"subagent": {"other": {}}}, "primary", id="unknown-subagent"),
+        pytest.param({"subagent": "guardian"}, "primary", id="unknown-subagent-name"),
     ],
 )
 def test_thread_kind(source: str | dict[str, Any] | None, kind: str) -> None:

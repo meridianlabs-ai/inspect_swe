@@ -12,7 +12,6 @@ from .rollout import ChildThreadLoader, process_rollout_events, review_thread_id
 from .rollout_models import (
     RolloutEvent,
     SessionMetaEvent,
-    ThreadKind,
     first_model,
     history_prefix,
     parse_rollout_events,
@@ -23,7 +22,6 @@ __all__ = [
     "ChildThreadLoader",
     "RolloutEvent",
     "SessionMetaEvent",
-    "ThreadKind",
     "first_model",
     "history_prefix",
     "parse_rollout_events",

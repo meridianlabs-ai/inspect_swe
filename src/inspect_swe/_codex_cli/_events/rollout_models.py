@@ -62,8 +62,10 @@ class HistoryBase(BaseModel):
 
     thread_id: str
     end_ordinal_exclusive: int
-    end_byte_offset: int | None = None
 
+
+# Sub-agent threads codex starts for its own housekeeping
+_INTERNAL_SUBAGENTS = ("compact", "memory_consolidation")
 
 ThreadKind = Literal["primary", "review", "spawned", "internal"]
 """How a thread relates to other threads.
@@ -143,7 +145,9 @@ class SessionMetaEvent(RolloutEvent):
             return "primary"
         if isinstance(subagent, dict):
             return "spawned" if "thread_spawn" in subagent else "primary"
-        return "review" if subagent == "review" else "internal"
+        if subagent == "review":
+            return "review"
+        return "internal" if subagent in _INTERNAL_SUBAGENTS else "primary"
 
 
 # ── response_item variants ───────────────────────────────────────────────
@@ -183,7 +187,6 @@ class ResponseMessage(ResponseItem):
 
     role: str = "user"
     content: list[dict[str, Any]] | str = Field(default_factory=list)
-    phase: str | None = None  # assistant only: "commentary" | "final_answer"
     internal_chat_message_metadata_passthrough: dict[str, Any] | None = None
 
     @property
@@ -221,7 +224,6 @@ class ResponseFunctionCall(ResponseItem):
     """A ``function_call`` response item (shell, update_plan, MCP, ...)."""
 
     name: str = ""
-    namespace: str | None = None
     arguments: str = ""  # JSON-encoded string
     call_id: str = ""
 
@@ -282,28 +284,6 @@ class ResponseCompaction(ResponseItem):
 # ── other rollout item variants ──────────────────────────────────────────
 
 
-class CompactedEvent(RolloutEvent):
-    """A ``compacted`` item (local compaction checkpoint).
-
-    ``message`` is the plaintext summary; ``replacement_history`` is the
-    complete post-compaction in-context history (raw response items).
-    """
-
-    message: str = ""
-    replacement_history: list[dict[str, Any]] | None = None
-
-
-class TurnContextEvent(RolloutEvent):
-    """A ``turn_context`` item — the model/cwd/policies in effect for a turn."""
-
-    turn_id: str | None = None
-    cwd: str | None = None
-    approval_policy: str | dict[str, Any] | None = None
-    sandbox_policy: str | dict[str, Any] | None = None
-    model: str | None = None
-    effort: str | None = None
-
-
 class TokenUsageRecord(RolloutEvent):
     """A ``token_usage_record`` line: the usage of one completed model response.
 
@@ -312,8 +292,32 @@ class TokenUsageRecord(RolloutEvent):
     ``last_token_usage``.
     """
 
+    response_id: str | None = None
     model: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
+
+
+class CompactedEvent(RolloutEvent):
+    """A ``compacted`` item (compaction checkpoint).
+
+    ``message`` is the plaintext summary, empty when the summary is an
+    encrypted ``compaction`` item. ``replacement_history`` is the complete
+    post-compaction in-context history (raw response items).
+    ``latest_token_usage_record`` is the usage record of the thread's latest
+    model response. It is the compaction call's own when its
+    ``response_id`` is ``compaction_response_id``.
+    """
+
+    message: str = ""
+    replacement_history: list[dict[str, Any]] | None = None
+    compaction_response_id: str | None = None
+    latest_token_usage_record: TokenUsageRecord | None = None
+
+
+class TurnContextEvent(RolloutEvent):
+    """A ``turn_context`` item — the model in effect for a turn."""
+
+    model: str | None = None
 
 
 # ── persisted event_msg variants we consume ──────────────────────────────
@@ -323,21 +327,17 @@ class TokenCountEvent(RolloutEvent):
     """A ``token_count`` event — cumulative and last-turn usage."""
 
     info: dict[str, Any] | None = None
-    rate_limits: dict[str, Any] | None = None
 
 
 class TurnAbortedEvent(RolloutEvent):
     """A ``turn_aborted`` event (interrupt, replacement, budget, ...)."""
 
-    turn_id: str | None = None
     reason: str | None = None
 
 
 class TurnCompleteEvent(RolloutEvent):
     """A ``task_complete`` / ``turn_complete`` event — carries terminal turn errors."""
 
-    turn_id: str | None = None
-    last_agent_message: str | None = None
     error: str | dict[str, Any] | None = None
 
 
@@ -352,18 +352,19 @@ class ThreadRolledBackEvent(RolloutEvent):
 
 
 class SubAgentActivityEvent(RolloutEvent):
-    """A sub-agent lifecycle event linking a spawn call to its child thread.
+    """A sub-agent lifecycle event linking a spawn to its child thread.
 
     Legacy threads write it as a ``sub_agent_activity`` event and paginated
     threads as an ``item_completed`` event with a ``SubAgentActivity`` item.
 
-    The wire payload also carries ``kind`` ("started" | "interacted" |
-    "interrupted" | "completed"); it is not declared because nothing consumes
-    it — only "started" events reuse the spawn call's id, which is what the
-    ``event_id`` correlation relies on.
+    ``kind`` is "started" | "interacted" | "interrupted" | "completed". The
+    "started" event of a ``spawn_agent`` call reuses the call's id as
+    ``event_id``. A spawn made from inside another tool call (code mode's
+    ``exec``) has no call of its own, and its "started" event has its own id.
     """
 
     event_id: str
+    kind: str | None = None
     agent_thread_id: str
     agent_path: str | None = None
 
@@ -376,11 +377,13 @@ class ReviewModeEvent(RolloutEvent):
     ``EnteredReviewMode`` / ``ExitedReviewMode`` item.
 
     ``review`` is the review request, or the review output on exit, surfaced
-    on the converted InfoEvent.
+    on the converted InfoEvent. ``thread_id`` is the reviewed thread, which
+    only the paginated form records.
     """
 
     entered: bool = True
     review: dict[str, Any] | None = None
+    thread_id: str | None = None
 
 
 class TurnItemEvent(RolloutEvent):
@@ -434,8 +437,11 @@ def _turn_item_event(payload: dict[str, Any]) -> RolloutEvent | None:
         )
     if item_type in ("EnteredReviewMode", "ExitedReviewMode"):
         review = {k: v for k, v in item.items() if k not in ("type", "id")}
+        thread_id = payload.get("thread_id")
         return ReviewModeEvent(
-            entered=item_type == "EnteredReviewMode", review=review or None
+            entered=item_type == "EnteredReviewMode",
+            review=review or None,
+            thread_id=thread_id if isinstance(thread_id, str) else None,
         )
     return TurnItemEvent.model_validate(payload)
 

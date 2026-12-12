@@ -4,10 +4,11 @@ import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Any
+from typing import Any, NamedTuple
 
 from inspect_ai.model import (
     Content,
+    ContentData,
     ContentImage,
     ContentReasoning,
     ContentText,
@@ -16,10 +17,12 @@ from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
 )
 from inspect_ai.model._model_output import ModelUsage
 
+from .detection import SUMMARY_PREFIX
 from .rollout_models import ResponseReasoning, message_content_kinds
 
 logger = getLogger(__name__)
@@ -137,11 +140,81 @@ def starts_user_turn(
     """Whether a message item starts a user turn, as codex counts them for undo.
 
     Codex counts every role=user message that is not injected context. A
-    review's result is one, though the user did not type it.
+    review's result is one, though the user did not type it. A compaction's
+    summary is not, though it has the user role.
     """
     if role != "user":
         return False
-    return is_review_result(content) or not is_instruction_message(role, content, kinds)
+    if is_review_result(content):
+        return True
+    if isinstance(content, str) and content.startswith(SUMMARY_PREFIX):
+        return False
+    return not is_instruction_message(role, content, kinds)
+
+
+# ── items the Inspect agent bridge has its own form for ──────────────────
+#
+# A live codex run reaches Inspect through the agent bridge
+# (inspect_ai/agent/_bridge/responses_impl.py), which turns these items into
+# chat messages. A rollout converts to the same messages.
+
+
+def agent_message(
+    message_id: str,
+    author: str | None,
+    recipient: str | None,
+    content: list[Any] | str,
+) -> ChatMessageUser:
+    """An ``agent_message`` item (a message from another agent) as a user message.
+
+    The text names the author, so another agent's words are not read as the
+    user's. ``author`` and ``recipient`` are also kept in the metadata.
+    """
+    if isinstance(content, str):
+        parts = [content] if content else []
+    else:
+        parts = [
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "input_text"
+            and isinstance(part.get("text"), str)
+        ]
+    if not parts:
+        encrypted = not isinstance(content, str) and any(
+            isinstance(part, dict) and part.get("type") == "encrypted_content"
+            for part in content
+        )
+        parts = [
+            "[encrypted content: readable only by OpenAI]"
+            if encrypted
+            else "[no readable content]"
+        ]
+    metadata = {
+        key: value
+        for key, value in {"author": author, "recipient": recipient}.items()
+        if value
+    }
+    return ChatMessageUser(
+        id=message_id,
+        content=f"Agent message from {author or 'agent'}:\n" + "\n".join(parts),
+        metadata=metadata or None,
+    )
+
+
+def compaction_content(item: dict[str, Any]) -> ContentData | None:
+    """An encrypted ``compaction`` item as message content.
+
+    None when the item has no encrypted content.
+    """
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        return None
+    metadata: dict[str, Any] = {"type": "openai_compact"}
+    if "id" in item:
+        metadata["id"] = item["id"]
+    metadata["encrypted_content"] = encrypted_content
+    return ContentData(data={"compaction_metadata": metadata})
 
 
 # ── content conversion ───────────────────────────────────────────────────
@@ -300,8 +373,9 @@ def usage_from_token_info(info: dict[str, Any]) -> ModelUsage | None:
 def usage_from_tokens(tokens: dict[str, Any]) -> ModelUsage | None:
     """Build ModelUsage from one response's token counts.
 
-    Codex reports input_tokens inclusive of cached tokens (Responses API
-    semantics); inspect's ModelUsage.input_tokens excludes them.
+    Codex reports input_tokens inclusive of the tokens read from and written
+    to the cache (Responses API semantics); inspect's ModelUsage.input_tokens
+    excludes both.
     """
 
     def _tokens(key: str) -> int:
@@ -319,7 +393,7 @@ def usage_from_tokens(tokens: dict[str, Any]) -> ModelUsage | None:
         return None
 
     return ModelUsage(
-        input_tokens=max(0, input_tokens - cached),
+        input_tokens=max(0, input_tokens - cached - cache_write),
         output_tokens=output_tokens,
         total_tokens=total,
         input_tokens_cache_read=cached if cached else None,
@@ -331,14 +405,28 @@ def usage_from_tokens(tokens: dict[str, Any]) -> ModelUsage | None:
 # ── replacement history conversion ───────────────────────────────────────
 
 
+class ReplacementHistory(NamedTuple):
+    """A compaction's replacement history as chat messages."""
+
+    messages: list[ChatMessage]
+    user_turn_starts: list[int]
+    """Positions in ``messages`` where a user turn starts (see ``starts_user_turn``)."""
+    encrypted: bool
+    """Whether the summary is an encrypted ``compaction`` item."""
+
+
+_COMPACTION_ITEM_TYPES = ("compaction", "compaction_summary", "context_compaction")
+_TOOL_OUTPUT_ITEM_TYPES = ("function_call_output", "custom_tool_call_output")
+
+
 def history_to_messages(
     items: list[dict[str, Any]], id_prefix: str
-) -> list[ChatMessage]:
+) -> ReplacementHistory:
     """Convert a compacted item's replacement_history to chat messages.
 
-    Only message items are converted (function calls etc. may appear in
-    replacement history but have no natural chat-message form without their
-    outputs).
+    Messages, messages from other agents, tool outputs codex kept and the
+    encrypted compaction item are converted. Tool calls are not: they have
+    no chat-message form without the response they were part of.
 
     Each message's id is ``id_prefix`` plus the item's position. Codex keeps
     some messages from before the compaction, under the ids they had there.
@@ -346,27 +434,58 @@ def history_to_messages(
     compaction, so it can't share the id of the first.
     """
     messages: list[ChatMessage] = []
+    user_turn_starts: list[int] = []
+    encrypted = False
     for position, item in enumerate(items):
-        if not isinstance(item, dict) or item.get("type") != "message":
+        if not isinstance(item, dict):
             continue
-        role = item.get("role")
-        raw_content = item.get("content")
-        content: list[dict[str, Any]] | str
-        if isinstance(raw_content, (list, str)):
-            content = raw_content
-        else:
-            continue
-        converted = content_items_to_content(content)
-        if not converted:
-            continue
+        item_type = item.get("type")
         message_id = f"{id_prefix}-{position}"
-        kinds = message_content_kinds(
-            item.get("internal_chat_message_metadata_passthrough")
-        )
-        if role == "assistant":
-            messages.append(ChatMessageAssistant(id=message_id, content=converted))
-        elif is_instruction_message(role, converted, kinds):
-            messages.append(ChatMessageSystem(id=message_id, content=converted))
-        else:
-            messages.append(ChatMessageUser(id=message_id, content=converted))
-    return messages
+        raw_content = item.get("content")
+        if item_type in _COMPACTION_ITEM_TYPES:
+            compaction = compaction_content(item)
+            if compaction is not None:
+                encrypted = True
+                messages.append(ChatMessageUser(id=message_id, content=[compaction]))
+        elif item_type in _TOOL_OUTPUT_ITEM_TYPES:
+            call_id = item.get("call_id")
+            result, _ = output_to_result(item.get("output"))
+            messages.append(
+                ChatMessageTool(
+                    id=message_id,
+                    content=result,
+                    tool_call_id=call_id if isinstance(call_id, str) else None,
+                )
+            )
+        elif not isinstance(raw_content, (list, str)):
+            continue
+        elif item_type == "agent_message":
+            author, recipient = item.get("author"), item.get("recipient")
+            user_turn_starts.append(len(messages))
+            messages.append(
+                agent_message(
+                    message_id,
+                    author if isinstance(author, str) else None,
+                    recipient if isinstance(recipient, str) else None,
+                    raw_content,
+                )
+            )
+        elif item_type == "message":
+            role = item.get("role")
+            converted = content_items_to_content(raw_content)
+            if not converted:
+                continue
+            kinds = message_content_kinds(
+                item.get("internal_chat_message_metadata_passthrough")
+            )
+            if starts_user_turn(role, converted, kinds):
+                user_turn_starts.append(len(messages))
+            if role == "assistant":
+                messages.append(ChatMessageAssistant(id=message_id, content=converted))
+            elif is_instruction_message(role, converted, kinds):
+                messages.append(ChatMessageSystem(id=message_id, content=converted))
+            else:
+                messages.append(ChatMessageUser(id=message_id, content=converted))
+    return ReplacementHistory(
+        messages=messages, user_turn_starts=user_turn_starts, encrypted=encrypted
+    )
