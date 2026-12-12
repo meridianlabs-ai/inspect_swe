@@ -341,17 +341,6 @@ class TurnCompleteEvent(RolloutEvent):
     error: str | dict[str, Any] | None = None
 
 
-class ThreadSettingsEvent(RolloutEvent):
-    """A ``thread_settings_applied`` event: the settings a thread runs with."""
-
-    thread_settings: dict[str, Any] = Field(default_factory=dict)
-
-    @property
-    def model(self) -> str | None:
-        model = self.thread_settings.get("model")
-        return model if isinstance(model, str) and model else None
-
-
 class ThreadRolledBackEvent(RolloutEvent):
     """A ``thread_rolled_back`` event — the user undid ``num_turns`` turns.
 
@@ -429,7 +418,6 @@ _EVENT_MSG_TYPES: dict[str, type[RolloutEvent]] = {
     "task_complete": TurnCompleteEvent,
     "turn_complete": TurnCompleteEvent,
     "thread_rolled_back": ThreadRolledBackEvent,
-    "thread_settings_applied": ThreadSettingsEvent,
     "sub_agent_activity": SubAgentActivityEvent,
 }
 
@@ -546,13 +534,13 @@ def history_prefix(
 
 
 def first_model(events: Sequence[RolloutEvent]) -> str | None:
-    """The model in effect at the start of a thread.
+    """The model in effect at the start of a thread (its first turn_context).
 
-    A thread that only hosts a review has no ``turn_context``, so its
-    settings are read too.
+    None for a thread that made no model call of its own, such as one that
+    only hosts a review.
     """
     for event in events:
-        if isinstance(event, (TurnContextEvent, ThreadSettingsEvent)) and event.model:
+        if isinstance(event, TurnContextEvent) and event.model:
             return event.model
     return None
 

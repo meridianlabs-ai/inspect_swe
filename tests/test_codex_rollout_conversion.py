@@ -19,7 +19,10 @@ from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
 from inspect_swe._codex_cli._events.detection import SUMMARY_PREFIX
-from inspect_swe._codex_cli._events.rollout import process_rollout_events
+from inspect_swe._codex_cli._events.rollout import (
+    process_rollout_events,
+    review_thread_ids,
+)
 from inspect_swe._codex_cli._events.rollout_extraction import (
     is_context_message,
     output_to_result,
@@ -1117,6 +1120,8 @@ def _review_lines() -> list[dict[str, Any]]:
                 "user_facing_hint": "changes against 'main'",
             }
         ),
+        # an item of the reviewed thread itself, then the reviewing thread's
+        _item_completed({"type": "UserMessage", "id": "item-0"}),
         _item_completed({"type": "UserMessage", "id": "item-2"}, "review-thread"),
         _item_completed({"type": "Reasoning", "id": "rs_1"}, "review-thread"),
         _with_id(_user("<user_action>The review found nothing."), "msg_note"),
@@ -1183,6 +1188,20 @@ def test_a_review_is_an_agent_span_holding_the_reviewing_thread() -> None:
         ("assistant", "Looks correct."),
         ("user", "thanks"),
     ]
+
+
+def test_a_rollout_names_the_threads_whose_reviews_it_holds() -> None:
+    assert review_thread_ids(parse_rollout_events(_review_lines())) == ["review-thread"]
+    # A legacy thread's rollout records that a review ran, not which thread
+    # ran it.
+    legacy = parse_rollout_events(
+        [
+            _session_meta("thread-1"),
+            _line("event_msg", {"type": "entered_review_mode"}),
+            _line("event_msg", {"type": "exited_review_mode"}),
+        ]
+    )
+    assert review_thread_ids(legacy) == []
 
 
 def test_undo_removes_a_review_turn() -> None:

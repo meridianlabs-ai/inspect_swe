@@ -8,7 +8,7 @@ line format and its conversion to Inspect events. The live bridge path
 """
 
 from ..._util.events import sum_model_tokens
-from .rollout import ChildThreadLoader, process_rollout_events
+from .rollout import ChildThreadLoader, process_rollout_events, review_thread_ids
 from .rollout_models import (
     RolloutEvent,
     SessionMetaEvent,
@@ -29,5 +29,6 @@ __all__ = [
     "parse_rollout_events",
     "parse_session_meta",
     "process_rollout_events",
+    "review_thread_ids",
     "sum_model_tokens",
 ]

@@ -188,12 +188,15 @@ class _RolloutProcessor:
         max_depth: int = 5,
         child_loader: ChildThreadLoader | None = None,
         has_usage_records: bool = False,
+        review_threads: dict[int, str] | None = None,
     ) -> None:
         self.thread_id = thread_id or "rollout"
         self.max_depth = max_depth
         self.child_loader = child_loader
         # Whether the rollout has token_usage_record lines (paginated threads)
         self.has_usage_records = has_usage_records
+        # Position of each review's start → the thread that did the review
+        self.review_threads = review_threads or {}
 
         self.accumulated_messages: list[ChatMessage] = []
         # Index into accumulated_messages where each genuine user turn began
@@ -562,20 +565,14 @@ class _RolloutProcessor:
 
     # ── reviews ──────────────────────────────────────────────────────────
 
-    def enter_review(self, event: ReviewModeEvent, timestamp: datetime) -> list[Event]:
+    def enter_review(
+        self, event: ReviewModeEvent, timestamp: datetime, index: int
+    ) -> list[Event]:
         """Start a review."""
-        self.review = _Review(started=timestamp)
+        self.review = _Review(
+            started=timestamp, thread_id=self.review_threads.get(index)
+        )
         return [_review_info("entered_review_mode", event, timestamp)]
-
-    def note_review_thread(self, event: TurnItemEvent) -> None:
-        """Take the reviewing thread's id from one of its items."""
-        if (
-            self.review is not None
-            and self.review.thread_id is None
-            and event.thread_id
-            and event.thread_id != self.thread_id
-        ):
-            self.review.thread_id = event.thread_id
 
     async def exit_review(
         self, event: ReviewModeEvent, timestamp: datetime
@@ -936,9 +933,7 @@ async def process_rollout_events(
         has none, the id is the thread id plus the item's position in
         ``events``, so converting the same rollout again gives the same ids.
     """
-    # The file's identity is its first session_meta. A referenced parent
-    # prefix comes before it, and fork-copied files have a second one.
-    meta = next((e for e in events if isinstance(e, SessionMetaEvent)), None)
+    meta = _session_meta(events)
     thread_id = meta.thread_id if meta else None
     has_usage_records = any(isinstance(e, TokenUsageRecord) for e in events)
     proc = _RolloutProcessor(
@@ -946,6 +941,7 @@ async def process_rollout_events(
         max_depth=max_depth,
         child_loader=child_loader,
         has_usage_records=has_usage_records,
+        review_threads=_review_threads(events, thread_id),
     )
 
     # A sub-agent's rollout starts with its parent's history. Replay it for
@@ -964,6 +960,54 @@ async def process_rollout_events(
 
     async for event in _convert(proc, events, own_start, len(events)):
         yield event
+
+
+def review_thread_ids(events: Sequence[RolloutEvent]) -> list[str]:
+    """The reviewing threads whose events conversion nests in this rollout.
+
+    An importer uses this to tell a review thread that is part of its
+    parent's transcript from one it has to import on its own: only a
+    paginated thread's rollout names the thread that reviewed it.
+
+    Args:
+        events: Rollout events in file order (from ``parse_rollout_events``).
+    """
+    meta = _session_meta(events)
+    threads = _review_threads(events, meta.thread_id if meta else None)
+    return list(threads.values())
+
+
+def _session_meta(events: Sequence[RolloutEvent]) -> SessionMetaEvent | None:
+    """The rollout's own ``session_meta``.
+
+    It is the first one. A referenced parent prefix comes before it, and
+    fork-copied files have a second one.
+    """
+    return next((e for e in events if isinstance(e, SessionMetaEvent)), None)
+
+
+def _review_threads(
+    events: Sequence[RolloutEvent], thread_id: str | None
+) -> dict[int, str]:
+    """The thread that did each review, by the position of the review's start.
+
+    While a review runs, a paginated thread's rollout also gets the
+    reviewing thread's items, each with that thread's id.
+    """
+    threads: dict[int, str] = {}
+    start: int | None = None
+    for position, event in enumerate(events):
+        if isinstance(event, ReviewModeEvent):
+            start = position if event.entered else None
+        elif (
+            start is not None
+            and start not in threads
+            and isinstance(event, TurnItemEvent)
+            and event.thread_id
+            and event.thread_id != thread_id
+        ):
+            threads[start] = event.thread_id
+    return threads
 
 
 def _own_history_start(
@@ -1068,14 +1112,12 @@ async def _convert(
                 )
         elif isinstance(event, ReviewModeEvent):
             review_events = (
-                proc.enter_review(event, timestamp)
+                proc.enter_review(event, timestamp, index)
                 if event.entered
                 else await proc.exit_review(event, timestamp)
             )
             for evt in review_events:
                 yield evt
-        elif isinstance(event, TurnItemEvent):
-            proc.note_review_thread(event)
 
     # Flush any trailing model response, dangling tool calls and open review
     for evt in proc.flush_model():
