@@ -13,7 +13,7 @@ from inspect_ai import Task, eval
 from inspect_ai.agent import Agent, AgentState, run
 from inspect_ai.dataset import Sample
 from inspect_ai.model import ModelInfo
-from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.solver import Generate, Solver, TaskState, fork, solver
 from inspect_ai.util import ExecResult, SandboxEnvironment, Store
 from inspect_ai.util._sandbox.context import (
     sandbox_default_context_var,
@@ -125,27 +125,40 @@ class _StubSandbox(SandboxEnvironment):
         pass
 
 
-def test_next_bridge_port_increments_and_is_isolated_per_store() -> None:
+def test_next_bridge_port_is_shared_per_sandbox() -> None:
     from inspect_swe._util.sandbox import next_bridge_port
 
     def run_in_isolated_context() -> None:
+        sandbox = _StubSandbox()
         init_subtask_store(Store())
-        assert next_bridge_port() == 3001
-        assert next_bridge_port() == 3002
+        assert next_bridge_port(sandbox) == 3001
+        assert next_bridge_port(sandbox) == 3002
 
+        # a fresh store (as in a fork() branch) on the same sandbox continues
         init_subtask_store(Store())
-        assert next_bridge_port() == 3001
+        assert next_bridge_port(sandbox) == 3003
+
+        # another sandbox has its own sequence
+        init_subtask_store(Store())
+        assert next_bridge_port(_StubSandbox()) == 3001
+
+        # a store restored from a checkpoint continues on a new sandbox object
+        store = Store()
+        store.set("inspect_swe_bridge_port", 3005)
+        init_subtask_store(store)
+        assert next_bridge_port(_StubSandbox()) == 3006
 
     contextvars.copy_context().run(run_in_isolated_context)
 
 
-def test_concurrent_claude_code_and_codex_cli_do_not_collide(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Reproduces #315: concurrent claude_code() and codex_cli() bind distinct ports."""
-    claude_mod = importlib.import_module("inspect_swe._claude_code.claude_code")
-    codex_mod = importlib.import_module("inspect_swe._codex_cli.codex_cli")
+def _overlapping_bridge() -> tuple[
+    Callable[..., AbstractAsyncContextManager[Any]], list[int]
+]:
+    """A bridge that fails like a real bind when two open bridges share a port.
 
+    Each call holds its port until two bridges are open at once, matching two
+    agents running concurrently in one sandbox, then raises `_BridgeStarted`.
+    """
     active_ports: set[int] = set()
     recorded_ports: list[int] = []
     both_entered = anyio.Event()
@@ -163,14 +176,24 @@ def test_concurrent_claude_code_and_codex_cli_do_not_collide(
         if len(recorded_ports) == 2:
             both_entered.set()
         try:
-            # Wait at a barrier so both concurrent agents hold their bound
-            # ports simultaneously, matching real execution in one sandbox.
             with anyio.fail_after(5):
                 await both_entered.wait()
             raise _BridgeStarted(port)
         finally:
             active_ports.discard(port)
         yield  # pragma: no cover
+
+    return recording_bridge, recorded_ports
+
+
+def test_concurrent_claude_code_and_codex_cli_do_not_collide(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reproduces #315: concurrent claude_code() and codex_cli() bind distinct ports."""
+    claude_mod = importlib.import_module("inspect_swe._claude_code.claude_code")
+    codex_mod = importlib.import_module("inspect_swe._codex_cli.codex_cli")
+
+    recording_bridge, recorded_ports = _overlapping_bridge()
 
     for mod in (claude_mod, codex_mod):
         monkeypatch.setattr(mod, "sandbox_agent_bridge", recording_bridge)
@@ -280,3 +303,67 @@ def test_all_bridged_agents_allocate_distinct_ports_in_one_sample(
         )
     ]
     assert ports == expected
+
+
+@solver
+def _launch_agent(name: str) -> Solver:
+    factories: dict[str, Callable[[], Agent]] = {
+        "claude_code": claude_code,
+        "mini_swe_agent": mini_swe_agent,
+    }
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        with pytest.raises(_BridgeStarted):
+            await run(factories[name](), f"Say hello from {name}.")
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "agents",
+    [
+        pytest.param(
+            ("claude_code", "mini_swe_agent"), id="claude_code+mini_swe_agent"
+        ),
+        pytest.param(("claude_code", "claude_code"), id="claude_code+claude_code"),
+    ],
+)
+def test_forked_agents_on_one_sandbox_do_not_collide(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agents: tuple[str, str]
+) -> None:
+    """fork() copies the store, so the counter must be shared per sandbox."""
+    recording_bridge, recorded_ports = _overlapping_bridge()
+
+    for mod_name in (
+        "inspect_swe._claude_code.claude_code",
+        "inspect_swe._mini_swe_agent.mini_swe_agent",
+    ):
+        mod = importlib.import_module(mod_name)
+        monkeypatch.setattr(mod, "sandbox_agent_bridge", recording_bridge)
+
+    @solver
+    def forked_agents() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            envs = sandbox_environments_context_var.set({"default": _StubSandbox()})
+            default = sandbox_default_context_var.set("default")
+            try:
+                await fork(state, [_launch_agent(name) for name in agents])
+            finally:
+                sandbox_default_context_var.reset(default)
+                sandbox_environments_context_var.reset(envs)
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="x")], solver=forked_agents()),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        display="none",
+    )
+    assert log.status == "success", log.error or (
+        log.samples[0].error if log.samples else None
+    )
+    assert len(recorded_ports) == 2
+    assert len(set(recorded_ports)) == 2

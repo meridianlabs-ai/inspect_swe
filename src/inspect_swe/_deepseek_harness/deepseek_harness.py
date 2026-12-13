@@ -219,8 +219,8 @@ def deepseek_harness(
             model=served_model, context_window=resolved_context_window
         )
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         # Classifies every bridged request (root / sub-agent / compaction) and,
         # as the bridge's ModelEventSink, files each model call under the span

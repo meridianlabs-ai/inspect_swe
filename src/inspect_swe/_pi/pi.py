@@ -276,7 +276,7 @@ def pi(
         sink = PiEventSink()
         pi_filter = pi_request_filter(user_filter=filter, sink=sink)
 
-        port = next_bridge_port()
+        port = next_bridge_port(sbox)
         async with sandbox_agent_bridge(
             state=state,
             model=bridge_model,

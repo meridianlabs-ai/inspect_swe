@@ -131,8 +131,8 @@ def mini_swe_agent(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("mini_swe_agent()", sandbox)
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         bridge_model = get_model(model)
         inspect_aliases: dict[str, str | Model] = {inspect_model: bridge_model}

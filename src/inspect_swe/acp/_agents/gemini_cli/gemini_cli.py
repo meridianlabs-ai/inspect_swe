@@ -67,7 +67,7 @@ class GeminiCli(ACPAgent):
         model = get_model(self.model)
 
         # Use a unique port per agent invocation across all agent types.
-        port = next_bridge_port()
+        port = next_bridge_port(sbox)
 
         async with sandbox_agent_bridge(
             state,

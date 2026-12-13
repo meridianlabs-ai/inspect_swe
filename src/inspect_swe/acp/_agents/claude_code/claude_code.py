@@ -258,7 +258,7 @@ class ClaudeCode(ACPAgent):
         # Use a unique port per agent invocation so re-running or running
         # alongside another agent type in the same sandbox doesn't collide
         # with a stale or sibling model_proxy.
-        port = next_bridge_port()
+        port = next_bridge_port(sbox)
 
         async with sandbox_agent_bridge(
             state,

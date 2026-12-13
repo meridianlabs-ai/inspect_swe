@@ -141,7 +141,7 @@ class CodexCli(ACPAgent):
         # Use a unique port per agent invocation across all agent types to
         # avoid conflicts with codex-core's internal services and sibling
         # bridged agents in the same sandbox.
-        port = next_bridge_port()
+        port = next_bridge_port(sbox)
 
         async with sandbox_agent_bridge(
             state,

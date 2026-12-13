@@ -505,8 +505,8 @@ def opencode(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("opencode()", sandbox)
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         bridge_model = f"inspect/{model}" if model is not None else "inspect"
 

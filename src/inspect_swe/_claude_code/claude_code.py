@@ -343,8 +343,8 @@ def claude_code(
             refuse_centaur_in_scope("claude_code", sandbox)
         identity = await resolve_agent_identity(sandbox, user, cwd)
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         # Resolve the (cosmetic) model identities Claude Code presents to itself
         # and the bridge aliases that route them to the real served model. The

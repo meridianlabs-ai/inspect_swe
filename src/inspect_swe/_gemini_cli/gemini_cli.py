@@ -176,8 +176,8 @@ def gemini_cli(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("gemini_cli()", sandbox)
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         async with sandbox_agent_bridge(
             state,

@@ -399,8 +399,8 @@ def codex_cli(
             refuse_centaur_in_scope("codex_cli", sandbox)
         identity = await resolve_agent_identity(sandbox, user, cwd)
 
-        # determine port (shared across all agent types in the sample)
-        port = next_bridge_port()
+        # determine port (shared across all agent types in the sandbox)
+        port = next_bridge_port(sandbox_env(sandbox))
 
         # Bridge ModelEventSink: the bridge hands us every ModelEvent instead of
         # emitting it to the transcript, and we attribute each to the correct

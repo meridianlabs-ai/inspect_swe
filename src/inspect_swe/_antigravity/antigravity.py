@@ -330,7 +330,7 @@ def antigravity(
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("antigravity()", sandbox)
 
-        bridge_port = next_bridge_port()
+        bridge_port = next_bridge_port(sandbox_env(sandbox))
 
         async with sandbox_agent_bridge(
             state,
