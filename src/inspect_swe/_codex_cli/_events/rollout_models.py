@@ -21,7 +21,7 @@ with a warning. Ground truth: ``codex-rs/protocol/src/protocol.rs`` and
 ``codex-rs/protocol/src/models.rs`` in openai/codex.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from logging import getLogger
 from typing import Any, Literal
 
@@ -624,18 +624,6 @@ def history_prefix(
             break
         prefix.append(line)
     return prefix
-
-
-def first_model(events: Sequence[RolloutEvent]) -> str | None:
-    """The model in effect at the start of a thread (its first turn_context).
-
-    None for a thread that made no model call of its own, such as one that
-    only hosts a review.
-    """
-    for event in events:
-        if isinstance(event, TurnContextEvent) and event.model:
-            return event.model
-    return None
 
 
 def _envelope_timestamp(raw: dict[str, Any]) -> str | None:

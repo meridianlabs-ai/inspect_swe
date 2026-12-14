@@ -1159,6 +1159,34 @@ def review_thread_ids(events: Sequence[RolloutEvent]) -> list[str]:
     return list(threads.values())
 
 
+def first_model(events: Sequence[RolloutEvent]) -> str | None:
+    """The model of the first model response a thread made itself.
+
+    It is the model of the turn the response is in. Lines before the
+    thread's ``session_meta`` are a parent's history that it refers to, and
+    a turn that ended before its response made no call.
+
+    None for a thread that made no model call of its own, such as one that
+    only hosts a review.
+
+    Args:
+        events: Rollout events in file order (from ``parse_rollout_events``).
+    """
+    meta = _session_meta(events)
+    own = meta is None
+    model: str | None = None
+    for event in events:
+        if event is meta:
+            own = True
+        elif not own:
+            continue
+        elif isinstance(event, TurnContextEvent) and event.model:
+            model = event.model
+        elif model and _is_assistant_side(event):
+            return model
+    return None
+
+
 def _session_meta(events: Sequence[RolloutEvent]) -> SessionMetaEvent | None:
     """The rollout's own ``session_meta``.
 

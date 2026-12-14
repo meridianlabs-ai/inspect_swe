@@ -201,14 +201,20 @@ def test_history_prefix_stops_at_the_exclusive_ordinal() -> None:
     assert history_prefix(parent, end_ordinal_exclusive=3) == parent[1:3]
 
 
-def test_first_model_is_the_first_turn_contexts_model() -> None:
-    events = parse_rollout_events(
-        [
-            _line("session_meta", {"id": THREAD_ID}),
-            _line("turn_context", {"cwd": "/x"}),
-            _line("turn_context", {"model": "gpt-5.1-codex"}),
-            _line("turn_context", {"model": "gpt-5.2"}),
-        ]
-    )
-    assert first_model(events) == "gpt-5.1-codex"
-    assert first_model(events[:2]) is None
+def test_first_model_is_the_model_of_the_threads_first_response() -> None:
+    answer = _line("response_item", {"type": "message", "role": "assistant"})
+    own = [
+        _line("session_meta", {"id": THREAD_ID}),
+        _line("turn_context", {"cwd": "/x"}),
+        # a turn that ended before its response
+        _line("turn_context", {"model": "gpt-aborted"}),
+        _line("turn_context", {"model": "gpt-own"}),
+        answer,
+        _line("turn_context", {"model": "gpt-later"}),
+        answer,
+    ]
+    assert first_model(parse_rollout_events(own)) == "gpt-own"
+    assert first_model(parse_rollout_events(own[:4])) is None
+    # the history a fork refers to comes before its own session_meta
+    inherited = [_line("turn_context", {"model": "gpt-parent"}), answer]
+    assert first_model(parse_rollout_events(inherited + own)) == "gpt-own"
