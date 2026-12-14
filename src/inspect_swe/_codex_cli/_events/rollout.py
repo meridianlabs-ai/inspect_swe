@@ -981,8 +981,13 @@ class _RolloutProcessor:
 
 
 def _latest(timestamp: datetime, events: Sequence[Event]) -> datetime:
-    """The later of ``timestamp`` and the events' timestamps."""
-    return max([timestamp, *(event.timestamp for event in events)])
+    """The latest of ``timestamp`` and the times the events start and end."""
+    ended = [
+        event.completed
+        for event in events
+        if isinstance(event, (ModelEvent, ToolEvent)) and event.completed
+    ]
+    return max([timestamp, *(event.timestamp for event in events), *ended])
 
 
 def _compaction_record(event: CompactedEvent) -> TokenUsageRecord | None:
@@ -1163,8 +1168,9 @@ def first_model(events: Sequence[RolloutEvent]) -> str | None:
     """The model of the first model response a thread made itself.
 
     It is the model of the turn the response is in. Lines before the
-    thread's ``session_meta`` are a parent's history that it refers to, and
-    a turn that ended before its response made no call.
+    thread's ``session_meta`` are a parent's history that it refers to, a
+    sub-agent's file starts with a copy of its parent's history, and a
+    turn that ended before its response made no call.
 
     None for a thread that made no model call of its own, such as one that
     only hosts a review.
@@ -1174,11 +1180,12 @@ def first_model(events: Sequence[RolloutEvent]) -> str | None:
     """
     meta = _session_meta(events)
     own = meta is None
+    own_start = _own_history_start(events, meta)
     model: str | None = None
-    for event in events:
+    for position, event in enumerate(events):
         if event is meta:
             own = True
-        elif not own:
+        elif not own or position < own_start:
             continue
         elif isinstance(event, TurnContextEvent) and event.model:
             model = event.model

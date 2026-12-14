@@ -68,6 +68,8 @@ _CONTEXT_OPEN_TAGS = (
     "<codex_internal_context",
     "<goal_context>",
     "<agent_message_board_notification>",
+    # What a hook tells the model: <hook_prompt hook_run_id="...">
+    "<hook_prompt ",
 )
 
 # A goal the user set reaches the model as an internal-context block. Codex

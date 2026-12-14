@@ -556,6 +556,7 @@ def test_legacy_output_exit_code_sets_error() -> None:
 
 def test_spawn_agent_span_with_child_loader() -> None:
     child_model_event_calls: list[tuple[str, int]] = []
+    child_ended = datetime(2026, 8, 1, 10, 0, 9, tzinfo=timezone.utc)
 
     async def fake_loader(thread_id: str, max_depth: int) -> list[Event]:
         child_model_event_calls.append((thread_id, max_depth))
@@ -568,6 +569,7 @@ def test_spawn_agent_span_with_child_loader() -> None:
                 config=GenerateConfig(),
                 output=ModelOutput.from_content("child-model", "child answer"),
                 timestamp=datetime(2026, 8, 1, 10, 0, 5, tzinfo=timezone.utc),
+                completed=child_ended,
             )
         ]
 
@@ -610,6 +612,13 @@ def test_spawn_agent_span_with_child_loader() -> None:
     ]
     assert len(child_events) == 1
     assert child_events[0].span_id == agent_spans[0].id
+    # the span lasts until the child's last model call ends
+    (agent_end,) = [
+        e
+        for e in scout_events
+        if isinstance(e, SpanEndEvent) and e.id == agent_spans[0].id
+    ]
+    assert agent_end.timestamp == child_ended
 
     # the spawn ToolEvent lives inside the agent span
     tool_events = [e for e in scout_events if isinstance(e, ToolEvent)]
@@ -1276,6 +1285,7 @@ def test_undo_removes_a_review_turn() -> None:
         (["user.goal"], '<codex_internal_context source="user_goal">x', "system"),
         (None, "<turn_aborted>The user interrupted.</turn_aborted>", "system"),
         (None, "<subagent_notification>done</subagent_notification>", "system"),
+        (None, '<hook_prompt hook_run_id="r1">Run the tests.</hook_prompt>', "system"),
     ],
 )
 def test_user_role_items_the_user_did_not_type_are_system_messages(

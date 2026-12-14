@@ -218,3 +218,8 @@ def test_first_model_is_the_model_of_the_threads_first_response() -> None:
     # the history a fork refers to comes before its own session_meta
     inherited = [_line("turn_context", {"model": "gpt-parent"}), answer]
     assert first_model(parse_rollout_events(inherited + own)) == "gpt-own"
+    # a sub-agent's file starts with a copy of its parent's history
+    meta = _line("session_meta", {"id": THREAD_ID, "subagent_history_start_ordinal": 3})
+    copied = [meta, *inherited, *own[3:]]
+    numbered = [{**line, "ordinal": n} for n, line in enumerate(copied)]
+    assert first_model(parse_rollout_events(numbered)) == "gpt-own"
