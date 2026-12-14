@@ -145,7 +145,9 @@ def test_timestamp_parsing_and_monotonicity() -> None:
         pytest.param({"internal": "memory"}, "internal", id="internal-source"),
         # an unrecognized sub-agent kind is imported, not lost
         pytest.param({"subagent": {"other": {}}}, "primary", id="unknown-subagent"),
-        pytest.param({"subagent": "guardian"}, "primary", id="unknown-subagent-name"),
+        pytest.param({"subagent": "new_kind"}, "primary", id="unknown-subagent-name"),
+        # the thread that reviews an approval request, not a conversation
+        pytest.param({"subagent": {"other": "guardian"}}, "internal", id="guardian"),
     ],
 )
 def test_thread_kind(source: str | dict[str, Any] | None, kind: str) -> None:
@@ -172,6 +174,17 @@ def test_parse_session_meta_rejects_other_first_lines(
     first_line: dict[str, Any],
 ) -> None:
     assert parse_session_meta(first_line) is None
+
+
+def test_a_session_meta_field_of_an_unexpected_type_is_read_as_absent() -> None:
+    meta = parse_session_meta(
+        _line(
+            "session_meta",
+            {"id": THREAD_ID, "cwd": "/x", "agent_role": {"name": "worker"}},
+        )
+    )
+    assert meta is not None
+    assert (meta.thread_id, meta.cwd, meta.agent_role) == (THREAD_ID, "/x", None)
 
 
 def test_history_prefix_stops_at_the_exclusive_ordinal() -> None:

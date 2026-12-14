@@ -25,7 +25,14 @@ from collections.abc import Iterable, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    ValidationError,
+    model_validator,
+)
 
 logger = getLogger(__name__)
 
@@ -67,6 +74,8 @@ class HistoryBase(BaseModel):
 
 # Sub-agent threads codex starts for its own housekeeping
 _INTERNAL_SUBAGENTS = ("compact", "memory_consolidation")
+# The thread that reviews an approval request has a kind codex names itself
+_GUARDIAN_SUBAGENT = "guardian"
 
 ThreadKind = Literal["primary", "review", "spawned", "internal"]
 """How a thread relates to other threads.
@@ -74,7 +83,8 @@ ThreadKind = Literal["primary", "review", "spawned", "internal"]
 - ``primary``: started by the user or a client (cli, exec, mcp, ...)
 - ``review``: a review-mode thread
 - ``spawned``: a sub-agent started with ``spawn_agent``
-- ``internal``: housekeeping (compaction, memory consolidation, ...)
+- ``internal``: housekeeping (compaction, memory consolidation, the guardian
+  that reviews approval requests)
 """
 
 
@@ -83,6 +93,9 @@ class SessionMetaEvent(RolloutEvent):
 
     Fork-copied files may contain a second ``session_meta`` mid-file (the
     source thread's); readers treat the first as the file's identity.
+
+    A field whose value has a type this model does not expect is read as
+    absent, so a change to one field does not cost the whole file.
     """
 
     id: str | None = None
@@ -97,16 +110,26 @@ class SessionMetaEvent(RolloutEvent):
     agent_nickname: str | None = None
     agent_role: str | None = None
     model_provider: str | None = None
-    # Modern field is base_instructions ({"text": ...}); very old files used
-    # a plain-string instructions field.
-    base_instructions: dict[str, Any] | None = None
-    instructions: str | None = None
     history_mode: str = "legacy"
     history_base: HistoryBase | None = None
     # A sub-agent's file starts with a copy of its parent's history. Its own
     # lines start at this ordinal.
     subagent_history_start_ordinal: int | None = None
     git: GitInfo | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _drop_invalid_fields(
+        cls, data: Any, handler: ModelWrapValidatorHandler["SessionMetaEvent"]
+    ) -> "SessionMetaEvent":
+        try:
+            return handler(data)
+        except ValidationError as ex:
+            if not isinstance(data, dict):
+                raise
+            invalid = {error["loc"][0] for error in ex.errors() if error["loc"]}
+            logger.warning(f"Ignoring invalid session_meta fields: {sorted(invalid)}")
+            return handler({k: v for k, v in data.items() if k not in invalid})
 
     @model_validator(mode="after")
     def _backfill_ids(self) -> "SessionMetaEvent":
@@ -145,7 +168,10 @@ class SessionMetaEvent(RolloutEvent):
         if subagent is None:
             return "primary"
         if isinstance(subagent, dict):
-            return "spawned" if "thread_spawn" in subagent else "primary"
+            if "thread_spawn" in subagent:
+                return "spawned"
+            is_guardian = subagent.get("other") == _GUARDIAN_SUBAGENT
+            return "internal" if is_guardian else "primary"
         if subagent == "review":
             return "review"
         return "internal" if subagent in _INTERNAL_SUBAGENTS else "primary"
@@ -179,13 +205,21 @@ class ResponseItem(RolloutEvent):
     ``id`` is the item's own id. Files written before codex recorded item
     ids have none.
 
-    ``compaction_output`` is set, from the line's ``metadata``, for an item
-    that a compaction's model call returned. Codex writes those when it makes
-    the compaction itself. They are no turn of the conversation.
+    The rest comes from the line's ``metadata``. ``compaction_output`` is
+    set for an item that a compaction's model call returned. Codex writes
+    those when it makes the compaction itself. They are no turn of the
+    conversation.
+
+    ``history_sequence`` numbers the item in the thread's history. On an
+    item of a model response, ``sampled_through`` is the sequence of the
+    last item the request held: codex records what arrives while a
+    response is on its way before the response's own items.
     """
 
     id: str | None = None
     compaction_output: bool = False
+    history_sequence: int | None = None
+    sampled_through: int | None = None
 
 
 class ResponseMessage(ResponseItem):
@@ -481,15 +515,21 @@ def parse_rollout_event(raw: dict[str, Any]) -> RolloutEvent | None:
     envelope_ts = _envelope_timestamp(raw)
     if envelope_ts is not None:
         event.timestamp = envelope_ts
-    ordinal = raw.get("ordinal")
-    if isinstance(ordinal, int) and not isinstance(ordinal, bool):
+    ordinal = _int(raw.get("ordinal"))
+    if ordinal is not None:
         event.ordinal = ordinal
     metadata = raw.get("metadata")
     if isinstance(event, ResponseItem) and isinstance(metadata, dict):
         if _is_delivery_record(event, metadata):
             return None
         event.compaction_output = bool(metadata.get("compaction_output"))
+        event.history_sequence = _int(metadata.get("history_sequence"))
+        event.sampled_through = _int(metadata.get("sampled_through_sequence"))
     return event
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _is_delivery_record(event: ResponseItem, metadata: dict[str, Any]) -> bool:
