@@ -60,6 +60,8 @@ To replace Claude Code's built-in system prompt instead, use `replace_system_pro
 
 {{< include _snippets/agent_mcp_servers.md >}}
 
+{{< include _snippets/agent_mcp_credentials.md >}}
+
 {{< include _snippets/agent_bridged_tools.md >}}
 
 ## Installation

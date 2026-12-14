@@ -1,0 +1,5 @@
+### Servers with Credentials {#servers-with-credentials}
+
+An HTTP server whose configuration carries a credential (`headers`, or a user, password or query string in its URL) is connected from the Inspect host, not from the sandbox. Inspect serves its tools to {{< meta agent_name >}} through the model bridge, under the same server and tool names, with its `tools` allowlist applied. Nothing of the server's configuration enters the sandbox, so the agent can't read the credential from its configuration files or its command line. Such a server has to be reachable from the host rather than from the sandbox, and the host needs the `mcp` package installed. Like other bridged tools, its tools run only for calls the model proposed.
+
+Servers without credentials, and stdio servers, are wired into the sandbox as above. A stdio server runs inside the sandbox, so its `env` and arguments are readable there. To give the agent tools that need a credential, serve them from the host with `bridged_tools` (below).
