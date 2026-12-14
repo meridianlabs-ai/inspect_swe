@@ -36,6 +36,7 @@ The following options are supported for customizing the behavior of the agent:
 | `retry_refusals` | Should refusals be retried? Defaults to 3. |
 | `retry_uncaught_errors` | Should uncaught errors (unexpected crashes of Claude Code) be retried? Defaults to 3. |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
 
@@ -61,6 +62,12 @@ To replace Claude Code's built-in system prompt instead, use `replace_system_pro
 {{< include _snippets/agent_mcp_servers.md >}}
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `claude_code()` agent to resume its session. Each sample has its own session, even when samples share an agent instance.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the journal's UUID. The journal must exist under `~/.claude/projects/` or under `projects/` in the directory set by `CLAUDE_CONFIG_DIR`. The agent raises before launch if it cannot find the session.
 
 ## Installation
 
