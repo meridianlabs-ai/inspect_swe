@@ -24,6 +24,7 @@ agent_url: "https://github.com/earendil-works/pi"
 | `retry_refusals` | Number of times to retry refusals. |
 | `cwd` | Working directory for the Pi session. |
 | `env` | Sandbox environment variables, visible to the agent. Pi's config directory and offline settings cannot be overridden. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 | `version` | Pi version to use. See [Installation](#installation). |
 
 : {tbl-colwidths=\[25,75\]}
@@ -36,7 +37,7 @@ For example, specify a custom system prompt:
 )
 ```
 
-Pi uses its built-in tools without approval prompts, including in centaur mode. Built-in tool calls may appear as raw JSON in the viewer. Extensions, MCP servers, bridged tools, native web search, sandbox identity scopes, and user image input are not supported by this integration. Only supplied skills are loaded. There is no ACP variant or Inspect checkpoint support. Starting a new Pi instance with an existing assistant conversation raises an error rather than silently discarding that history. See the [API reference](reference/index.qmd#pi) for all options.
+Pi uses its built-in tools without approval prompts, including in centaur mode. Built-in tool calls may appear as raw JSON in the viewer. Extensions, MCP servers, bridged tools, native web search, sandbox identity scopes, and user image input are not supported by this integration. Only supplied skills are loaded. There is no ACP variant or Inspect checkpoint support. An existing assistant conversation requires an owned session or an explicit session ID. See the [API reference](reference/index.qmd#pi) for all options.
 
 ## How Pi runs
 
@@ -44,7 +45,9 @@ Pi sends OpenAI Chat Completions requests to the local Inspect bridge. The integ
 
 In headless mode Pi emits JSON events. The integration checks the exit status and final assistant event for errors or an incomplete turn. A refusal already recorded by the bridge remains scoreable, even when Pi reports a terminal error. Pi's built-in tools do not delegate to sub-agents; extensions are disabled. Pi's compaction and branch summary calls use the selected model and are classified as utility calls using their request shape. The integration does not emit a separate compaction event. See [Sub-Agent Context](sub-agent-context.qmd) for the limits of this classification.
 
-Multi-turn calls and scored attempts use a session file. Pi 1.5.2 requires a precreated v3 session header; `--session` resumes the existing path. Pi can regenerate environment-dependent parts of its system prompt on launch. With unchanged project context, Pi 1.5.2 produces byte-identical system prompts across calls. The integration appends only the original instructions on subsequent launches, without repeating `AGENTS.md` contents. Changes to project instruction files remain visible; if they change the system prompt, Inspect's viewer may show a later text-only root turn as utility. `system_prompt` appends instructions; replacing Pi's default prompt is not exposed by this API.
+Pass the previous turn's state back to the same Pi agent instance and sample store to resume its session. Multi-turn calls and scored attempts use a session file. Pi 1.5.2 requires a precreated v3 session header; `--session` resumes the existing path. Inspect records the UUID Pi persists on the first accepted headless turn and verifies it before each follow-up or scored retry. The agent raises before launch if the session is missing or the journal belongs to a different UUID. Pi can regenerate environment-dependent parts of its system prompt on launch. With unchanged project context, Pi 1.5.2 produces byte-identical system prompts across calls. The integration appends only the original instructions on subsequent launches, without repeating `AGENTS.md` contents. Changes to project instruction files remain visible; if they change the system prompt, Inspect's viewer may show a later text-only root turn as utility. `system_prompt` appends instructions; replacing Pi's default prompt is not exposed by this API.
+
+To attach on the first headless call, pass `resume_session_id` with the persisted UUID from the journal header. Use the original sandbox, user, and working directory. Inspect looks for a single matching journal in the user's managed `/tmp/inspect-pi-*/` directories and loads the original instructions from the adjacent `system.txt`. Pi reuses the session's installed skills. A missing journal or carrier, or more than one matching journal, prevents attachment. Before each attached launch, Inspect checks that the journal still contains the requested UUID.
 
 The integration isolates Pi's configuration, disables telemetry, uses offline mode to avoid update checks, and disables extensions, automatic skill discovery, prompt templates, and themes. Supplied skills are installed in the isolated Pi directory. Different Pi agent instances have separate sessions, but Pi also reads project instruction files as described by `agents_md` above. Login is not needed for the bridge.
 

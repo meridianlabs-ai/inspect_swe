@@ -32,8 +32,8 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import score
 from inspect_ai.tool import Skill, ToolChoice, ToolInfo, install_skills, read_skills
+from inspect_ai.util import SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util._async import is_callable_coroutine
@@ -41,9 +41,20 @@ from inspect_swe._util.agentbinary import ensure_agent_binary_installed
 from inspect_swe._util.agentcontext import ModelFilter, classify_filter
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
 from inspect_swe._util.identity import refuse_sandbox_identity
-from inspect_swe._util.messages import build_user_prompt
+from inspect_swe._util.messages import build_user_prompt, system_texts
 from inspect_swe._util.model_event_sink import in_filter_generation, mark_started
-from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
+from inspect_swe._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    sandbox_exec,
+)
+from inspect_swe._util.session import (
+    check_reported_session_id,
+    missing_session_error,
+    normalize_session_uuid,
+    validate_resume_session_id,
+)
 from inspect_swe._util.trace import trace
 
 from .agentbinary import pi_binary_source
@@ -167,6 +178,7 @@ def pi(
         "off", "minimal", "low", "medium", "high", "xhigh", "max"
     ] = "off",
     max_context_size: int | None = None,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """Pi coding agent running in a sandbox with Inspect model bridging.
 
@@ -202,6 +214,7 @@ def pi(
             through the bridge and require a model that supports reasoning.
         max_context_size: Context window for Pi's compaction. Defaults to Inspect
             model metadata; required when the model has no context metadata.
+        resume_session_id: Native session ID to resume on the first headless call.
     """
     if thinking not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
         raise ValueError(f"Unsupported Pi thinking level: {thinking}")
@@ -209,7 +222,14 @@ def pi(
         raise ValueError("max_context_size must be positive")
     if centaur is True:
         centaur = CentaurOptions()
-    resolved_skills = read_skills(skills=skills) if skills is not None else None
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, headless=centaur is False
+    )
+    resolved_skills = (
+        read_skills(skills=skills)
+        if skills is not None and resume_session_id is None
+        else None
+    )
     attempts = (
         AgentAttempts(attempts=attempts) if isinstance(attempts, int) else attempts
     )
@@ -221,12 +241,13 @@ def pi(
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity(agent="pi()", sandbox=sandbox)
+        if not centaur:
+            check_agent_launch_limits()
         prompt, has_assistant_response = build_user_prompt(messages=state.messages)
-        session = store().get(session_key)
-        if session is None and has_assistant_response:
-            raise ValueError(
-                "Pi cannot import an existing conversation; resume with the same Pi agent instance and sample store."
-            )
+        session = store().get(session_key) if has_assistant_response else None
+        if session is None and has_assistant_response and resume_session_id is None:
+            raise missing_session_error("Pi")
+        resuming = session is not None or resume_session_id is not None
         sbox = sandbox_env(name=sandbox)
         agent_cwd = await resolve_agent_cwd(sandbox=sbox, user=user, cwd=cwd)
         resolved_model = resolve_inspect_model(
@@ -250,28 +271,30 @@ def pi(
         )
 
         # Keep each agent's config and session separate, including within one sample.
-        if session is None or not has_assistant_response:
-            result = await sbox.exec(
-                cmd=["mktemp", "-d", "/tmp/inspect-pi-XXXXXXXX"], user=user
+        if session is None and resume_session_id is not None:
+            session = await _attach_session(sbox, resume_session_id, user)
+        elif session is None:
+            directory = await sandbox_exec(
+                sbox, "mktemp -d /tmp/inspect-pi-XXXXXXXX", user=user
             )
-            if not result.success:
-                raise RuntimeError(
-                    f"Unable to create Pi config directory: {result.stderr}"
-                )
-            system_messages = [
-                m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
             session = {
-                "directory": result.stdout.strip(),
-                "system_prompt": "\n\n".join(system_messages),
+                "directory": directory,
+                "system_prompt": "\n\n".join(
+                    system_texts(state.messages, system_prompt)
+                ),
             }
             await sbox.write_file(
                 file=f"{session['directory']}/session.jsonl",
                 contents=pi_session_header(cwd=agent_cwd),
+                user=user,
             )
-            store().set(key=session_key, value=session)
+            await sbox.write_file(
+                file=f"{directory}/system.txt",
+                contents=session["system_prompt"],
+                user=user,
+            )
+        else:
+            await _require_session(sbox, session["directory"], user)
         pi_dir = session["directory"]
         sink = PiEventSink()
         pi_filter = pi_request_filter(user_filter=filter, sink=sink)
@@ -300,6 +323,7 @@ def pi(
                     max_tokens=max_tokens,
                     reasoning=thinking != "off",
                 ),
+                user=user,
             )
             await sbox.write_file(
                 file=f"{pi_dir}/settings.json",
@@ -313,9 +337,12 @@ def pi(
                         "compaction": {"reserveTokens": min(16384, context_size // 4)},
                     }
                 ),
+                user=user,
             )
-            if agents_md is not None:
-                await sbox.write_file(file=f"{pi_dir}/AGENTS.md", contents=agents_md)
+            if agents_md is not None and resume_session_id is None:
+                await sbox.write_file(
+                    file=f"{pi_dir}/AGENTS.md", contents=agents_md, user=user
+                )
             cmd = pi_command(
                 binary=pi_binary,
                 directory=pi_dir,
@@ -326,15 +353,20 @@ def pi(
             # instructions, never the full Pi prompt captured by the bridge.
             if session["system_prompt"]:
                 system_file = f"{pi_dir}/system.txt"
-                await sbox.write_file(
-                    file=system_file, contents=session["system_prompt"]
-                )
+                if resuming and resume_session_id is None:
+                    await sbox.write_file(
+                        file=system_file, contents=session["system_prompt"], user=user
+                    )
                 cmd.extend(["--append-system-prompt", system_file])
+            skills_dir = f"{pi_dir}/skills"
             if resolved_skills is not None:
-                skills_dir = f"{pi_dir}/skills"
                 await install_skills(
                     skills=resolved_skills, sandbox=sbox, user=user, dir=skills_dir
                 )
+            if resolved_skills is not None or (
+                resume_session_id is not None
+                and (await sbox.exec(["test", "-d", skills_dir], user=user)).success
+            ):
                 cmd.extend(["--skill", skills_dir])
             agent_env = pi_environment(directory=pi_dir, env=env)
             if centaur:
@@ -348,12 +380,23 @@ def pi(
                     bashrc="\n".join([*exports, alias]),
                     state=state,
                 )
+                store().set(key=session_key, value=session)
             else:
+                native_id = resume_session_id or session.get("id")
                 for attempt in range(attempts.attempts):
                     sink.last_stop_reason = None
                     # Stdin avoids argv limits and Pi's @file argument expansion.
                     prompt_file = f"{pi_dir}/prompt.txt"
-                    await sbox.write_file(file=prompt_file, contents=prompt)
+                    await sbox.write_file(file=prompt_file, contents=prompt, user=user)
+                    if resume_session_id is not None:
+                        await _read_session_instructions(
+                            sbox, pi_dir, resume_session_id, user
+                        )
+                    if resuming or attempt > 0:
+                        if native_id is None:
+                            raise missing_session_error("Pi")
+                        await _require_session(sbox, pi_dir, user, native_id)
+                    check_agent_launch_limits()
                     result = await sbox.exec_remote(
                         cmd=[
                             "bash",
@@ -383,6 +426,15 @@ def pi(
                         raise RuntimeError(
                             f"Error executing Pi agent {result.returncode}: {detail[:2000]}"
                         )
+                    if native_id is None:
+                        # Pi can replace the seeded UUID on the first accepted turn.
+                        journal = f"{pi_dir}/session.jsonl"
+                        native_id = await _journal_session_id(sbox, journal, user)
+                        if native_id is None:
+                            raise missing_session_error("Pi", journal)
+                    session["id"] = native_id
+                    # Keep the previous owner until a launch produces a scoreable turn.
+                    store().set(key=session_key, value=session)
                     if attempt + 1 >= attempts.attempts:
                         break
                     answer_scores = await score(conversation=bridge.state)
@@ -403,3 +455,80 @@ def pi(
         return bridge.state
 
     return agent_with(agent=execute, name=name, description=description)
+
+
+async def _attach_session(
+    sandbox: SandboxEnvironment, session_id: str, user: str | None
+) -> dict[str, str]:
+    # Pi can replace the seeded UUID on its first turn. The native header is
+    # authoritative. Search only the caller's Inspect-managed directories.
+    directories = await sandbox_exec(
+        sandbox,
+        """find /tmp -mindepth 1 -maxdepth 1 -type d -name 'inspect-pi-*' -uid "$(id -u)" -print0""",
+        user=user,
+    )
+    matches: list[str] = []
+    for directory in filter(None, directories.split("\0")):
+        journal = f"{directory}/session.jsonl"
+        if not (await sandbox.exec(["test", "-f", journal], user=user)).success:
+            continue
+        if await _journal_session_id(sandbox, journal, user) == session_id:
+            matches.append(directory)
+    if not matches:
+        raise missing_session_error("Pi", session_id)
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Cannot resume Pi: session {session_id} matches multiple journals."
+        )
+    (directory,) = matches
+    instructions = await _read_session_instructions(
+        sandbox, directory, session_id, user
+    )
+    return {"directory": directory, "system_prompt": instructions}
+
+
+async def _journal_session_id(
+    sandbox: SandboxEnvironment, journal: str, user: str | None
+) -> str | None:
+    header = await sandbox_exec(
+        sandbox, f"head -n 1 -- {shlex.quote(journal)}", user=user
+    )
+    try:
+        record = json.loads(header)
+        if (
+            isinstance(record, dict)
+            and record.get("type") == "session"
+            and isinstance(session_id := record.get("id"), str)
+        ):
+            return normalize_session_uuid(session_id)
+    except ValueError:
+        return None
+    return None
+
+
+async def _read_session_instructions(
+    sandbox: SandboxEnvironment, directory: str, session_id: str, user: str | None
+) -> str:
+    try:
+        return await sandbox.read_file(f"{directory}/system.txt", user=user)
+    except FileNotFoundError as ex:
+        raise RuntimeError(
+            f"Cannot resume Pi: saved system instructions for session {session_id} are missing."
+        ) from ex
+
+
+async def _require_session(
+    sandbox: SandboxEnvironment,
+    directory: str,
+    user: str | None,
+    session_id: str | None = None,
+) -> None:
+    session_file = f"{directory}/session.jsonl"
+    result = await sandbox.exec(["test", "-f", session_file], user=user)
+    if not result.success:
+        raise missing_session_error("Pi", session_file)
+    if session_id is not None:
+        journal_id = await _journal_session_id(sandbox, session_file, user)
+        if journal_id is None:
+            raise missing_session_error("Pi", session_id)
+        check_reported_session_id("Pi", session_id, journal_id)
