@@ -1,9 +1,11 @@
 import json
 import shlex
+from functools import partial
 from logging import getLogger
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, Literal, Sequence
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -17,7 +19,6 @@ from inspect_ai.agent import (
 from inspect_ai.agent._bridge.util import resolve_inspect_model
 from inspect_ai.model import (
     ChatMessage,
-    ChatMessageSystem,
     GenerateConfig,
     GenerateFilter,
     GenerateInput,
@@ -38,8 +39,8 @@ from inspect_ai.tool import (
     install_skills,
     read_skills,
 )
+from inspect_ai.util import SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util._async import is_callable_coroutine
@@ -49,12 +50,26 @@ from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt
+from inspect_swe._util.messages import build_user_prompt, system_texts
+from inspect_swe._util.path import join_path
 from inspect_swe._util.trace import trace
 
 from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.identity import refuse_sandbox_identity
-from .._util.sandbox import next_bridge_port, resolve_agent_cwd
+from .._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from .._util.session import (
+    check_reported_session_id,
+    find_session_files,
+    missing_session_error,
+    normalize_session_uuid,
+    owned_session_id,
+    validate_resume_session_id,
+)
 from ._events.consumer import DshConsumer
 from .agentbinary import deepseek_harness_binary_source
 from .mcp import (
@@ -107,6 +122,7 @@ def deepseek_harness(
     sandbox: str | None = None,
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
     debug: bool = False,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """DeepSeek Harness agent.
 
@@ -163,7 +179,13 @@ def deepseek_harness(
             - "x.x.x": Download and use a specific version (a
               `deepseek-harness-runtime-bin` PyPI version, e.g. "0.2.1rc2")
         debug: Trace all debug output.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For DeepSeek, use the `session-<uuid>` reported by dsh.
     """
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, normalize=partial(normalize_session_uuid, prefix="session-")
+    )
+
     # resolve the name dsh sends and the bridge fallback independently: the
     # bridge matches aliases against the raw requested name before stripping
     # the inspect/ prefix from its fallback.
@@ -194,9 +216,11 @@ def deepseek_harness(
     _refuse_duplicate_names(
         [s.name for s in mcp_servers or []] + [s.name for s in bridged_tools_specs]
     )
+    session_key = f"deepseek_harness_session_id_{uuid4().hex}"
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("deepseek_harness()", sandbox)
+        check_agent_launch_limits()
 
         # give dsh the served model's real name (its prompt names the model)
         served_model = resolve_inspect_model(
@@ -219,8 +243,29 @@ def deepseek_harness(
             model=served_model, context_window=resolved_context_window
         )
 
+        sbox = sandbox_env(sandbox)
+        agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
+        sandbox_home = await resolve_sandbox_home(sbox, user, (env or {}).get("HOME"))
+        dsh_home = join_path(
+            agent_cwd, (env or {}).get("DSH_HOME") or f"{sandbox_home}/.dsh-inspect"
+        )
+
+        prompt, has_assistant_response = build_user_prompt(state.messages)
+        session_id = owned_session_id(
+            session_key, has_assistant_response, resume_session_id
+        )
+        resuming = has_assistant_response or resume_session_id is not None
+        if resuming:
+            await _require_session(sbox, dsh_home, session_id, user)
+        else:
+            # headless has no system-prompt flag, so prepend system messages to
+            # a new session's task (a continued one already has them)
+            system_messages = system_texts(state.messages, system_prompt)
+            if system_messages:
+                prompt = "\n\n".join(system_messages) + "\n\n" + prompt
+
         # determine port (shared across all agent types in the sandbox)
-        port = next_bridge_port(sandbox_env(sandbox))
+        port = next_bridge_port(sbox)
 
         # Classifies every bridged request (root / sub-agent / compaction) and,
         # as the bridge's ModelEventSink, files each model call under the span
@@ -244,10 +289,6 @@ def deepseek_harness(
                 model_event_sink=consumer,
             ) as bridge,
         ):
-            # resolve sandbox
-            sbox = sandbox_env(sandbox)
-            agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-
             # install dsh in sandbox
             dsh_binary = await ensure_agent_binary_installed(
                 deepseek_harness_binary_source(), version, user, sbox
@@ -258,21 +299,20 @@ def deepseek_harness(
             # of servers connected from the host)
             all_mcp_servers = sandbox_mcp_servers + list(bridge.mcp_server_configs)
 
-            # detect sandbox home directory
-            home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
-            sandbox_home = home_result.stdout.strip() or "/root"
-            dsh_home = f"{sandbox_home}/.dsh-inspect"
-            await sbox.exec(["mkdir", "-p", dsh_home], user=user)
+            launch_dir = join_path(dsh_home, f"inspect-{uuid4().hex}")
+            await sbox.exec(["mkdir", "-p", launch_dir], user=user)
 
             # install skills (dsh scans $DSH_HOME/skills)
             if resolved_skills is not None:
-                await install_skills(resolved_skills, sbox, user, f"{dsh_home}/skills")
+                await install_skills(
+                    resolved_skills, sbox, user, join_path(dsh_home, "skills")
+                )
 
             # per-run profile patch (model route, telemetry, mcp servers).
             # dsh's tools run as dsh's own user, so nothing dsh can read is
             # hidden from the model: no credential goes into the patch (see
             # mcp.py)
-            patch_file = f"{dsh_home}/inspect.patch.yml"
+            patch_file = f"{launch_dir}/inspect.patch.yml"
             await sbox.write_file(
                 patch_file,
                 _profile_patch(
@@ -281,26 +321,8 @@ def deepseek_harness(
                     max_tokens=resolved_max_tokens,
                     mcp_servers=all_mcp_servers,
                 ),
+                user=user,
             )
-
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-
-            # continue the sample's dsh session on re-invocation
-            SESSION_ID = "deepseek_harness_session_id"
-            session_id: str | None = (
-                store().get(SESSION_ID, None) if has_assistant_response else None
-            )
-
-            # headless has no system-prompt flag, so prepend system messages to
-            # a new session's task (a continued one already has them)
-            if session_id is None:
-                system_messages = [
-                    m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-                ]
-                if system_prompt is not None:
-                    system_messages.append(system_prompt)
-                if system_messages:
-                    prompt = "\n\n".join(system_messages) + "\n\n" + prompt
 
             agent_env = _agent_env(
                 dsh_home=dsh_home, home=sandbox_home, port=bridge.port, env=env
@@ -324,8 +346,8 @@ def deepseek_harness(
             debug_output: list[str] = []
             agent_prompt = prompt
             attempt_count = 0
-            prompt_file = f"{dsh_home}/prompt.txt"
-            events_file = f"{dsh_home}/events.jsonl"
+            prompt_file = f"{launch_dir}/prompt.txt"
+            events_file = f"{launch_dir}/events.jsonl"
 
             try:
                 while True:
@@ -350,7 +372,10 @@ def deepseek_harness(
                     # task on stdin, byte for byte (a leading "-" can't parse
                     # as an option); events to a file so a long run keeps its
                     # first `session` line
-                    await sbox.write_file(prompt_file, agent_prompt)
+                    await sbox.write_file(prompt_file, agent_prompt, user=user)
+                    if session_id is not None or attempt_count:
+                        await _require_session(sbox, dsh_home, session_id, user)
+                    check_agent_launch_limits()
                     result = await sbox.exec_remote(
                         cmd=[
                             "bash",
@@ -385,9 +410,13 @@ def deepseek_harness(
                         debug_output.append(events_result.stdout)
                         debug_output.append(result.stderr)
 
-                    session_id = _session_id(events) or session_id
+                    reported_session_id = _session_id(events)
+                    check_reported_session_id(
+                        "DeepSeek", session_id, reported_session_id
+                    )
+                    session_id = session_id or reported_session_id
                     if session_id is not None:
-                        store().set(SESSION_ID, session_id)
+                        store().set(session_key, session_id)
 
                     _apply_root_generation(bridge.state, consumer)
 
@@ -399,6 +428,10 @@ def deepseek_harness(
                             f"Error executing deepseek harness agent {result.returncode}:\n"
                             f"turn_end: {_turn_end_reason(events)}\n"
                             f"stderr: {result.stderr}"
+                        )
+                    if result.success and session_id is None:
+                        raise RuntimeError(
+                            "DeepSeek did not report its native session ID."
                         )
 
                     attempt_count += 1
@@ -501,17 +534,19 @@ def _is_refusal_exit(consumer: DshConsumer) -> bool:
 def _agent_env(
     *, dsh_home: str, home: str, port: int, env: dict[str, str] | None
 ) -> dict[str, str]:
-    return {
-        "DSH_HOME": dsh_home,
-        "HOME": home,
-        # dummy key for the bridge: no provider credential enters the sandbox
-        "DEEPSEEK_API_KEY": "sk-inspect-bridge",
-        "DEEPSEEK_BASE_URL": f"http://localhost:{port}",
-        "DEEPSEEK_SEARCH_BASE_URL": f"http://localhost:{port}/v1",
-        # no approval prompts; the sandbox is the boundary
-        "DSH_PERMISSION_MODE": "danger-full-access",
-        "DSH_TELEMETRY_MODE": "DISABLED",
-    } | (env or {})
+    return (
+        {
+            # dummy key for the bridge: no provider credential enters the sandbox
+            "DEEPSEEK_API_KEY": "sk-inspect-bridge",
+            "DEEPSEEK_BASE_URL": f"http://localhost:{port}",
+            "DEEPSEEK_SEARCH_BASE_URL": f"http://localhost:{port}/v1",
+            # no approval prompts; the sandbox is the boundary
+            "DSH_PERMISSION_MODE": "danger-full-access",
+            "DSH_TELEMETRY_MODE": "DISABLED",
+        }
+        | (env or {})
+        | {"HOME": home, "DSH_HOME": dsh_home}
+    )
 
 
 def _reasoning_unset(model: Model, config: GenerateConfig) -> bool:
@@ -673,9 +708,41 @@ def _parse_events(stdout: str) -> list[dict[str, Any]]:
 
 def _session_id(events: list[dict[str, Any]]) -> str | None:
     for event in events:
-        if event.get("type") == "session" and isinstance(event.get("sessionId"), str):
-            return str(event["sessionId"])
+        if event.get("type") != "session":
+            continue
+        session_id = event.get("sessionId")
+        try:
+            if not isinstance(session_id, str):
+                raise ValueError
+            return normalize_session_uuid(session_id, prefix="session-")
+        except ValueError as ex:
+            raise RuntimeError(
+                "DeepSeek reported an invalid native session ID."
+            ) from ex
     return None
+
+
+async def _require_session(
+    sandbox: SandboxEnvironment, dsh_home: str, session_id: str | None, user: str | None
+) -> None:
+    if not session_id:
+        raise missing_session_error("DeepSeek")
+    journal = await find_session_files(
+        sandbox,
+        "DeepSeek",
+        join_path(dsh_home, "sessions"),
+        [
+            "-type",
+            "f",
+            "-path",
+            f"*/{session_id}/session.v4.jsonl.zstd",
+            "-print",
+            "-quit",
+        ],
+        user,
+    )
+    if not journal:
+        raise missing_session_error("DeepSeek", session_id)
 
 
 def _turn_end_reason(events: list[dict[str, Any]]) -> str | None:

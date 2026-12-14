@@ -29,6 +29,7 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. These are visible to the model (its shell tool can print them). |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -59,6 +60,12 @@ The only key `dsh` is given for inference is a dummy one for the model bridge.
 `dsh` connects to the remaining servers itself, from inside the sandbox: stdio servers, and Streamable HTTP servers without credentials. For these, per-server tool filtering (`tools=[...]`) and legacy SSE are not supported and raise an error.
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each instance tracks its own native session, and each invocation has separate launch files. The task that starts a new session includes the caller's system instructions. Resumed turns send only the new user messages.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
 
 ## Sub-Agents
 
