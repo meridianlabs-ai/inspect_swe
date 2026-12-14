@@ -15,7 +15,7 @@ The following options are supported for customizing the behavior of the agent:
 
 | Option | Description |
 |------------------------------------|------------------------------------|
-| `system_prompt` | Additional system prompt to append to default system prompt. |
+| `system_prompt` | Additional instructions written to the agent's `.gemini/GEMINI.md` with the initial system messages. |
 | `skills` | Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent. |
 | `mcp_servers` | MCP servers (see [MCP Servers](#mcp-servers) below for details). |
 | `bridged_tools` | Host-side Inspect tools to expose via MCP (see [Bridged Tools](#bridged-tools) below for details). |
@@ -30,6 +30,7 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,6 +45,12 @@ For example, here we specify a custom system prompt:
 {{< include _snippets/agent_mcp_servers.md >}}
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Each new conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox unless you set `env["GEMINI_CLI_HOME"]`. Settings, caller instructions, and session history live there. In headless mode, follow-up calls and scored retries resume the same session by UUID.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the session journal's UUID and the original working directory. Inspect searches the homes it created under `$HOME/.inspect-gemini/`. For a caller-managed home, set a nonempty `env["GEMINI_CLI_HOME"]` to the original directory containing `.gemini/`. Give agents distinct homes when they share a workspace. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

@@ -3,6 +3,7 @@ import shlex
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, Literal, Sequence
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -13,12 +14,12 @@ from inspect_ai.agent import (
     agent_with,
     sandbox_agent_bridge,
 )
-from inspect_ai.model import ChatMessageSystem, GenerateFilter, Model
+from inspect_ai.model import GenerateFilter, Model
 from inspect_ai.scorer import score
 from inspect_ai.tool import MCPServerConfig, Skill, Tool, install_skills, read_skills
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
+from inspect_ai.util import ExecRemoteStreamingOptions, SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util._async import is_callable_coroutine
 from inspect_swe._util.agentcontext import (
@@ -29,13 +30,27 @@ from inspect_swe._util.agentcontext import (
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
 from inspect_swe._util.identity import refuse_sandbox_identity
+from inspect_swe._util.jsonl_stream import collect_jsonl_output
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt
+from inspect_swe._util.messages import build_user_prompt, system_texts
 from inspect_swe._util.path import join_path
-from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
+from inspect_swe._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from inspect_swe._util.session import (
+    check_reported_session_id,
+    missing_session_error,
+    normalize_session_uuid,
+    owned_session_id,
+    session_lookup_output,
+    validate_resume_session_id,
+)
 from inspect_swe._util.trace import trace
 
 from .agentbinary import ensure_gemini_cli_setup
@@ -113,6 +128,7 @@ def gemini_cli(
     sandbox: str | None = None,
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
     debug: bool | None = None,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """Gemini CLI agent.
 
@@ -156,10 +172,15 @@ def gemini_cli(
               at least 7 days old
             - "x.x.x": Download and use a specific version
         debug: Trace all debug output.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For Gemini CLI, use the UUID stored in the session journal.
     """
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, headless=centaur is False
+    )
 
     # resolve model
     model = f"inspect/{model}" if model is not None else "inspect"
@@ -172,9 +193,22 @@ def gemini_cli(
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    instance_id = uuid4().hex
+    session_key = f"gemini_cli_session_id_{instance_id}"
+    home_key = f"gemini_cli_home_{instance_id}"
+    env = env or {}
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("gemini_cli()", sandbox)
+        if centaur is False:
+            check_agent_launch_limits()
+
+        prompt, has_assistant_response = build_user_prompt(state.messages)
+        session_id = owned_session_id(
+            session_key, has_assistant_response, resume_session_id
+        )
+        if centaur is False and has_assistant_response and session_id is None:
+            raise missing_session_error("Gemini")
 
         # determine port (shared across all agent types in the sandbox)
         port = next_bridge_port(sandbox_env(sandbox))
@@ -209,32 +243,55 @@ def gemini_cli(
             # mcp servers
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
-            # detect sandbox home directory
-            home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
-            sandbox_home = home_result.stdout.strip() or "/root"
+            sandbox_home = await resolve_sandbox_home(sbox, user, env.get("HOME"))
+            managed_homes = join_path(sandbox_home, ".inspect-gemini")
+            configured_home = env.get("GEMINI_CLI_HOME")
+            gemini_home = (
+                join_path(agent_cwd, configured_home) if configured_home else None
+            )
+
+            saved_home: str | None = (
+                store().get(home_key) if has_assistant_response else None
+            )
+            resuming = (
+                session_id is not None if centaur is False else saved_home is not None
+            )
+            gemini_home = gemini_home or saved_home
+            if centaur is False and session_id is not None:
+                gemini_home = await _require_session(
+                    sbox,
+                    node_binary,
+                    gemini_home or managed_homes,
+                    session_id,
+                    agent_cwd,
+                    user,
+                    discover=gemini_home is None,
+                )
+                store().set(session_key, session_id)
+                store().set(home_key, gemini_home)
+            elif gemini_home is None:
+                gemini_home = join_path(managed_homes, uuid4().hex)
 
             # write settings.json: disable Clearcut usage-statistics telemetry
             # (on by default; only disable is via this settings key — env
             # vars / DO_NOT_TRACK are not honoured) and register MCP servers
             settings_json = build_gemini_settings(all_mcp_servers)
-            gemini_settings_dir = f"{sandbox_home}/.gemini"
-            await sbox.exec(["mkdir", "-p", gemini_settings_dir], user=user)
-            await sbox.write_file(f"{gemini_settings_dir}/settings.json", settings_json)
+            gemini_settings_dir = join_path(gemini_home, ".gemini")
+            await sbox.write_file(
+                join_path(gemini_settings_dir, "settings.json"),
+                settings_json,
+                user=user,
+            )
 
-            # build system prompt
-            system_messages = [
-                m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
-
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-
-            # Prepend system prompt to user prompt if provided
-            # (gemini-cli doesn't have a separate --system-prompt flag)
-            if system_messages:
-                combined_system = "\n\n".join(system_messages)
-                prompt = f"{combined_system}\n\n{prompt}"
+            # The bridge can put Gemini's own instructions back into state.messages.
+            if not resuming:
+                system_messages = system_texts(state.messages, system_prompt)
+                if system_messages:
+                    await sbox.write_file(
+                        join_path(gemini_settings_dir, "GEMINI.md"),
+                        "\n\n".join(system_messages),
+                        user=user,
+                    )
 
             # build base command
             # The gemini binary from npm install is a shell script that invokes node
@@ -243,7 +300,7 @@ def gemini_cli(
                 "--model",
                 gemini_model,  # Specify model to bypass auto-router
                 "--output-format",
-                "text",  # Text output format
+                "stream-json" if centaur is False else "text",
             ]
 
             # Add --yolo only for non-centaur mode (let user approve actions in centaur)
@@ -267,8 +324,10 @@ def gemini_cli(
                 "GEMINI_API_KEY": "api-key",
                 "GEMINI_CLI_TRUST_WORKSPACE": "true",
                 "PATH": f"{node_dir}:/usr/local/bin:/usr/bin:/bin",
-                "HOME": sandbox_home,  # Use detected sandbox home for config + npm cache
-            } | (env or {})
+                **env,
+                "HOME": sandbox_home,
+                "GEMINI_CLI_HOME": gemini_home,
+            }
 
             # Compute bridged HTTP configs once at the outer scope so both the
             # centaur and non-centaur paths gate on the same set. Gemini CLI's
@@ -290,6 +349,7 @@ def gemini_cli(
                 )
 
             if centaur:
+                store().set(home_key, gemini_home)
                 await _run_gemini_cli_centaur(
                     options=centaur,
                     gemini_cmd=cmd,
@@ -305,9 +365,8 @@ def gemini_cli(
                 while True:
                     agent_cmd = cmd.copy()
 
-                    # resume previous conversation
-                    if has_assistant_response or attempt_count > 0:
-                        agent_cmd.extend(["--resume", "latest"])
+                    if session_id:
+                        agent_cmd.extend(["--resume", session_id])
 
                     # add prompt as positional argument at the end
                     agent_cmd.append(agent_prompt)
@@ -324,22 +383,48 @@ def gemini_cli(
                             timeout=mcp_ready_timeout,
                             required=True,
                         )
-                    result = await sbox.exec_remote(
+                    if session_id is not None:
+                        await _require_session(
+                            sbox,
+                            node_binary,
+                            gemini_home,
+                            session_id,
+                            agent_cwd,
+                            user,
+                        )
+                    check_agent_launch_limits()
+                    proc = await sbox.exec_remote(
                         cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
                         + agent_cmd,
-                        options=ExecRemoteAwaitableOptions(
+                        options=ExecRemoteStreamingOptions(
                             cwd=agent_cwd,
                             env=agent_env,
                             user=user,
                             concurrency=False,
                         ),
-                        stream=False,
                     )
 
-                    # track debug output
+                    reported_session_id = None
+
+                    def capture_session(event: dict[str, Any]) -> None:
+                        nonlocal reported_session_id, session_id
+                        if (
+                            reported_session_id is None
+                            and event.get("type") == "init"
+                            and isinstance(native_id := event.get("session_id"), str)
+                        ):
+                            try:
+                                reported_session_id = normalize_session_uuid(native_id)
+                            except ValueError:
+                                return
+                            if session_id is None:
+                                session_id = reported_session_id
+                                store().set(session_key, session_id)
+                                store().set(home_key, gemini_home)
+
+                    result = await collect_jsonl_output(proc, capture_session)
                     if debug:
-                        debug_output.append(result.stdout)
-                        debug_output.append(result.stderr)
+                        debug_output.extend((result.stdout, result.stderr))
 
                     # raise for error
                     if not result.success:
@@ -349,6 +434,11 @@ def gemini_cli(
                         raise RuntimeError(
                             f"Error executing gemini cli agent {result.returncode}: {cli_error_msg}"
                         )
+                    if reported_session_id is None:
+                        raise RuntimeError(
+                            "Gemini did not report its native session ID."
+                        )
+                    check_reported_session_id("Gemini", session_id, reported_session_id)
 
                     # exit if we are at max_attempts
                     attempt_count += 1
@@ -381,6 +471,95 @@ def gemini_cli(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+async def _require_session(
+    sandbox: SandboxEnvironment,
+    node: str,
+    home: str,
+    session_id: str | None,
+    cwd: str,
+    user: str | None,
+    *,
+    discover: bool = False,
+) -> str:
+    if not session_id:
+        raise missing_session_error("Gemini")
+    # Only the first eight UUID characters appear in the filename. Inspect the
+    # journal metadata because Gemini's session listing can dispatch a model call.
+    find_session = """
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const {createHash} = require("node:crypto");
+        const {createInterface} = require("node:readline");
+        const [home, id, discover] = process.argv.slice(1);
+        const project = process.cwd();
+        const legacyProject = createHash("sha256").update(project).digest("hex");
+        const matches = [];
+
+        function files(dir) {
+            try {
+                return fs.readdirSync(dir);
+            } catch (error) {
+                if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+                throw error;
+            }
+        }
+
+        async function metadata(file) {
+            if (file.endsWith(".json")) return JSON.parse(fs.readFileSync(file, "utf8"));
+            const stream = fs.createReadStream(file);
+            try {
+                for await (const line of createInterface({input: stream})) {
+                    return JSON.parse(line);
+                }
+            } finally {
+                stream.destroy();
+            }
+        }
+
+        async function hasSession(root) {
+            const temp = path.join(root, ".gemini", "tmp");
+            for (const directory of files(temp)) {
+                const dir = path.join(temp, directory);
+                const marker = path.join(dir, ".project_root");
+                const owner = fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim();
+                if (owner ? path.resolve(owner) !== project : directory !== legacyProject) continue;
+                const chats = path.join(dir, "chats");
+                for (const name of files(chats)) {
+                    const suffix = "-" + id.slice(0, 8) + ".json";
+                    if (!name.startsWith("session-") ||
+                        !(name.endsWith(suffix) || name.endsWith(suffix + "l"))) continue;
+                    try {
+                        const record = await metadata(path.join(chats, name));
+                        if (record?.sessionId === id && record.kind !== "subagent") return true;
+                    } catch (error) {
+                        if (!(error instanceof SyntaxError) && error.code !== "ENOENT") throw error;
+                    }
+                }
+            }
+            return false;
+        }
+
+        (async () => {
+            const homes = discover === "1" ? files(home).map(name => path.join(home, name)) : [home];
+            for (const root of homes) {
+                if (await hasSession(root)) matches.push(root);
+            }
+            console.log(JSON.stringify(matches));
+        })();
+    """
+    result = await sandbox.exec(
+        [node, "-e", find_session, home, session_id, "1" if discover else "0"],
+        cwd=cwd,
+        user=user,
+    )
+    matches: list[str] = json.loads(session_lookup_output("Gemini", result))
+    if not matches:
+        raise missing_session_error("Gemini", session_id)
+    if len(matches) != 1:
+        raise RuntimeError(f"Cannot resume Gemini: session {session_id} is ambiguous.")
+    return matches[0]
 
 
 def build_gemini_settings(mcp_servers: Sequence[MCPServerConfig]) -> str:
@@ -428,7 +607,7 @@ def _clean_gemini_error(stdout: str, stderr: str) -> str:
     preserved by the bridge) that clutter error messages. This function strips
     them out to make errors readable.
     """
-    combined = f"{stdout}\n{stderr}"
+    combined = f"{stderr}\n{stdout}"
 
     cleaned_lines = [
         line for line in combined.split("\n") if not line.strip().startswith("<think")
