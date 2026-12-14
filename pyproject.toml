@@ -1,8 +1,8 @@
 [build-system]
-# Cap hatchling at the minor that scripts/build-dist/requirements.txt pins for
-# the release build, and raise both together (a test checks they match). The
-# cap began as <1.30 because 1.30.0 emits core metadata 2.5 (PEP 794), which
-# PyPI has accepted since https://github.com/pypi/warehouse/issues/19083.
+# Keep this cap in sync with scripts/build-dist/requirements.in (tested). The
+# release build uses the exact version in requirements.txt. The cap began as
+# <1.30 because 1.30.0 emits core metadata 2.5 (PEP 794), which PyPI has
+# accepted since https://github.com/pypi/warehouse/issues/19083.
 requires = ["hatchling<1.34", "hatch-vcs"]
 build-backend = "hatchling.build"
 
