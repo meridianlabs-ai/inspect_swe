@@ -236,6 +236,8 @@ class _RolloutProcessor:
         self.review_threads = review_threads or {}
 
         self.accumulated_messages: list[ChatMessage] = []
+        # Message id → its item's place in codex's history (see sampled_input)
+        self.sequences: dict[str, int] = {}
         # Index into accumulated_messages where each genuine user turn began
         # (used to replay thread_rolled_back truncation).
         self.user_turn_starts: list[int] = []
@@ -297,6 +299,40 @@ class _RolloutProcessor:
         """
         return f"{kind}-{self.thread_id}-{key}"
 
+    # ── model input ──────────────────────────────────────────────────────
+
+    def accumulate(self, message: ChatMessage, item: ResponseItem) -> None:
+        """Add a message the model sees, from the rollout item it came from."""
+        if message.id and item.history_sequence is not None:
+            self.sequences[message.id] = item.history_sequence
+        self.accumulated_messages.append(message)
+
+    def sampled_input(self) -> list[ChatMessage]:
+        """The messages the buffered response's request held.
+
+        Codex records input that arrives while a response is on its way,
+        such as a message the user types mid-turn, before the response's
+        own items. Those are the last messages here. The model sees them in
+        its next request.
+        """
+        sampled = max(
+            (
+                buffered.item.sampled_through
+                for buffered in self.assistant_buffer
+                if buffered.item.sampled_through is not None
+            ),
+            default=None,
+        )
+        end = len(self.accumulated_messages)
+        if sampled is not None:
+            while end > 0 and self._sequence(end - 1) > sampled:
+                end -= 1
+        return self.accumulated_messages[:end]
+
+    def _sequence(self, position: int) -> int:
+        message_id = self.accumulated_messages[position].id
+        return self.sequences.get(message_id, 0) if message_id else 0
+
     # ── assistant-side buffering ─────────────────────────────────────────
 
     def buffer_assistant(
@@ -319,13 +355,17 @@ class _RolloutProcessor:
         return not (isinstance(event, TokenCountEvent) and index >= self.legacy_until)
 
     def flush_model(
-        self, usage: ModelUsage | None = None, model: str | None = None
+        self,
+        usage: ModelUsage | None = None,
+        model: str | None = None,
+        completed: datetime | None = None,
     ) -> list[Event]:
         """Convert buffered assistant-side items into a ModelEvent.
 
         ``usage`` and ``model`` come from the response's usage record, or
         from the caller's lookahead to its ``token_count`` event, so the
-        ModelEvent is complete when yielded.
+        ModelEvent is complete when yielded. ``completed`` is when the usage
+        record was written. Without one the response ends at its last item.
 
         Also emits self-contained spans for hosted ``web_search_call`` items
         (which have no separate output item) and registers pending tool
@@ -335,6 +375,8 @@ class _RolloutProcessor:
             return []
 
         first = self.assistant_buffer[0]
+        completed = completed or self.assistant_buffer[-1].timestamp
+        model_input = self.sampled_input()
         model_call_id = self.model_call_id(first.item, self.buffer_index)
         content: list[Content] = []
         tool_calls: list[ToolCall] = []
@@ -448,7 +490,7 @@ class _RolloutProcessor:
         model_event = ModelEvent(
             uuid=model_call_id,
             model=model,
-            input=list(self.accumulated_messages),
+            input=model_input,
             tools=[],
             tool_choice="auto",
             config=GenerateConfig(),
@@ -462,6 +504,7 @@ class _RolloutProcessor:
                 ],
             ),
             timestamp=first.timestamp,
+            completed=completed,
         )
         self.accumulated_messages.append(output_message)
 
@@ -485,13 +528,9 @@ class _RolloutProcessor:
         if starts_user_turn(event.role, converted, kinds):
             self.user_turn_starts.append(len(self.accumulated_messages))
         if is_instruction_message(event.role, converted, kinds):
-            self.accumulated_messages.append(
-                ChatMessageSystem(id=message_id, content=converted)
-            )
+            self.accumulate(ChatMessageSystem(id=message_id, content=converted), event)
         else:
-            self.accumulated_messages.append(
-                ChatMessageUser(id=message_id, content=converted)
-            )
+            self.accumulate(ChatMessageUser(id=message_id, content=converted), event)
 
     def process_agent_message(self, event: ResponseAgentMessage, index: int) -> None:
         """Accumulate a message from another agent (no event emitted).
@@ -499,13 +538,14 @@ class _RolloutProcessor:
         Codex counts it as the start of a turn, as it does a user message.
         """
         self.user_turn_starts.append(len(self.accumulated_messages))
-        self.accumulated_messages.append(
+        self.accumulate(
             agent_message(
                 self.item_id(event, index),
                 event.author,
                 event.recipient,
                 event.content,
-            )
+            ),
+            event,
         )
 
     def process_review_result(self, event: ResponseMessage, index: int) -> None:
@@ -515,21 +555,20 @@ class _RolloutProcessor:
         """
         converted = content_items_to_content(event.content)
         if converted:
-            self.accumulated_messages.append(
-                ChatMessageAssistant(id=self.item_id(event, index), content=converted)
+            self.accumulate(
+                ChatMessageAssistant(id=self.item_id(event, index), content=converted),
+                event,
             )
 
     async def process_call_output(
         self,
-        call_id: str,
-        name: str | None,
-        output: Any,
+        event: ResponseFunctionCallOutput | ResponseCustomToolCallOutput,
         timestamp: datetime,
-        message_id: str,
+        index: int,
     ) -> list[Event]:
         """Match a tool output to its pending call and emit the tool span."""
-        pending = self.pending_calls.pop(call_id, None)
-        result, exit_code = output_to_result(output)
+        pending = self.pending_calls.pop(event.call_id, None)
+        result, exit_code = output_to_result(event.output)
         error: ToolCallError | None = None
         if exit_code is not None and exit_code != 0:
             error = ToolCallError(
@@ -541,14 +580,15 @@ class _RolloutProcessor:
             # A further output of a call that already has one (what a code
             # mode script passes to ``notify``), or an output whose call a
             # truncated file lost. The model sees it, and it has no span.
-            logger.debug(f"Tool output with no pending call: {call_id}")
-            self.accumulated_messages.append(
+            logger.debug(f"Tool output with no pending call: {event.call_id}")
+            self.accumulate(
                 ChatMessageTool(
-                    id=message_id,
+                    id=self.item_id(event, index),
                     content=result,
-                    tool_call_id=call_id,
-                    function=name,
-                )
+                    tool_call_id=event.call_id or None,
+                    function=event.name,
+                ),
+                event,
             )
             return []
 
@@ -569,13 +609,14 @@ class _RolloutProcessor:
                 completed=timestamp,
             )
 
-        self.accumulated_messages.append(
+        self.accumulate(
             ChatMessageTool(
-                id=message_id,
+                id=self.item_id(event, index),
                 content=result,
                 tool_call_id=pending.call_id,
                 function=pending.function,
-            )
+            ),
+            event,
         )
         return events
 
@@ -976,13 +1017,11 @@ def _span_begin(
     timestamp: datetime,
     metadata: dict[str, Any] | None = None,
 ) -> SpanBeginEvent:
-    from inspect_ai.util._span import current_span_id
-
     return SpanBeginEvent(
         id=span_id,
         name=name,
         type=span_type,
-        parent_id=current_span_id(),
+        parent_id=None,
         timestamp=timestamp,
         working_start=0.0,
         metadata=metadata,
@@ -1068,7 +1107,12 @@ async def process_rollout_events(
         ids taken from the rollout items they came from. Where the file
         has none, the id is the thread id plus the item's position in
         ``events``, so converting the same rollout again gives the same ids.
+        The events are a record of a session that ran elsewhere: none of
+        them belongs to an Inspect span the caller is in.
     """
+    from inspect_ai.util._span import current_span_id
+
+    callers_span = current_span_id()
     meta = _session_meta(events)
     thread_id = meta.thread_id if meta else None
     legacy_until = _legacy_until(events)
@@ -1093,6 +1137,9 @@ async def process_rollout_events(
         proc.last_timestamp = inherited.last_timestamp
 
     async for event in _convert(proc, events, own_start, len(events)):
+        # A new event takes the span it is made in
+        if callers_span is not None and event.span_id == callers_span:
+            event.span_id = None
         yield event
 
 
@@ -1215,9 +1262,23 @@ async def _convert(
                     return usage
         return None
 
+    def makes_compaction(position: int) -> bool:
+        """Whether the usage record at ``position`` is a compaction call's."""
+        record = events[position]
+        for ahead in events[position + 1 : end]:
+            if isinstance(ahead, CompactedEvent):
+                return _compaction_record(ahead) is not None and (
+                    isinstance(record, TokenUsageRecord)
+                    and record.response_id == ahead.compaction_response_id
+                )
+            if _is_assistant_side(ahead):
+                return False
+        return False
+
     for index in range(start, end):
         event = events[index]
         timestamp = proc.update_timestamp(event)
+        ended_response = False
 
         if proc.review_result_next and isinstance(event, ResponseItem):
             proc.review_result_next = False
@@ -1232,10 +1293,13 @@ async def _convert(
         if proc.assistant_buffer and proc.ends_response(event, index):
             if isinstance(event, TokenUsageRecord):
                 flushed = proc.flush_model(
-                    usage=usage_from_tokens(event.usage), model=event.model
+                    usage=usage_from_tokens(event.usage),
+                    model=event.model,
+                    completed=timestamp,
                 )
             else:
                 flushed = proc.flush_model(usage=lookahead_usage(index))
+            ended_response = True
             for evt in flushed:
                 yield evt
 
@@ -1249,18 +1313,17 @@ async def _convert(
         elif isinstance(
             event, (ResponseFunctionCallOutput, ResponseCustomToolCallOutput)
         ):
-            for evt in await proc.process_call_output(
-                event.call_id,
-                event.name,
-                event.output,
-                timestamp,
-                proc.item_id(event, index),
-            ):
+            for evt in await proc.process_call_output(event, timestamp, index):
                 yield evt
         elif isinstance(event, TokenUsageRecord):
             total = usage_from_tokens(event.usage)
             if total is not None:
                 proc.context_tokens = total.total_tokens
+            if not ended_response and not makes_compaction(index):
+                logger.warning(
+                    "Usage record with no response items, so its tokens are "
+                    f"not counted: {event.response_id}"
+                )
         elif isinstance(event, SubAgentActivityEvent):
             proc.process_sub_agent_activity(event, timestamp)
         elif isinstance(event, CompactedEvent):

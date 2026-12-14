@@ -489,15 +489,17 @@ def history_to_messages(
                     ChatMessageAssistant(id=message_id, content="", tool_calls=[call])
                 )
         elif item_type in _TOOL_OUTPUT_ITEM_TYPES:
-            call_id = item.get("call_id")
-            call_id = call_id if isinstance(call_id, str) else None
+            call_id, name = item.get("call_id"), item.get("name")
+            call_id = call_id if isinstance(call_id, str) and call_id else None
             result, _ = output_to_result(item.get("output"))
+            # The output's own name is for one whose call was not kept
+            function = functions.get(call_id) if call_id else None
             messages.append(
                 ChatMessageTool(
                     id=message_id,
                     content=result,
                     tool_call_id=call_id,
-                    function=functions.get(call_id) if call_id else None,
+                    function=function or (name if isinstance(name, str) else None),
                 )
             )
         elif not isinstance(raw_content, (list, str)):

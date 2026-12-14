@@ -2035,3 +2035,170 @@ def test_a_message_from_another_agent_written_as_a_line_of_its_own(
     assert _roles_and_texts(model_event) == [
         ("user", f"Agent message from /root/helper:\n{text}")
     ]
+
+
+# ── what a request held, and when its response ended ─────────────────────
+
+
+def _sequenced(
+    line: dict[str, Any], sequence: int, sampled_through: int
+) -> dict[str, Any]:
+    """Give a line the history metadata a paginated thread records."""
+    line["metadata"] = {
+        "history_sequence": sequence,
+        "sampled_through_sequence": sampled_through,
+    }
+    return line
+
+
+def test_input_that_arrives_during_a_response_is_in_the_next_request() -> None:
+    # The user typed "also this" while the first response was on its way.
+    # Codex records it before the response's items.
+    scout_events = _convert(
+        [
+            _sequenced(_user("q"), 1, 0),
+            _sequenced(_user("also this"), 2, 0),
+            _sequenced(_assistant("a"), 3, 1),
+            _usage_record(100),
+            _sequenced(_assistant("on it"), 4, 3),
+            _usage_record(120),
+        ]
+    )
+    first, second = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _roles_and_texts(first) == [("user", "q")]
+    assert _roles_and_texts(second) == [
+        ("user", "q"),
+        ("user", "also this"),
+        ("assistant", "a"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ending", "completed"),
+    [
+        pytest.param(
+            [_line("token_usage_record", {"usage": {}}, "2026-08-01T10:00:09Z")],
+            datetime(2026, 8, 1, 10, 0, 9, tzinfo=timezone.utc),
+            id="usage-record",
+        ),
+        # a thread from before usage records ends a response at its last item
+        pytest.param(
+            [], datetime(2026, 8, 1, 10, 0, 5, tzinfo=timezone.utc), id="last-item"
+        ),
+    ],
+)
+def test_a_model_event_has_the_time_its_response_ended(
+    ending: list[dict[str, Any]], completed: datetime
+) -> None:
+    reasoning = _line(
+        "response_item", {"type": "reasoning", "summary": []}, "2026-08-01T10:00:02Z"
+    )
+    answer = _assistant("a")
+    answer["timestamp"] = "2026-08-01T10:00:05Z"
+    (model_event,) = _convert([_user("q"), reasoning, answer, *ending])
+    assert isinstance(model_event, ModelEvent)
+    assert model_event.timestamp == datetime(2026, 8, 1, 10, 0, 2, tzinfo=timezone.utc)
+    assert model_event.completed == completed
+
+
+def test_a_kept_tool_output_names_its_tool_when_its_call_was_not_kept() -> None:
+    kept = {
+        "type": "custom_tool_call_output",
+        "call_id": "c1",
+        "name": "exec",
+        "output": "progress",
+    }
+    *_, model_event = _convert([_user("q"), _compacted([kept]), _assistant("a")])
+    assert isinstance(model_event, ModelEvent)
+    assert [(m.text, m.function) for m in model_event.input if m.role == "tool"] == [
+        ("progress", "exec")
+    ]
+
+
+def test_a_tool_output_without_a_call_id_has_none_before_and_after_a_compaction() -> (
+    None
+):
+    output = {"type": "function_call_output", "output": "orphan"}
+    scout_events = _convert(
+        [
+            _line("response_item", output),
+            _assistant("a1"),
+            _compacted([output]),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert [m.tool_call_id for m in before.input if m.role == "tool"] == [None]
+    assert [m.tool_call_id for m in after.input if m.role == "tool"] == [None]
+
+
+def test_a_usage_record_no_response_claims_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Codex bills a response this code read no item of. A compaction call's
+    # record has no items either, and its compacted line claims it.
+    compaction = _usage_record(60)
+    compaction["payload"]["response_id"] = "resp_compact"
+    unread = _usage_record(30)
+    unread["payload"]["response_id"] = "resp_unread"
+    with caplog.at_level("WARNING"):
+        _convert(
+            [
+                _user("q"),
+                _assistant("a"),
+                _usage_record(100),
+                compaction,
+                _compacted(
+                    [],
+                    compaction_response_id="resp_compact",
+                    latest_token_usage_record=compaction["payload"],
+                ),
+                unread,
+            ]
+        )
+    reported = [r.getMessage() for r in caplog.records if "Usage record" in r.message]
+    assert len(reported) == 1 and reported[0].endswith("resp_unread")
+
+
+def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
+    from inspect_ai.util import span
+
+    lines = [
+        _session_meta("thread-1"),
+        _user("q"),
+        _function_call("spawn_agent", '{"agent_type": "worker"}', "call_1"),
+        _call_output("call_1", '{"agent_id": "child-thread"}'),
+        _assistant("a"),
+    ]
+
+    async def child_loader(thread_id: str, max_depth: int) -> list[Event]:
+        return [
+            e
+            async for e in process_rollout_events(
+                parse_rollout_events([_user("task"), _assistant("done")])
+            )
+        ]
+
+    async def convert(inside_span: bool) -> list[tuple[str, str | None, str | None]]:
+        events = parse_rollout_events(lines)
+        if inside_span:
+            async with span("callers"):
+                converted = [
+                    e
+                    async for e in process_rollout_events(
+                        events, child_loader=child_loader
+                    )
+                ]
+        else:
+            converted = [
+                e
+                async for e in process_rollout_events(events, child_loader=child_loader)
+            ]
+        return [
+            (e.event, e.span_id, e.parent_id if isinstance(e, SpanBeginEvent) else None)
+            for e in converted
+        ]
+
+    assert asyncio.run(convert(inside_span=True)) == asyncio.run(
+        convert(inside_span=False)
+    )
