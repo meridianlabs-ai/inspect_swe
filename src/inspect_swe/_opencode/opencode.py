@@ -1,9 +1,11 @@
 import json
+import re
 import shlex
 from logging import getLogger
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, Collection, Literal, Sequence
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -14,10 +16,11 @@ from inspect_ai.agent import (
     agent_with,
     sandbox_agent_bridge,
 )
-from inspect_ai.model import ChatMessageSystem, GenerateFilter, Model
+from inspect_ai.model import GenerateFilter, Model
 from inspect_ai.scorer import score
 from inspect_ai.tool import MCPServerConfig, Skill, Tool, install_skills, read_skills
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
+from inspect_ai.util import SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
@@ -34,8 +37,19 @@ from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt
-from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
+from inspect_swe._util.messages import build_user_prompt, system_texts
+from inspect_swe._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from inspect_swe._util.session import (
+    check_reported_session_id,
+    missing_session_error,
+    owned_session_id,
+    validate_resume_session_id,
+)
 from inspect_swe._util.trace import trace
 
 from .agentbinary import ensure_opencode_setup
@@ -416,6 +430,7 @@ def opencode(
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
     debug: bool | None = None,
     session_title: str | None = "Inspect eval",
+    resume_session_id: str | None = None,
 ) -> Agent:
     """OpenCode agent.
 
@@ -469,7 +484,15 @@ def opencode(
             opencode's title generation. An empty string makes opencode use
             the first 50 characters of the prompt as the title (also without
             a model call).
+        resume_session_id: Native session ID to resume on the first headless
+            call. For OpenCode, use the `ses_` ID.
     """
+    resume_session_id = validate_resume_session_id(
+        resume_session_id,
+        headless=centaur is False,
+        normalize=_normalize_session_id,
+    )
+
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
@@ -501,9 +524,13 @@ def opencode(
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    session_key = f"opencode_session_id_{uuid4().hex}"
+    instructions_key = f"{session_key}_has_instructions"
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("opencode()", sandbox)
+        if centaur is False:
+            check_agent_launch_limits()
 
         # determine port (shared across all agent types in the sandbox)
         port = next_bridge_port(sandbox_env(sandbox))
@@ -533,6 +560,29 @@ def opencode(
             # resolve working directory (home dir if sandbox default is '/')
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
 
+            sandbox_home = await resolve_sandbox_home(
+                sbox, user, (env or {}).get("HOME")
+            )
+            storage_env = {"HOME": sandbox_home} | {
+                key: value
+                for key, value in (env or {}).items()
+                if key in ("XDG_DATA_HOME", "OPENCODE_DB")
+            }
+            opencode_config_dir = f"{sandbox_home}/.config/opencode"
+            instructions_dir = f"{opencode_config_dir}/inspect-instructions"
+
+            prompt = ""
+            session_id: str | None = None
+            if centaur is False:
+                prompt, has_assistant_response = build_user_prompt(state.messages)
+                session_id = owned_session_id(
+                    session_key, has_assistant_response, resume_session_id
+                )
+                if has_assistant_response or session_id is not None:
+                    await _require_session(
+                        sbox, session_id, storage_env, agent_cwd, user
+                    )
+
             # install opencode and its runtime dependencies in sandbox
             opencode_binary, dependency_bin_dirs = await ensure_opencode_setup(
                 sbox, version, user
@@ -540,10 +590,6 @@ def opencode(
 
             # combine static mcp configs with bridged tools' mcp servers
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
-
-            # detect sandbox home directory
-            home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
-            sandbox_home = home_result.stdout.strip() or "/root"
 
             # write opencode config to redirect provider baseURL to the bridge
             # and (optionally) configure mcp servers.
@@ -566,28 +612,37 @@ def opencode(
                 bridged_tools_specs or [],
             )
 
-            opencode_config_dir = f"{sandbox_home}/.config/opencode"
-            opencode_config_path = f"{opencode_config_dir}/opencode.json"
-            await sbox.exec(["mkdir", "-p", opencode_config_dir], user=user)
+            launch_id = uuid4().hex
+            opencode_config_path = (
+                f"{opencode_config_dir}/inspect-bridge-{launch_id}.json"
+            )
             if resolved_skills is not None:
                 await install_skills(
                     resolved_skills, sbox, user, f"{opencode_config_dir}/skills"
                 )
-            await sbox.write_file(opencode_config_path, json.dumps(opencode_config))
-
-            # build system prompt (opencode run takes a single message and has no
-            # separate --system-prompt flag, so we prepend)
-            system_messages = [
-                m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
-
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-
-            if system_messages:
-                combined_system = "\n\n".join(system_messages)
-                prompt = f"{combined_system}\n\n{prompt}"
+            instruction_file: str | None = None
+            if session_id is not None:
+                instruction_file = await _session_instructions(
+                    sbox,
+                    instructions_dir,
+                    session_id,
+                    user,
+                    required=store().get(session_key) == session_id
+                    and store().get(instructions_key, False),
+                )
+            elif centaur is False:
+                # The bridge can put OpenCode's own instructions back into state.messages.
+                system_messages = system_texts(state.messages, system_prompt)
+                if system_messages:
+                    instruction_file = f"{instructions_dir}/{launch_id}.md"
+                    await sbox.write_file(
+                        instruction_file, "\n\n".join(system_messages), user=user
+                    )
+            if instruction_file is not None:
+                opencode_config["instructions"] = [instruction_file]
+            await sbox.write_file(
+                opencode_config_path, json.dumps(opencode_config), user=user
+            )
 
             # base command
             cmd = [
@@ -611,29 +666,43 @@ def opencode(
                 # instead of a literal value.
                 cmd.append(f"--title={session_title}")
 
-            # add auto-approve flag only for non-centaur mode
-            if centaur is False:
-                cmd.append("--dangerously-skip-permissions")
-
             # setup agent env (add dependencies to PATH so opencode can find them)
             path = ":".join(
                 [*dependency_bin_dirs, "/usr/local/bin", "/usr/bin", "/bin"]
             )
-            agent_env = {
-                # belt-and-braces: set per-provider base URL env vars in addition
-                # to the config file. Different opencode provider clients honor
-                # different env conventions; the config file is authoritative
-                # but env vars don't hurt. The bridge mounts API-specific routes
-                # under /v1, so anthropic/openai callers that append "/messages"
-                # or "/chat/completions" land on the right handler.
-                "ANTHROPIC_BASE_URL": f"{bridge_url}/v1",
-                "OPENAI_BASE_URL": f"{bridge_url}/v1",
-                "ANTHROPIC_API_KEY": "sk-none",
-                "OPENAI_API_KEY": "sk-none",
-                "OPENCODE_CONFIG": opencode_config_path,
-                "PATH": path,
-                "HOME": sandbox_home,
-            } | (env or {})
+            agent_env = (
+                {
+                    # belt-and-braces: set per-provider base URL env vars in addition
+                    # to the config file. Different opencode provider clients honor
+                    # different env conventions; the config file is authoritative
+                    # but env vars don't hurt. The bridge mounts API-specific routes
+                    # under /v1, so anthropic/openai callers that append "/messages"
+                    # or "/chat/completions" land on the right handler.
+                    "ANTHROPIC_BASE_URL": f"{bridge_url}/v1",
+                    "OPENAI_BASE_URL": f"{bridge_url}/v1",
+                    "ANTHROPIC_API_KEY": "sk-none",
+                    "OPENAI_API_KEY": "sk-none",
+                    "OPENCODE_CONFIG": opencode_config_path,
+                    "PATH": path,
+                }
+                | (env or {})
+                | storage_env
+            )
+
+            if instruction_file is not None:
+                agent_env["OPENCODE_CONFIG"] = opencode_config_path
+
+            if centaur is False:
+                cmd.append("--dangerously-skip-permissions")
+                # A running OpenCode service keeps its own bridge environment.
+                help_result = await sbox.exec(
+                    [opencode_binary, "run", "--help"],
+                    cwd=agent_cwd,
+                    env=agent_env,
+                    user=user,
+                )
+                if help_result.success and "--standalone" in help_result.stdout:
+                    cmd.append("--standalone")
 
             # Compute bridged HTTP configs once at the outer scope so both the
             # centaur and non-centaur paths gate on the same set. OpenCode's
@@ -669,10 +738,8 @@ def opencode(
                 while True:
                     agent_cmd = cmd.copy()
 
-                    # continue previous conversation between attempts (or when
-                    # the inbound state already carries an assistant turn)
-                    if has_assistant_response or attempt_count > 0:
-                        agent_cmd.append("--continue")
+                    if session_id is not None:
+                        agent_cmd.extend(["--session", session_id])
 
                     # Retry-loop gate: fires ONLY when this loop is actually
                     # retrying (attempt_count > 0), so the cold-start
@@ -704,6 +771,19 @@ def opencode(
                     # sidesteps argv length limits for long prompts.
                     # exec_remote closes stdin after writing `input`, giving
                     # opencode the EOF it needs.
+                    if session_id is not None:
+                        await _require_session(
+                            sbox, session_id, storage_env, agent_cwd, user
+                        )
+                        if instruction_file is not None:
+                            current_file = await _session_instructions(
+                                sbox, instructions_dir, session_id, user, required=True
+                            )
+                            if current_file != instruction_file:
+                                raise RuntimeError(
+                                    f"Cannot resume OpenCode: instructions for {session_id} changed during setup."
+                                )
+                    check_agent_launch_limits()
                     result = await sbox.exec_remote(
                         cmd=agent_cmd,
                         options=ExecRemoteAwaitableOptions(
@@ -727,6 +807,34 @@ def opencode(
                         raise RuntimeError(
                             f"Error executing opencode agent {result.returncode}: {cli_error_msg}"
                         )
+
+                    reported_session_id = _session_id_from_output(result.stdout)
+                    check_reported_session_id(
+                        "OpenCode", session_id, reported_session_id
+                    )
+                    if session_id is None:
+                        if reported_session_id is None:
+                            raise RuntimeError(
+                                "OpenCode did not report its native session ID."
+                            )
+                        session_id = reported_session_id
+                        if instruction_file is not None:
+                            # Preserve the configured path across attachment by ID.
+                            link = await sbox.exec(
+                                [
+                                    "ln",
+                                    "-s",
+                                    Path(instruction_file).name,
+                                    f"{instructions_dir}/{session_id}",
+                                ],
+                                user=user,
+                            )
+                            if not link.success:
+                                raise RuntimeError(
+                                    f"Cannot save instructions for OpenCode session {session_id}."
+                                )
+                    store().set(session_key, session_id)
+                    store().set(instructions_key, instruction_file is not None)
 
                     attempt_count += 1
                     if attempt_count >= attempts.attempts:
@@ -754,6 +862,98 @@ def opencode(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+_SESSION_ID = re.compile(r"ses_[A-Za-z0-9]+")
+
+
+def _normalize_session_id(value: str) -> str:
+    if not _SESSION_ID.fullmatch(value):
+        raise ValueError
+    return value
+
+
+def _session_id_from_output(stdout: str) -> str | None:
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            session_id = event.get("sessionID")
+            if isinstance(session_id, str) and _SESSION_ID.fullmatch(session_id):
+                return session_id
+    return None
+
+
+# OpenCode can create a session when --session names a missing ID.
+_CHECK_SESSION = dedent("""\
+    import os
+    import sqlite3
+    import sys
+    from pathlib import Path
+
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    db = os.environ.get("OPENCODE_DB") or "opencode.db"
+    path = (data_home / "opencode" / db).absolute()
+    if db == ":memory:" or not path.is_file():
+        sys.exit(3)
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as conn:
+        v2 = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'"
+        ).fetchone()
+        query = "SELECT 1 FROM session_v2 WHERE id = ?" if v2 else (
+            "SELECT 1 FROM session WHERE id = ?"
+        )
+        if conn.execute(query, (sys.argv[1],)).fetchone() is None:
+            sys.exit(3)
+    """)
+
+
+async def _require_session(
+    sbox: SandboxEnvironment,
+    session_id: str | None,
+    storage_env: dict[str, str],
+    cwd: str,
+    user: str | None,
+) -> None:
+    if not session_id:
+        raise missing_session_error("OpenCode")
+    result = await sbox.exec(
+        ["python3", "-I", "-c", _CHECK_SESSION, session_id],
+        cwd=cwd,
+        env=storage_env,
+        user=user,
+    )
+    if result.returncode == 3:
+        raise missing_session_error("OpenCode", session_id)
+    if not result.success:
+        raise RuntimeError(
+            f"Cannot resume OpenCode: unable to check session {session_id} using "
+            f"the sandbox's python3 and sqlite3: {result.stderr.strip()}"
+        )
+
+
+async def _session_instructions(
+    sbox: SandboxEnvironment,
+    directory: str,
+    session_id: str,
+    user: str | None,
+    *,
+    required: bool,
+) -> str | None:
+    result = await sbox.exec(["readlink", f"{directory}/{session_id}"], user=user)
+    if result.success:
+        name = result.stdout.rstrip("\n")
+        if re.fullmatch(r"[a-f0-9]{32}\.md", name):
+            path = f"{directory}/{name}"
+            if (await sbox.exec(["test", "-f", path], user=user)).success:
+                return path
+    elif not required:
+        return None
+    raise RuntimeError(
+        f"Cannot resume OpenCode: instructions for {session_id} are missing."
+    )
 
 
 def resolve_mcp_servers(

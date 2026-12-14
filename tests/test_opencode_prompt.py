@@ -14,99 +14,154 @@ The agent's sandbox plumbing is faked at the module level so the test drives
 """
 
 import importlib
+import json
+import os
+import sqlite3
+import subprocess
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import anyio
 import pytest
-from inspect_ai.agent import AgentState
+from inspect_ai.agent import AgentAttempts, AgentState
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
+from inspect_ai.scorer import Score
+from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
+from inspect_ai.util import ExecResult, Store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
+from inspect_ai.util._store import init_subtask_store
 
 # the package re-exports the agent function under the module's name
 opencode_module = importlib.import_module("inspect_swe._opencode.opencode")
-sandbox_module = importlib.import_module("inspect_swe._util.sandbox")
 
 # embedded double quotes, blank lines, and no trailing newline
 PROMPT = 'Write the opposite of the word "left".\n\nAnswer with one word'
-
-
-class FakeResult:
-    success = True
-    returncode = 0
-    stdout = ""
-    stderr = ""
 
 
 class FakeSandbox:
     def __init__(self) -> None:
         self.exec_remote_calls: list[dict[str, Any]] = []
         self.written: dict[str, str] = {}
+        self.links: dict[str, str] = {}
+        self.sessions: set[str] = set()
+        self.sqlite_cwd: Path | None = None
+        self.run_help = ""
+        self.help_options: list[dict[str, Any]] = []
+        self.omit_session = False
+        self.reported_session: str | None = None
 
-    async def exec(self, cmd: list[str], **kwargs: Any) -> FakeResult:
-        result = FakeResult()
-        if cmd[:2] == ["sh", "-c"] and "HOME" in cmd[2]:
-            result.stdout = "/root\n"
-        return result
+    async def exec(self, cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        if cmd[:2] == ["bash", "-c"] and "HOME" in cmd[2]:
+            return ExecResult(True, 0, "/root\n", "")
+        if cmd[1:] == ["run", "--help"]:
+            self.help_options.append(kwargs)
+            return ExecResult(True, 0, self.run_help, "")
+        if cmd[0] == "python3":
+            if self.sqlite_cwd is not None:
+                probe = subprocess.run(
+                    cmd,
+                    cwd=self.sqlite_cwd,
+                    env=dict(os.environ) | kwargs["env"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return ExecResult(
+                    probe.returncode == 0,
+                    probe.returncode,
+                    probe.stdout,
+                    probe.stderr,
+                )
+            exists = cmd[-1] in self.sessions
+            return ExecResult(exists, 0 if exists else 3, "", "")
+        if cmd[0] == "ln":
+            self.links[cmd[-1]] = cmd[-2]
+        if cmd[0] == "readlink":
+            target = self.links.get(cmd[1])
+            return ExecResult(
+                target is not None, 0 if target is not None else 1, target or "", ""
+            )
+        if cmd[:2] == ["test", "-f"]:
+            exists = cmd[-1] in self.written
+            return ExecResult(exists, 0 if exists else 1, "", "")
+        return ExecResult(True, 0, "", "")
 
-    async def write_file(self, path: str, contents: str) -> None:
+    async def write_file(
+        self, path: str, contents: str, *, user: str | None = None
+    ) -> None:
         self.written[path] = contents
 
     async def exec_remote(
-        self, cmd: list[str], options: Any, stream: bool
-    ) -> FakeResult:
-        self.exec_remote_calls.append({"cmd": cmd, "options": options})
-        return FakeResult()
+        self, cmd: list[str], options: ExecRemoteAwaitableOptions, stream: bool
+    ) -> ExecResult[str]:
+        assert options.env is not None
+        config = json.loads(self.written[options.env["OPENCODE_CONFIG"]])
+        self.exec_remote_calls.append(
+            {"cmd": cmd, "options": options, "config": config}
+        )
+        session_id = (
+            cmd[cmd.index("--session") + 1]
+            if "--session" in cmd
+            else f"ses_fake{len(self.exec_remote_calls)}"
+        )
+        self.sessions.add(session_id)
+        stdout = "OpenCode startup\n{}\n"
+        if not self.omit_session:
+            stdout += json.dumps(
+                {"type": "step_start", "sessionID": self.reported_session or session_id}
+            )
+        return ExecResult(True, 0, stdout, "")
+
+    def config_path(self, index: int) -> str:
+        options = self.exec_remote_calls[index]["options"]
+        return str(options.env["OPENCODE_CONFIG"])
+
+    def config(self, index: int) -> dict[str, Any]:
+        value: dict[str, Any] = self.exec_remote_calls[index]["config"]
+        return value
 
 
 class FakeBridge:
-    port = 3001
     mcp_server_configs: list[Any] = []
 
-    def __init__(self, state: AgentState) -> None:
+    def __init__(self, state: AgentState, port: int) -> None:
         self.state = state
+        self.port = port
 
 
-class FakeStore:
-    def __init__(self) -> None:
-        self.values: dict[str, Any] = {}
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.values.get(key, default)
-
-    def set(self, key: str, value: Any) -> None:
-        self.values[key] = value
-
-
-def run_opencode(
-    monkeypatch: pytest.MonkeyPatch, messages: list[Any], **kwargs: Any
-) -> FakeSandbox:
+@pytest.fixture
+def opencode_sandbox(monkeypatch: pytest.MonkeyPatch) -> FakeSandbox:
     sbox = FakeSandbox()
-    store = FakeStore()
+    init_subtask_store(Store())
 
     @asynccontextmanager
-    async def fake_bridge(state: AgentState, **_: Any) -> AsyncIterator[FakeBridge]:
-        yield FakeBridge(state)
+    async def fake_bridge(
+        state: AgentState, *, port: int, **_: Any
+    ) -> AsyncIterator[FakeBridge]:
+        yield FakeBridge(state, port)
 
     async def fake_cwd(*_: Any) -> str:
         return "/root"
 
     async def fake_setup(*_: Any) -> tuple[str, list[str]]:
-        return "/opt/opencode/opencode", []
+        return "/opt/opencode/opencode", ["/opt/node/bin"]
 
     monkeypatch.setattr(opencode_module, "sandbox_env", lambda *_: sbox)
     monkeypatch.setattr(opencode_module, "sandbox_agent_bridge", fake_bridge)
     monkeypatch.setattr(opencode_module, "resolve_agent_cwd", fake_cwd)
     monkeypatch.setattr(opencode_module, "ensure_opencode_setup", fake_setup)
-    monkeypatch.setattr(sandbox_module, "store", lambda: store)
+    return sbox
 
+
+def run_opencode(sbox: FakeSandbox, messages: list[Any], **kwargs: Any) -> FakeSandbox:
     agent = opencode_module.opencode(**kwargs)
     anyio.run(agent, AgentState(messages=messages))
     return sbox
 
 
-def test_prompt_is_delivered_on_stdin_not_argv(monkeypatch: pytest.MonkeyPatch) -> None:
-    sbox = run_opencode(monkeypatch, [ChatMessageUser(content=PROMPT)])
+def test_prompt_is_delivered_on_stdin_not_argv(opencode_sandbox: FakeSandbox) -> None:
+    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)])
 
     (call,) = sbox.exec_remote_calls
     options = call["options"]
@@ -119,21 +174,134 @@ def test_prompt_is_delivered_on_stdin_not_argv(monkeypatch: pytest.MonkeyPatch) 
     assert PROMPT not in call["cmd"]
     assert not any(PROMPT in arg for arg in call["cmd"])
     # nothing is staged on disk apart from opencode's config
-    assert list(sbox.written) == ["/root/.config/opencode/opencode.json"]
+    assert list(sbox.written) == [sbox.config_path(0)]
 
 
-def test_system_prompt_is_prepended_within_stdin(
-    monkeypatch: pytest.MonkeyPatch,
+def test_headless_launch_uses_private_server_when_supported(
+    opencode_sandbox: FakeSandbox,
 ) -> None:
-    sbox = run_opencode(
-        monkeypatch,
-        [ChatMessageSystem(content="Be terse."), ChatMessageUser(content=PROMPT)],
-        system_prompt="Answer in English.",
+    sbox = opencode_sandbox
+    messages = [ChatMessageUser(content=PROMPT)]
+    run_opencode(sbox, messages)
+    sbox.run_help = "  --standalone    Run with a private server"
+    run_opencode(sbox, messages, user="worker", env={"HOME": "/home/worker"})
+    assert "--standalone" not in sbox.exec_remote_calls[0]["cmd"]
+    assert "--standalone" in sbox.exec_remote_calls[1]["cmd"]
+    probe = sbox.help_options[1]
+    launch = sbox.exec_remote_calls[1]["options"]
+    assert (probe["cwd"], probe["env"], probe["user"]) == (
+        launch.cwd,
+        launch.env,
+        launch.user,
     )
+    assert probe["env"]["PATH"].startswith("/opt/node/bin:")
 
-    (call,) = sbox.exec_remote_calls
-    assert call["options"].input == f"Be terse.\n\nAnswer in English.\n\n{PROMPT}"
-    assert "--continue" not in call["cmd"]
+
+def test_instructions_are_reused_across_owned_and_explicit_resumes(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    agent = opencode_module.opencode(system_prompt="Answer in English.")
+    first = AgentState(
+        messages=[
+            ChatMessageSystem(content="Be terse."),
+            ChatMessageUser(content=PROMPT),
+        ]
+    )
+    anyio.run(agent, first)
+    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content="Start B.")])
+    assert sbox.sessions == {"ses_fake1", "ses_fake2"}
+    (path,) = sbox.config(0)["instructions"]
+    assert sbox.written[path] == "Be terse.\n\nAnswer in English."
+    assert sbox.exec_remote_calls[0]["options"].input == PROMPT
+
+    first.messages = [
+        ChatMessageSystem(content="Native instructions reflected by the bridge."),
+        ChatMessageUser(content=PROMPT),
+        ChatMessageAssistant(content="ok"),
+        ChatMessageUser(content="New assignment"),
+    ]
+    anyio.run(agent, first)
+    run_opencode(
+        sbox,
+        [ChatMessageUser(content="Attach to A")],
+        resume_session_id="ses_fake1",
+    )
+    for index, assignment in [(2, "New assignment"), (3, "Attach to A")]:
+        assert sbox.config(index)["instructions"] == [path]
+        assert sbox.exec_remote_calls[index]["cmd"][-2:] == ["--session", "ses_fake1"]
+        assert sbox.exec_remote_calls[index]["options"].input == assignment
+    assert [p for p in sbox.written if Path(p).suffix == ".md"] == [path]
+
+
+@pytest.mark.parametrize("instructions", [None, "Original rules."])
+def test_headless_session_config_carries_saved_instructions(
+    opencode_sandbox: FakeSandbox,
+    instructions: str | None,
+) -> None:
+    sbox = opencode_sandbox
+    custom_config = "/workspace/opencode.json"
+    sbox.written[custom_config] = "{}"
+    sbox = run_opencode(
+        sbox,
+        [ChatMessageUser(content=PROMPT)],
+        system_prompt=instructions,
+        env={"OPENCODE_CONFIG": custom_config},
+    )
+    if instructions is None:
+        assert sbox.config_path(0) == custom_config
+    else:
+        (instructions_file,) = sbox.config(0)["instructions"]
+        assert sbox.written[instructions_file] == instructions
+        run_opencode(
+            sbox,
+            [ChatMessageUser(content="Continue.")],
+            resume_session_id="ses_fake1",
+            env={"OPENCODE_CONFIG": custom_config},
+        )
+        assert sbox.config(1)["instructions"] == [instructions_file]
+    assert sbox.written[custom_config] == "{}"
+
+
+@pytest.mark.parametrize("removed", ["link", "file"])
+def test_owned_resume_requires_original_instruction_carrier(
+    opencode_sandbox: FakeSandbox, removed: str
+) -> None:
+    sbox = opencode_sandbox
+    agent = opencode_module.opencode(system_prompt="Original rules")
+    first = ChatMessageUser(content=PROMPT)
+    anyio.run(agent, AgentState(messages=[first]))
+    (link,) = sbox.links
+    if removed == "link":
+        del sbox.links[link]
+    else:
+        del sbox.written[str(Path(link).with_name(sbox.links[link]))]
+    with pytest.raises(
+        RuntimeError, match="Cannot resume OpenCode:.*instruction.*missing"
+    ):
+        anyio.run(
+            agent,
+            AgentState(messages=[first, ChatMessageAssistant(content="Done"), first]),
+        )
+    assert len(sbox.exec_remote_calls) == 1
+
+
+@pytest.mark.parametrize("omitted", [False, True], ids=["mismatch", "omitted"])
+def test_resume_checks_reported_id(
+    opencode_sandbox: FakeSandbox, omitted: bool
+) -> None:
+    sbox = opencode_sandbox
+    sbox.sessions.add("ses_existing")
+    sbox.omit_session = omitted
+    sbox.reported_session = "ses_other"
+    messages = [ChatMessageUser(content=PROMPT)]
+    if omitted:
+        run_opencode(sbox, messages, resume_session_id="ses_existing")
+        assert "instructions" not in sbox.config(0)
+    else:
+        with pytest.raises(
+            RuntimeError, match="expected session ses_existing, reported ses_other"
+        ):
+            run_opencode(sbox, messages, resume_session_id="ses_existing")
 
 
 def _title_args(cmd: list[str]) -> list[str]:
@@ -141,67 +309,70 @@ def _title_args(cmd: list[str]) -> list[str]:
 
 
 def test_default_session_title_skips_title_generation(
-    monkeypatch: pytest.MonkeyPatch,
+    opencode_sandbox: FakeSandbox,
 ) -> None:
     # By default a fixed title is passed as a single `--title=<value>`
     # argument, which makes opencode's session title non-default and skips
     # its automatic title-generation model call.
-    sbox = run_opencode(monkeypatch, [ChatMessageUser(content=PROMPT)])
+    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)])
 
     (call,) = sbox.exec_remote_calls
     assert _title_args(call["cmd"]) == ["--title=Inspect eval"]
 
 
 def test_session_title_none_restores_title_generation(
-    monkeypatch: pytest.MonkeyPatch,
+    opencode_sandbox: FakeSandbox,
 ) -> None:
     # `None` opts back in to opencode's normal title generation: no `--title`
     # argument of any form is emitted.
     sbox = run_opencode(
-        monkeypatch, [ChatMessageUser(content=PROMPT)], session_title=None
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], session_title=None
     )
 
     (call,) = sbox.exec_remote_calls
     assert _title_args(call["cmd"]) == []
 
 
-def test_session_title_is_passed_through(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_session_title_is_passed_through(opencode_sandbox: FakeSandbox) -> None:
     sbox = run_opencode(
-        monkeypatch, [ChatMessageUser(content=PROMPT)], session_title="my run"
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], session_title="my run"
     )
 
     (call,) = sbox.exec_remote_calls
     assert _title_args(call["cmd"]) == ["--title=my run"]
 
 
-def test_session_title_is_passed_on_continuation_turns(
-    monkeypatch: pytest.MonkeyPatch,
+def test_title_and_stdin_are_preserved_on_continuation_turns(
+    opencode_sandbox: FakeSandbox,
 ) -> None:
-    # `--title` coexists with `--continue`; opencode ignores it when resuming.
+    opencode_sandbox.sessions.add("ses_existing")
     sbox = run_opencode(
-        monkeypatch,
+        opencode_sandbox,
         [
             ChatMessageUser(content="first"),
             ChatMessageAssistant(content="ok"),
             ChatMessageUser(content=PROMPT),
         ],
         session_title="my run",
+        resume_session_id="ses_existing",
     )
 
     (call,) = sbox.exec_remote_calls
     cmd = call["cmd"]
-    assert "--continue" in cmd
+    assert cmd[-2:] == ["--session", "ses_existing"]
     assert _title_args(cmd) == ["--title=my run"]
+    assert call["options"].input == PROMPT
+    assert PROMPT not in cmd
 
 
 def test_dash_prefixed_session_title_is_not_parsed_as_a_flag(
-    monkeypatch: pytest.MonkeyPatch,
+    opencode_sandbox: FakeSandbox,
 ) -> None:
     # `["--title", "-draft"]` as two argv entries would make opencode's yargs
     # parser treat "-draft" as an unknown option rather than a literal title.
     # A single `--title=-draft` argument is unambiguous.
     sbox = run_opencode(
-        monkeypatch, [ChatMessageUser(content=PROMPT)], session_title="-draft"
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], session_title="-draft"
     )
 
     (call,) = sbox.exec_remote_calls
@@ -212,14 +383,14 @@ def test_dash_prefixed_session_title_is_not_parsed_as_a_flag(
 
 
 def test_continue_prefixed_session_title_does_not_trigger_continuation(
-    monkeypatch: pytest.MonkeyPatch,
+    opencode_sandbox: FakeSandbox,
 ) -> None:
     # `["--title", "--continue"]` as two argv entries would let opencode's
     # parser read "--continue" as its own flag (leaving the title empty) and
     # make a fresh run resume an unrelated prior session. Encoding the title
     # as one `--title=<value>` argument keeps it a literal value.
     sbox = run_opencode(
-        monkeypatch, [ChatMessageUser(content=PROMPT)], session_title="--continue"
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], session_title="--continue"
     )
 
     (call,) = sbox.exec_remote_calls
@@ -230,6 +401,7 @@ def test_continue_prefixed_session_title_does_not_trigger_continuation(
 
 def test_session_title_applies_in_centaur_mode(
     monkeypatch: pytest.MonkeyPatch,
+    opencode_sandbox: FakeSandbox,
 ) -> None:
     # Centaur mode aliases the same opencode command for the human operator;
     # the title travels with it so the option means the same thing everywhere.
@@ -241,7 +413,9 @@ def test_session_title_applies_in_centaur_mode(
         captured["bashrc"] = bashrc
 
     monkeypatch.setattr(opencode_module, "run_centaur", fake_run_centaur)
-    sbox = run_opencode(monkeypatch, [ChatMessageUser(content=PROMPT)], centaur=True)
+    sbox = run_opencode(
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], centaur=True
+    )
 
     assert sbox.exec_remote_calls == []
     assert "alias opencode=" in captured["bashrc"]
@@ -249,17 +423,177 @@ def test_session_title_applies_in_centaur_mode(
     assert "--dangerously-skip-permissions" not in captured["bashrc"]
 
 
-def test_continuation_turn_uses_stdin_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    sbox = run_opencode(
-        monkeypatch,
-        [
+@pytest.mark.parametrize("deleted", [False, True], ids=["no-id", "deleted"])
+def test_missing_owned_session_fails_before_launch(
+    opencode_sandbox: FakeSandbox, deleted: bool
+) -> None:
+    sbox = opencode_sandbox
+    agent = opencode_module.opencode()
+    if deleted:
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content="first")]))
+        sbox.sessions.clear()
+        sbox.exec_remote_calls.clear()
+    state = AgentState(
+        messages=[
             ChatMessageUser(content="first"),
             ChatMessageAssistant(content="ok"),
             ChatMessageUser(content=PROMPT),
         ],
     )
+    error = "session ses_fake1 is missing" if deleted else "no owned session ID"
+    with pytest.raises(RuntimeError, match=error):
+        anyio.run(agent, state)
+    assert sbox.exec_remote_calls == []
 
-    (call,) = sbox.exec_remote_calls
-    assert "--continue" in call["cmd"]
-    assert call["options"].input == PROMPT
-    assert PROMPT not in call["cmd"]
+
+def test_retry_resumes_the_first_attempt(
+    monkeypatch: pytest.MonkeyPatch, opencode_sandbox: FakeSandbox
+) -> None:
+    async def incorrect(_: AgentState) -> list[Score]:
+        return [Score(value=0)]
+
+    monkeypatch.setattr(opencode_module, "score", incorrect)
+    sbox = run_opencode(
+        opencode_sandbox,
+        [ChatMessageUser(content=PROMPT)],
+        attempts=AgentAttempts(2, incorrect_message="Try again."),
+        system_prompt="Be terse.",
+    )
+    first, second = sbox.exec_remote_calls
+    assert "--session" not in first["cmd"]
+    assert second["cmd"][-2:] == ["--session", "ses_fake1"]
+    assert second["options"].input == "Try again."
+    assert sbox.config(0)["instructions"] == sbox.config(1)["instructions"]
+
+
+@pytest.mark.parametrize("removed", ["journal", "carrier"])
+@pytest.mark.parametrize("stage", ["setup", "retry-readiness"])
+def test_resume_rechecks_state_immediately_before_launch(
+    opencode_sandbox: FakeSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    removed: str,
+    stage: str,
+) -> None:
+    sbox = opencode_sandbox
+    first = ChatMessageUser(content=PROMPT)
+    initial = AgentState(messages=[first])
+
+    def remove_state() -> None:
+        if removed == "journal":
+            sbox.sessions.clear()
+        else:
+            sbox.links.clear()
+
+    if stage == "setup":
+        agent = opencode_module.opencode(system_prompt="Keep these rules.")
+        anyio.run(agent, initial)
+        exec_original = sbox.exec
+
+        async def exec_during_setup(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+            if cmd[1:] == ["run", "--help"]:
+                remove_state()
+            return await exec_original(cmd, **kwargs)
+
+        monkeypatch.setattr(sbox, "exec", exec_during_setup)
+        state = AgentState(
+            messages=[first, ChatMessageAssistant(content="Done"), first]
+        )
+    else:
+
+        async def incorrect(_: AgentState) -> list[Score]:
+            return [Score(value=0)]
+
+        async def wait_for_mcp(*args: Any, **kwargs: Any) -> None:
+            if sbox.exec_remote_calls:
+                remove_state()
+
+        monkeypatch.setattr(opencode_module, "score", incorrect)
+        monkeypatch.setattr(opencode_module, "wait_for_mcp_endpoints", wait_for_mcp)
+        monkeypatch.setattr(
+            FakeBridge,
+            "mcp_server_configs",
+            [
+                MCPServerConfigHTTP(
+                    type="http", name="tools", url="http://localhost:12345"
+                )
+            ],
+        )
+        agent = opencode_module.opencode(
+            system_prompt="Keep these rules.",
+            attempts=AgentAttempts(2, incorrect_message="Try again."),
+        )
+        state = initial
+
+    with pytest.raises(RuntimeError, match="Cannot resume OpenCode:.*missing"):
+        anyio.run(agent, state)
+    assert len(sbox.exec_remote_calls) == 1
+
+
+@pytest.mark.parametrize("table", ["session", "session_v2"])
+def test_explicit_session_checks_the_configured_sqlite_store(
+    tmp_path: Path, opencode_sandbox: FakeSandbox, table: str
+) -> None:
+    sbox = opencode_sandbox
+    sbox.sqlite_cwd = tmp_path
+    data = tmp_path / "custom data"
+    database = data / "opencode" / "current #1.db"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as conn:
+        conn.execute(f"CREATE TABLE {table} (id TEXT PRIMARY KEY)")
+        conn.execute(f"INSERT INTO {table} VALUES (?)", ("ses_existing",))
+        if table == "session_v2":
+            conn.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO session VALUES (?)", ("ses_deleted",))
+
+    env = {"HOME": "", "XDG_DATA_HOME": str(data), "OPENCODE_DB": database.name}
+    messages = [ChatMessageUser(content=PROMPT)]
+    run_opencode(sbox, messages, resume_session_id="ses_existing", env=env)
+    assert sbox.exec_remote_calls[0]["options"].env["HOME"] == "/root"
+    with pytest.raises(RuntimeError, match="session ses_deleted is missing"):
+        run_opencode(sbox, messages, resume_session_id="ses_deleted", env=env)
+    missing_db = database.with_name("absent.db")
+    with pytest.raises(RuntimeError, match="session ses_existing is missing"):
+        run_opencode(
+            sbox,
+            messages,
+            resume_session_id="ses_existing",
+            env=env | {"OPENCODE_DB": missing_db.name},
+        )
+    assert len(sbox.exec_remote_calls) == 1
+    assert not missing_db.exists()
+
+
+async def test_overlapping_launches_keep_their_own_bridge_configs(
+    monkeypatch: pytest.MonkeyPatch, opencode_sandbox: FakeSandbox
+) -> None:
+    sbox = opencode_sandbox
+    first_ready = anyio.Event()
+    second_ready = anyio.Event()
+    exec_remote = sbox.exec_remote
+
+    async def overlap(
+        cmd: list[str], options: ExecRemoteAwaitableOptions, stream: bool
+    ) -> ExecResult[str]:
+        if options.input == "A":
+            first_ready.set()
+            await second_ready.wait()
+        else:
+            await first_ready.wait()
+            second_ready.set()
+        return await exec_remote(cmd, options, stream)
+
+    monkeypatch.setattr(sbox, "exec_remote", overlap)
+    async with anyio.create_task_group() as group:
+        for worker in ("A", "B"):
+            group.start_soon(
+                opencode_module.opencode(),
+                AgentState(messages=[ChatMessageUser(content=worker)]),
+            )
+
+    assert sbox.config_path(0) != sbox.config_path(1)
+    for index, call in enumerate(sbox.exec_remote_calls):
+        options = call["options"]
+        assert (
+            sbox.config(index)["provider"]["anthropic"]["options"]["baseURL"]
+            == (options.env["ANTHROPIC_BASE_URL"])
+        )

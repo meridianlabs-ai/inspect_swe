@@ -27,9 +27,10 @@ The following options are supported for customizing the behavior of the agent:
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
-| `env` | Environment variables to set for {{< meta agent_name >}}. |
+| `env` | Environment variables to set for {{< meta agent_name >}}. Inspect's generated `OPENCODE_CONFIG` takes precedence when a headless run uses Inspect session instructions. Other runs honor the caller's `OPENCODE_CONFIG`. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
 | `session_title` | Fixed title for the {{< meta agent_name >}} session (default `"Inspect eval"`). A fixed title makes {{< meta agent_name >}} skip its automatic title-generation model call; pass `None` to restore it. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -50,6 +51,12 @@ For example, here we specify a custom system prompt:
 By default, OpenCode 2.x gives MCP tools to the model only through Code Mode. The model writes code for an `execute` tool, and that code calls the MCP tools. The bridge runs a bridged tool only for a call that the model proposed. In Code Mode, the model proposes only the `execute` call, so the bridge would deny every bridged tool call.
 
 For this reason, `opencode()` sets `"codemode": false` on each bridged server whose `BridgedToolsSpec` keeps `require_proposal=True`. The model then calls those tools directly. A `BridgedToolsSpec` with `require_proposal=False`, and each server in `mcp_servers`, keep the OpenCode default.
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `opencode()` agent to resume its native session. When starting a new headless session, Inspect saves the system messages and `system_prompt` in a file associated with that session. Each resumed call sends the new user turn. Inspect refuses to resume an owned session if it recorded saved instructions and the link or file is missing.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the saved `ses_` ID. Keep the original OpenCode database and `~/.config/opencode/inspect-instructions` directory. The sandbox needs `python3` with `sqlite3` to check the database. Set `env["OPENCODE_DB"]` for a non-default database filename. The agent raises before launch if it cannot find the session.
 
 ## Installation
 
