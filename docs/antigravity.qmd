@@ -27,6 +27,7 @@ The following options are supported for customizing the behavior of the agent:
 | `version` | Version of the `google-antigravity` SDK to provision when not already present in the image. |
 | `endpoint_model` | Model name the SDK client presents to the bridge endpoint. |
 | `debug` | Trace the full runner output. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,4 +45,6 @@ If the `google-antigravity` SDK is already importable in the sandbox image (reco
 
 ## Conversation Resumption
 
-On re-invocation (handoff back, operator follow-up) the agent resumes the SDK conversation recorded from the previous run. If the transcript already contains assistant turns but no saved conversation exists for the sample, the agent raises rather than silently dropping prior context.
+On re-invocation (handoff back, operator follow-up), the agent resumes its own SDK conversation with the original system instructions and sends the new user turn. Each conversation has a separate database and tool-output directory, including when agent instances share a sandbox.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the database filename stem under `~/.antigravity-state/session/` and the original sandbox and user. The database and its saved system instructions must be present. The agent raises before launch if it cannot find the session.

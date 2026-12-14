@@ -2,26 +2,363 @@
 
 from __future__ import annotations
 
+import importlib
 import json
-from pathlib import Path
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TypedDict, cast
 from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
+from inspect_ai.agent import AgentState
+from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP, MCPServerConfigStdio
-from inspect_ai.util import SandboxEnvironment
+from inspect_ai.util import ExecResult, SandboxEnvironment, Store
+from inspect_ai.util._store import init_subtask_store
+from inspect_swe import antigravity
 from inspect_swe._antigravity import agentbinary
 from inspect_swe._antigravity.antigravity import (
     _SANDBOX_DUMMY_API_KEY,
+    RunnerPayload,
     _mcp_server_entries,
     _reported_conversation_id,
     _reported_view_file_arg_drift,
+    _runner_result_line,
     sdk_execution_spec,
 )
 from inspect_swe._antigravity.sdk_runner import _confine_to_dir, load_payload
 from pydantic import ValidationError
+
+
+class AntigravitySandbox:
+    def __init__(self) -> None:
+        self.files: dict[str, str | bytes] = {}
+        self.launches: list[tuple[RunnerPayload, str]] = []
+        self.report_session_id = True
+        self.override_session_id: str | None = None
+        self.private_user: str | None = None
+        self.lookup_error = False
+
+    async def exec(
+        self, cmd: list[str], *, user: str | None, cwd: str | None = None
+    ) -> ExecResult[str]:
+        if cmd == ["bash", "-c", 'echo "$HOME"']:
+            return ExecResult(True, 0, "/home/model\n", "")
+        if cmd[:2] == ["test", "-f"]:
+            present = cmd[2] in self.files
+            return ExecResult(present, int(not present), "", "")
+        if cmd[:2] == ["sh", "-c"] and "find_session_files" in cmd[2]:
+            if self.lookup_error:
+                return ExecResult(False, 1, "", "Permission denied")
+            paths = [
+                p
+                for p in self.files
+                if p.startswith(f"{cmd[4]}/") and PurePosixPath(p).name == cmd[-2]
+            ]
+            return ExecResult(True, 0, "\n".join(paths), "")
+        return ExecResult(True, 0, "", "")
+
+    async def read_file(self, file: str, *, user: str | None = None) -> str:
+        assert user == self.private_user
+        if file not in self.files:
+            raise FileNotFoundError(file)
+        value = self.files[file]
+        assert isinstance(value, str)
+        return value
+
+    async def write_file(
+        self, file: str, contents: str | bytes, *, user: str | None = None
+    ) -> None:
+        assert user == self.private_user
+        self.files[file] = contents
+
+    async def exec_remote(
+        self, *, cmd: list[str], options: object, stream: bool
+    ) -> ExecResult[str]:
+        payload = cast(RunnerPayload, json.loads(self.files[cmd[-1]]))
+        session_id = payload["conversation_id"] or uuid4().hex
+        self.launches.append((payload, session_id))
+        self.files[f"{payload['save_dir']}/{session_id}.db"] = "SDK session"
+        reported_id = (
+            (self.override_session_id or session_id) if self.report_session_id else None
+        )
+        return ExecResult(True, 0, json.dumps({"conversation_id": reported_id}), "")
+
+
+@pytest.fixture
+def antigravity_sandbox(monkeypatch: pytest.MonkeyPatch) -> AntigravitySandbox:
+    init_subtask_store(Store())
+    stub = AntigravitySandbox()
+    adapter = importlib.import_module("inspect_swe._antigravity.antigravity")
+
+    @asynccontextmanager
+    async def bridge(
+        state: AgentState, *, port: int, **kwargs: object
+    ) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(state=state, port=port, mcp_server_configs=[])
+
+    monkeypatch.setattr(adapter, "sandbox_env", lambda _: stub)
+    monkeypatch.setattr(adapter, "sandbox_agent_bridge", bridge)
+    monkeypatch.setattr(
+        adapter, "ensure_antigravity_sdk", AsyncMock(return_value="/bin/python")
+    )
+    return stub
+
+
+def _first_turn(task: str, instructions: str | None = "Caller rules") -> AgentState:
+    state = AgentState(messages=[ChatMessageUser(content=task)])
+    if instructions is not None:
+        state.messages.insert(0, ChatMessageSystem(content=instructions))
+    return state
+
+
+def _followup_turn(task: str) -> AgentState:
+    return AgentState(
+        messages=[
+            ChatMessageSystem(content="Instructions observed by the bridge"),
+            ChatMessageUser(content="Earlier assignment"),
+            ChatMessageAssistant(content="Earlier answer"),
+            ChatMessageUser(content=task),
+        ]
+    )
+
+
+async def test_workers_resume_their_own_conversations(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    alice = antigravity(cwd="/workspace")
+    ben = antigravity(cwd="/workspace")
+    await alice(_first_turn("A1"))
+    await ben(_first_turn("B1"))
+    await alice(_followup_turn("A2"))
+    await ben(_followup_turn("B2"))
+    await alice(_followup_turn("A3"))
+
+    [(a1, alice_id), (b1, ben_id), (a2, _), (b2, _), (a3, _)] = (
+        antigravity_sandbox.launches
+    )
+    assert a1["conversation_id"] is b1["conversation_id"] is None
+    assert alice_id != ben_id
+    for key in ("save_dir", "app_data_dir"):
+        assert a1[key] == a2[key] == a3[key]
+        assert b1[key] == b2[key] != a1[key]
+    assert (a2["conversation_id"], b2["conversation_id"], a3["conversation_id"]) == (
+        alice_id,
+        ben_id,
+        alice_id,
+    )
+    assert [payload["prompt"] for payload, _ in antigravity_sandbox.launches] == [
+        "A1",
+        "B1",
+        "A2",
+        "B2",
+        "A3",
+    ]
+
+
+async def test_antigravity_refuses_database_removed_during_setup(
+    antigravity_sandbox: AntigravitySandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("First"))
+    (database,) = [path for path in antigravity_sandbox.files if path.endswith(".db")]
+    write_file = antigravity_sandbox.write_file
+
+    async def write_and_remove(
+        file: str, contents: str | bytes, *, user: str | None = None
+    ) -> None:
+        await write_file(file, contents, user=user)
+        if file.endswith("/request.json"):
+            antigravity_sandbox.files.pop(database, None)
+
+    monkeypatch.setattr(antigravity_sandbox, "write_file", write_and_remove)
+    with pytest.raises(
+        RuntimeError, match="Cannot resume Antigravity: session .* is missing"
+    ):
+        await agent(_followup_turn("Second"))
+    assert len(antigravity_sandbox.launches) == 1
+
+
+async def test_private_state_io_uses_sandbox_user(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    antigravity_sandbox.private_user = "worker"
+    agent = antigravity(cwd="/workspace", user="worker")
+    await agent(_first_turn("First"))
+    await agent(_followup_turn("Next"))
+    [(_, first_id), (continued, _)] = antigravity_sandbox.launches
+    assert continued["conversation_id"] == first_id
+    assert continued["system_instructions"] == "Caller rules"
+
+
+async def test_session_lookup_surfaces_inspection_error(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    antigravity_sandbox.lookup_error = True
+    agent = antigravity(cwd="/workspace", resume_session_id=str(uuid4()))
+    with pytest.raises(
+        RuntimeError, match="failed to inspect sessions.*Permission denied"
+    ):
+        await agent(_first_turn("Resume"))
+    assert not antigravity_sandbox.launches
+
+
+@pytest.mark.parametrize("omitted", [False, True], ids=["mismatch", "omitted"])
+async def test_antigravity_checks_reported_conversation_id(
+    antigravity_sandbox: AntigravitySandbox, omitted: bool
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("First"))
+    ((_, owned),) = antigravity_sandbox.launches
+    other = uuid4().hex
+    antigravity_sandbox.override_session_id = other
+    antigravity_sandbox.report_session_id = not omitted
+    error = (
+        f"did not report the resumed conversation {owned}"
+        if omitted
+        else f"expected session {owned}, reported {other}"
+    )
+    with pytest.raises(RuntimeError, match=error):
+        await agent(_followup_turn("Second"))
+
+
+async def test_fresh_input_starts_a_new_conversation(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("First task", "First instructions"))
+    await agent(_first_turn("Independent task", "Independent instructions"))
+
+    [(first, first_id), (second, second_id)] = antigravity_sandbox.launches
+    assert second["conversation_id"] is None
+    assert second_id != first_id
+    assert second["save_dir"] != first["save_dir"]
+    assert second["system_instructions"] == "Independent instructions"
+
+
+async def test_fresh_call_without_id_clears_previous_conversation(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("First task"))
+    antigravity_sandbox.report_session_id = False
+    await agent(_first_turn("Independent task"))
+    antigravity_sandbox.report_session_id = True
+
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        await agent(_followup_turn("Follow-up to the independent task"))
+    assert len(antigravity_sandbox.launches) == 2
+
+
+async def test_refuses_followup_with_only_another_workers_conversation(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("Ben's task"))
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        await antigravity(cwd="/workspace")(_followup_turn("Alice's task"))
+    assert len(antigravity_sandbox.launches) == 1
+
+
+@pytest.mark.parametrize("invalid", ["database", "instructions", "ambiguous"])
+async def test_refuses_invalid_owned_conversation_state_before_launch(
+    antigravity_sandbox: AntigravitySandbox, invalid: str
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("First task"))
+    [(first, session_id)] = antigravity_sandbox.launches
+    save_dir = PurePosixPath(first["save_dir"])
+    if invalid == "database":
+        del antigravity_sandbox.files[f"{save_dir}/{session_id}.db"]
+        error = f"session {session_id} is missing"
+    elif invalid == "instructions":
+        del antigravity_sandbox.files[f"{save_dir.parent}/system-instructions.txt"]
+        error = "original system instructions .* are missing"
+    else:
+        duplicate = (
+            save_dir.parent.with_name("duplicate") / save_dir.name / f"{session_id}.db"
+        )
+        antigravity_sandbox.files[str(duplicate)] = "SDK session"
+        error = "ambiguous"
+
+    with pytest.raises(RuntimeError, match=error):
+        await agent(_followup_turn("Second task"))
+    assert len(antigravity_sandbox.launches) == 1
+
+
+@pytest.mark.parametrize(
+    ("system", "appended", "expected"),
+    [
+        (
+            "First\r\nstanding rules",
+            "Appended rules",
+            "First\r\nstanding rules\n\nAppended rules",
+        ),
+        (None, None, ""),
+    ],
+    ids=["caller-and-appended", "empty"],
+)
+async def test_resumes_with_original_system_instructions(
+    antigravity_sandbox: AntigravitySandbox,
+    system: str | None,
+    appended: str | None,
+    expected: str,
+) -> None:
+    agent = antigravity(cwd="/workspace", system_prompt=appended)
+    await agent(_first_turn("First task", system))
+    await agent(_followup_turn("Second task"))
+    [(first, _), (resume, _)] = antigravity_sandbox.launches
+    assert first["system_instructions"] == resume["system_instructions"] == expected
+    assert resume["prompt"] == "Second task"
+
+
+async def test_explicit_resume_uses_original_state(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("First task"))
+    [(first, session_id)] = antigravity_sandbox.launches
+    attached = antigravity(cwd="/workspace", resume_session_id=str(UUID(session_id)))
+    await attached(_first_turn("New task", "Different instructions"))
+    await attached(_followup_turn("Next task"))
+
+    for resumed, _ in antigravity_sandbox.launches[1:]:
+        assert resumed["conversation_id"] == session_id
+        assert resumed["system_instructions"] == first["system_instructions"]
+        assert resumed["save_dir"] == first["save_dir"]
+        assert resumed["app_data_dir"] == first["app_data_dir"]
+    assert [p["prompt"] for p, _ in antigravity_sandbox.launches] == [
+        "First task",
+        "New task",
+        "Next task",
+    ]
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["missing", "ambiguous"])
+async def test_refuses_invalid_explicit_session_location(
+    antigravity_sandbox: AntigravitySandbox, duplicate: bool
+) -> None:
+    session_id = uuid4().hex
+    if duplicate:
+        for directory in ("first", "second"):
+            db = f"/home/model/.antigravity-state/session/{directory}/session/{session_id}.db"
+            antigravity_sandbox.files[db] = "SDK session"
+    attached = antigravity(cwd="/workspace", resume_session_id=session_id)
+    with pytest.raises(RuntimeError, match="ambiguous" if duplicate else "missing"):
+        await attached(_first_turn("New task"))
+    assert not antigravity_sandbox.launches
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    ["../another-session", cast(str, 123)],
+    ids=["malformed", "non-string"],
+)
+def test_rejects_malformed_resume_session_id(session_id: str) -> None:
+    with pytest.raises(ValueError, match="valid native session ID"):
+        antigravity(resume_session_id=session_id)
 
 
 class _SpecKwargs(TypedDict):
@@ -130,18 +467,24 @@ def test_reported_conversation_id_reads_the_result_line() -> None:
     stdout = "\n".join(
         (
             "harness noise",
-            json.dumps({"conversation_id": "conv-123", "final_text": "done"}),
+            json.dumps(
+                {
+                    "conversation_id": "18E430C0-C8B0-4370-BC9B-DC088173DF61",
+                    "final_text": "done",
+                }
+            ),
         )
     )
-    assert _reported_conversation_id(stdout) == "conv-123"
+    assert _reported_conversation_id(_runner_result_line(stdout)) == (
+        "18e430c0c8b04370bc9bdc088173df61"
+    )
 
 
 def test_reported_conversation_id_tolerates_missing_or_bad_output() -> None:
-    assert _reported_conversation_id("") is None
-    assert _reported_conversation_id("no json here") is None
-    assert (
-        _reported_conversation_id(json.dumps({"conversation_id": None, "x": 1})) is None
-    )
+    assert _reported_conversation_id(_runner_result_line("")) is None
+    assert _reported_conversation_id(_runner_result_line("no json here")) is None
+    assert _reported_conversation_id({"conversation_id": "diagnostic"}) is None
+    assert _reported_conversation_id({"conversation_id": None, "x": 1}) is None
 
 
 def test_load_payload_round_trips_the_host_payload(tmp_path: Path) -> None:
@@ -327,6 +670,6 @@ def test_reported_view_file_arg_drift_reads_the_result_line() -> None:
     stdout = json.dumps(
         {"conversation_id": "c1", "view_file_unexpected_arg_keys": ["FilePath"]}
     )
-    assert _reported_view_file_arg_drift(stdout) == ["FilePath"]
-    assert _reported_view_file_arg_drift(json.dumps({"conversation_id": "c1"})) == []
-    assert _reported_view_file_arg_drift("no json") == []
+    assert _reported_view_file_arg_drift(_runner_result_line(stdout)) == ["FilePath"]
+    assert _reported_view_file_arg_drift({"conversation_id": "c1"}) == []
+    assert _reported_view_file_arg_drift(_runner_result_line("no json")) == []

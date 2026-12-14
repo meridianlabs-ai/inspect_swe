@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from logging import getLogger
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, TypeAlias, TypedDict
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -17,7 +19,6 @@ from inspect_ai.agent import (
 )
 from inspect_ai.model import (
     ChatMessage,
-    ChatMessageSystem,
     GenerateConfig,
     GenerateInput,
     Model,
@@ -25,8 +26,8 @@ from inspect_ai.model import (
 )
 from inspect_ai.tool import MCPServerConfig, Tool, ToolChoice, ToolInfo
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
+from inspect_ai.util import SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from inspect_swe._util.agentcontext import classify_filter, static_root_classifier
@@ -36,9 +37,22 @@ from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt
+from inspect_swe._util.messages import build_user_prompt, system_texts
 from inspect_swe._util.path import join_path
-from inspect_swe._util.sandbox import next_bridge_port, resolve_agent_cwd
+from inspect_swe._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from inspect_swe._util.session import (
+    check_reported_session_id,
+    find_session_files,
+    missing_session_error,
+    normalize_session_uuid,
+    owned_session_id,
+    validate_resume_session_id,
+)
 from inspect_swe._util.trace import trace
 
 from .agentbinary import ensure_antigravity_sdk
@@ -86,7 +100,7 @@ _DATA_DIRECTORY_NAME: Final = ".antigravity"
 _STATE_DIRECTORY_NAME: Final = ".antigravity-state"
 _RUNNER_FILE: Final = "runner.py"
 _CONFIG_FILE: Final = "request.json"
-_CONVERSATION_ID_KEY: Final = "antigravity_conversation_id"
+_INSTRUCTIONS_FILE: Final = "system-instructions.txt"
 # The SDK client name the bridge sees on every request; model_aliases keys
 # resolve against this name.
 _DEFAULT_ENDPOINT_MODEL: Final = "gemini-3.6-flash"
@@ -284,6 +298,7 @@ def antigravity(
     version: str = "0.1.7",
     endpoint_model: str = _DEFAULT_ENDPOINT_MODEL,
     debug: bool | None = None,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """Google Antigravity SDK agent.
 
@@ -321,16 +336,67 @@ def antigravity(
             already present in the sandbox image.
         endpoint_model: Model name the SDK client presents to the bridge endpoint.
         debug: Trace the full runner output.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For Antigravity, use the conversation UUID.
     """
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, normalize=partial(normalize_session_uuid, compact=True)
+    )
+
     bridge_model = f"inspect/{model}" if model else "inspect"
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    session_key = f"antigravity_conversation_id_{uuid4().hex}"
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("antigravity()", sandbox)
+        check_agent_launch_limits()
 
-        bridge_port = next_bridge_port(sandbox_env(sandbox))
+        prompt, has_assistant_response = build_user_prompt(state.messages)
+        conversation_id = owned_session_id(
+            session_key, has_assistant_response, resume_session_id
+        )
+        if has_assistant_response and conversation_id is None:
+            raise missing_session_error("Antigravity")
+
+        sbox = sandbox_env(sandbox)
+        # SDK state (runner, request, session store, HOME) lives in the
+        # sandbox user's home, not the working directory: with an explicit
+        # cwd the working directory is typically the evaluated workspace,
+        # and writing .antigravity/ there (or presenting it as HOME) would
+        # leak agent state into the repository under evaluation.
+        sandbox_home = await resolve_sandbox_home(sbox, user)
+        state_root = join_path(sandbox_home, f"{_STATE_DIRECTORY_NAME}/session")
+        if conversation_id is not None:
+            directory_id = await _find_session_directory(
+                sbox, state_root, conversation_id, user
+            )
+        else:
+            directory_id = uuid4().hex
+
+        data_dir = join_path(sandbox_home, f"{_DATA_DIRECTORY_NAME}/{directory_id}")
+        state_dir = join_path(state_root, directory_id)
+        save_dir = join_path(state_dir, "session")
+        runner_path = join_path(state_dir, _RUNNER_FILE)
+        config_path = join_path(state_dir, _CONFIG_FILE)
+        instructions_path = join_path(state_dir, _INSTRUCTIONS_FILE)
+
+        # The bridge can put the SDK's own instructions back into state.messages.
+        if conversation_id is not None:
+            try:
+                system_instructions = await sbox.read_file(instructions_path, user=user)
+            except FileNotFoundError as ex:
+                raise RuntimeError(
+                    f"Cannot resume Antigravity: original system instructions "
+                    f"for conversation {conversation_id} are missing."
+                ) from ex
+        else:
+            system_instructions = "\n\n".join(
+                system_texts(state.messages, system_prompt)
+            )
+
+        bridge_port = next_bridge_port(sbox)
 
         async with sandbox_agent_bridge(
             state,
@@ -345,26 +411,11 @@ def antigravity(
             # inert unless the CLI declares a native web tool
             web_search=True,
         ) as bridge:
-            sbox = sandbox_env(sandbox)
-
             # ensure google-antigravity is present (skip if baked into the image)
             python = await ensure_antigravity_sdk(sbox, user, version=version)
 
             # resolve working directory (home dir if sandbox default is '/')
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-
-            # SDK state (runner, request, session store, HOME) lives in the
-            # sandbox user's home, not the working directory: with an explicit
-            # cwd the working directory is typically the evaluated workspace,
-            # and writing .antigravity/ there (or presenting it as HOME) would
-            # leak agent state into the repository under evaluation. Same
-            # detection as gemini_cli.
-            home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
-            sandbox_home = home_result.stdout.strip() or "/root"
-            data_dir = join_path(sandbox_home, _DATA_DIRECTORY_NAME)
-            state_dir = join_path(sandbox_home, _STATE_DIRECTORY_NAME)
-            runner_path = join_path(state_dir, _RUNNER_FILE)
-            config_path = join_path(state_dir, _CONFIG_FILE)
 
             server_entries = _mcp_server_entries(
                 [*(mcp_servers or []), *bridge.mcp_server_configs]
@@ -391,38 +442,15 @@ def antigravity(
                     required=True,
                 )
 
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-            system_messages = [
-                message.text
-                for message in state.messages
-                if isinstance(message, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
-
-            # Resume a saved SDK conversation on re-invocation (handoff back,
-            # operator follow-up): the runner reports the SDK conversation id and
-            # we thread it into the next run's config. Without an id to resume,
-            # a re-invocation would silently drop all prior context
-            # (build_user_prompt only includes messages after the last assistant
-            # turn), so fail loudly instead.
-            conversation_id: str | None = store().get(_CONVERSATION_ID_KEY, None)
-            if has_assistant_response and conversation_id is None:
-                raise RuntimeError(
-                    "antigravity cannot resume a conversation it did not start: "
-                    "the transcript already has assistant turns but no saved SDK "
-                    "conversation id exists for this sample."
-                )
-
             payload: RunnerPayload = {
                 "prompt": prompt,
-                "system_instructions": "\n\n".join(system_messages),
+                "system_instructions": system_instructions,
                 "bridge_base_url": f"http://127.0.0.1:{bridge.port}",
                 "endpoint_model": endpoint_model,
                 "api_key": _SANDBOX_DUMMY_API_KEY,
                 "mcp_servers": server_entries,
                 "app_data_dir": data_dir,
-                "save_dir": join_path(state_dir, "session"),
+                "save_dir": save_dir,
                 "conversation_id": conversation_id,
             }
 
@@ -440,11 +468,17 @@ def antigravity(
                         f"Failed to create antigravity {label} directory: "
                         f"{mkdir.stderr.strip()}"
                     )
+            if conversation_id is None:
+                await sbox.write_file(instructions_path, system_instructions, user=user)
             await sbox.write_file(
-                runner_path, Path(__file__).with_name("sdk_runner.py").read_bytes()
+                runner_path,
+                Path(__file__).with_name("sdk_runner.py").read_bytes(),
+                user=user,
             )
             await sbox.write_file(
-                config_path, json.dumps(payload, sort_keys=True).encode("utf-8")
+                config_path,
+                json.dumps(payload, sort_keys=True).encode("utf-8"),
+                user=user,
             )
 
             spec = sdk_execution_spec(
@@ -455,6 +489,11 @@ def antigravity(
                 home=sandbox_home,
                 user=user,
             )
+            if conversation_id is not None:
+                database = join_path(save_dir, f"{conversation_id}.db")
+                if not (await sbox.exec(["test", "-f", database], user=user)).success:
+                    raise missing_session_error("Antigravity", conversation_id)
+            check_agent_launch_limits()
             result = await sbox.exec_remote(
                 cmd=spec.command,
                 options=ExecRemoteAwaitableOptions(
@@ -489,7 +528,8 @@ def antigravity(
             # usefully itself: its stderr only reaches the host with debug=True
             # or on failure, and drift makes view_file deny-all on an otherwise
             # successful run -- offloaded results unreadable, silently.
-            drifted_arg_keys = _reported_view_file_arg_drift(result.stdout)
+            runner_result = _runner_result_line(result.stdout)
+            drifted_arg_keys = _reported_view_file_arg_drift(runner_result)
             if drifted_arg_keys:
                 logger.warning(
                     "antigravity: view_file was called without the expected "
@@ -499,11 +539,14 @@ def antigravity(
                     "argument surface has drifted from the pinned version."
                 )
 
-            # persist the SDK conversation id for resume on re-invocation
-            reported_id = _reported_conversation_id(result.stdout)
-            if reported_id is not None:
-                store().set(_CONVERSATION_ID_KEY, reported_id)
-            else:
+            reported_id = _reported_conversation_id(runner_result)
+            if conversation_id is not None and reported_id is None:
+                raise RuntimeError(
+                    f"Antigravity SDK did not report the resumed conversation {conversation_id}."
+                )
+            check_reported_session_id("Antigravity", conversation_id, reported_id)
+            store().set(session_key, reported_id)
+            if reported_id is None:
                 logger.warning(
                     "antigravity: runner output carried no conversation id; a "
                     "re-invocation of this agent will not be able to resume."
@@ -514,21 +557,48 @@ def antigravity(
     return agent_with(execute, name=name, description=description)
 
 
-def _reported_conversation_id(stdout: str) -> str | None:
+async def _find_session_directory(
+    sandbox: SandboxEnvironment, state_root: str, session_id: str, user: str | None
+) -> str:
+    output = await find_session_files(
+        sandbox,
+        "Antigravity",
+        state_root,
+        [
+            "-mindepth",
+            "3",
+            "-maxdepth",
+            "3",
+            "-type",
+            "f",
+            "-name",
+            f"{session_id}.db",
+            "-print",
+        ],
+        user,
+    )
+    paths = [PurePosixPath(path) for path in output.splitlines()]
+    directories = [
+        path.parent.parent.name for path in paths if path.parent.name == "session"
+    ]
+    if not directories:
+        raise missing_session_error("Antigravity", session_id)
+    if len(directories) != 1:
+        raise RuntimeError(
+            f"Cannot resume Antigravity: conversation {session_id} is ambiguous."
+        )
+    return directories[0]
+
+
+def _reported_conversation_id(parsed: dict[str, object] | None) -> str | None:
     """Extract the SDK conversation id from the runner's JSON result line."""
-    for line in reversed(stdout.strip().splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        conversation_id = parsed.get("conversation_id")
-        if isinstance(conversation_id, str) and conversation_id:
-            return conversation_id
+    conversation_id = parsed.get("conversation_id") if parsed is not None else None
+    if not isinstance(conversation_id, str):
         return None
-    return None
+    try:
+        return normalize_session_uuid(conversation_id, compact=True)
+    except ValueError:
+        return None
 
 
 def _runner_result_line(stdout: str) -> dict[str, object] | None:
@@ -545,9 +615,8 @@ def _runner_result_line(stdout: str) -> dict[str, object] | None:
     return None
 
 
-def _reported_view_file_arg_drift(stdout: str) -> list[str]:
+def _reported_view_file_arg_drift(parsed: dict[str, object] | None) -> list[str]:
     """Argument keys seen when view_file was called without its path argument."""
-    parsed = _runner_result_line(stdout)
     if parsed is None:
         return []
     drifted = parsed.get("view_file_unexpected_arg_keys")
