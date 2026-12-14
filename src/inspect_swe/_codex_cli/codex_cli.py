@@ -7,6 +7,7 @@ from logging import getLogger
 from pathlib import Path, PurePosixPath
 from textwrap import dedent
 from typing import Any, Literal, Sequence, cast
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -18,7 +19,6 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.model import (
-    ChatMessageSystem,
     ContentImage,
     GenerateFilter,
     Model,
@@ -35,29 +35,43 @@ from inspect_ai.tool import (
     read_skills,
 )
 from inspect_ai.util import (
+    ExecRemoteStreamingOptions,
     OutputLimitExceededError,
     SandboxEnvironment,
     checkpointer,
     store,
 )
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 from inspect_ai.util._sandbox.identity import SandboxIdentityError
 from typing_extensions import Unpack
 
 from inspect_swe._util._async import is_callable_coroutine
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
 from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.jsonl_stream import collect_jsonl_output
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt, collect_user_images
+from inspect_swe._util.messages import (
+    build_user_prompt,
+    collect_user_images,
+    system_texts,
+)
 from inspect_swe._util.path import join_path
 from inspect_swe._util.sandbox import (
+    check_agent_launch_limits,
     next_bridge_port,
     resolve_agent_cwd,
     sandbox_exec,
+)
+from inspect_swe._util.session import (
+    check_reported_session_id,
+    find_session_files,
+    missing_session_error,
+    normalize_session_uuid,
+    owned_session_id,
+    validate_resume_session_id,
 )
 from inspect_swe._util.toml import to_toml
 from inspect_swe._util.trace import trace
@@ -141,6 +155,7 @@ def codex_cli(
     approval_policy: CodexApprovalPolicy = "never",
     network_access: bool = True,
     approve_static_mcp_tools: bool = False,
+    resume_session_id: str | None = None,
     **deprecated_args: Unpack[CodexDeprecatedArgs],
 ) -> Agent:
     r"""Codex CLI.
@@ -213,7 +228,9 @@ def codex_cli(
             to the real target model exactly as it does with `transparent_proxy=False`.
         filter: Filter for intercepting bridged model requests.
         retry_refusals: Should refusals be retried? (pass number of times to retry)
-        home_dir: Home directory to use for codex cli. If set, AGENTS.md, skills, and the MCP configuration will be written here.
+        home_dir: Home directory for Codex sessions, caller instructions, skills,
+            and MCP configuration. Defaults to a private directory under
+            `<cwd>/.codex` for each agent instance.
             Inside a sandbox identity scope it must expand to an absolute
             path (such as `~/.codex`); a relative one raises an error.
         cwd: Working directory to run codex cli within.
@@ -292,6 +309,8 @@ def codex_cli(
             `auto_review=True`: that macro's effective policy is `"on-request"`,
             never `"never"`, so the override this option applies would be
             silently unreachable.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For Codex, use the UUID in the rollout filename.
         **deprecated_args: Deprecated compatibility arguments.
     """
     # resolve centaur
@@ -304,6 +323,9 @@ def codex_cli(
         raise ValueError(f"centaur must be a bool or CentaurOptions, got {centaur!r}.")
     if centaur is True:
         centaur = CentaurOptions()
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, headless=centaur is False
+    )
 
     # resolve bridge model (preserve original `model` for prompt/tool alignment)
     bridge_model = f"inspect/{model}" if model is not None else "inspect"
@@ -391,6 +413,9 @@ def codex_cli(
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    instance_id = uuid4().hex
+    session_key = f"codex_cli_session_id_{instance_id}"
+    home_key = f"codex_cli_home_{instance_id}"
 
     async def execute(state: AgentState) -> AgentState:
         # inside a sandbox identity scope, run as the scope's user, in its
@@ -435,6 +460,22 @@ def codex_cli(
         ):
             if cp.attempt == "resume_for_scoring":
                 return bridge.state
+            if centaur is False:
+                check_agent_launch_limits()
+
+            prompt, has_assistant_response = build_user_prompt(
+                state.messages, handled_content=("image",)
+            )
+            session_id = (
+                owned_session_id(session_key, has_assistant_response, resume_session_id)
+                or ""
+            )
+            session_id = cp.track("codex_session_id", lambda: session_id, session_id)
+            resuming = centaur is False and (
+                bool(session_id) or has_assistant_response or cp.attempt == "resume"
+            )
+            if resuming and not session_id:
+                raise missing_session_error("Codex")
 
             # resolve the installed codex version once (shared by the
             # provenance record of a binary found in the sandbox, the
@@ -472,13 +513,6 @@ def codex_cli(
                 check_codex_auto_review_version(
                     codex_version, feature="config_overrides['approvals_reviewer']"
                 )
-
-            # build system prompt
-            system_messages = [
-                m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
 
             # resolve sandbox
             sbox = sandbox_env(sandbox)
@@ -550,9 +584,13 @@ def codex_cli(
                 bridged_tools_specs,
             )
 
-            # determine CODEX_HOME (default to agent working dir)
-            if home_dir is None:
-                codex_home = join_path(agent_cwd, ".codex")
+            env_codex_home = (env or {}).get("CODEX_HOME")
+            if env_codex_home:
+                codex_home = env_codex_home
+            elif home_dir is None:
+                codex_home = store().get(
+                    home_key, join_path(agent_cwd, f".codex/inspect-{instance_id}")
+                )
             else:
                 # Resolve ~ and $VARS inside the sandbox
                 codex_home = await sandbox_exec(
@@ -562,38 +600,38 @@ def codex_cli(
                     cwd=agent_cwd,
                     env=identity.home_env,
                 )
-                # inside a scope, setup commands run in the scope's cwd while
-                # the CLI starts in agent_cwd, so a relative home would name
-                # two different directories
-                if identity.scoped and not codex_home.startswith("/"):
-                    raise SandboxIdentityError(
-                        f"codex_cli(home_dir={home_dir!r}) must be an absolute "
-                        "path (or start with ~) inside a sandbox identity scope; "
-                        f"it expands to {codex_home!r}."
+            if identity.scoped and not codex_home.startswith("/"):
+                home_option = (
+                    f"env={{'CODEX_HOME': {env_codex_home!r}}}"
+                    if env_codex_home
+                    else f"home_dir={home_dir!r}"
+                )
+                raise SandboxIdentityError(
+                    f"codex_cli({home_option}) must be an absolute "
+                    f"path inside a sandbox identity scope; got {codex_home!r}."
+                )
+            codex_home = cp.track("codex_home", lambda: codex_home, codex_home)
+            if home_dir is None and not env_codex_home:
+                store().set(home_key, codex_home)
+            home_path = join_path(agent_cwd, codex_home)
+
+            if resuming:
+                await _require_session(sbox, home_path, session_id, identity.user)
+                store().set(session_key, session_id)
+
+            await sandbox_exec(
+                sbox, cmd=f"mkdir -p -- {shlex.quote(home_path)}", user=identity.user
+            )
+
+            # The bridge can put Codex's own instructions back into state.messages.
+            if not resuming:
+                system_messages = system_texts(state.messages, system_prompt)
+                if system_messages:
+                    await sbox.write_file(
+                        join_path(home_path, "AGENTS.md"),
+                        "\n\n".join(system_messages),
+                        user=identity.user,
                     )
-            await sandbox_exec(sbox, cmd=f"mkdir -p {codex_home}", user=identity.user)
-
-            # location for agents_md
-            def codex_agents_md() -> str:
-                AGENTS_MD = "AGENTS.md"
-                if home_dir is not None:
-                    return join_path(codex_home, AGENTS_MD)
-                else:
-                    return join_path(agent_cwd, AGENTS_MD)
-
-            # location for config_toml (either codex_home or cwd/.codex )
-            async def codex_config_toml() -> str:
-                CONFIG_TOML = "config.toml"
-                if home_dir is not None:
-                    return join_path(codex_home, CONFIG_TOML)
-                else:
-                    dir = join_path(agent_cwd, ".codex")
-                    await sandbox_exec(sbox, cmd=f"mkdir -p {dir}", user=identity.user)
-                    return join_path(dir, CONFIG_TOML)
-
-            # write system messages to AGENTS.md
-            if system_messages:
-                await sbox.write_file(codex_agents_md(), "\n\n".join(system_messages))
 
             # install skills (inside a scope, an omitted user installs them
             # as the scope's user)
@@ -602,17 +640,13 @@ def codex_cli(
                     resolved_skills,
                     sbox,
                     None if identity.scoped else identity.user,
-                    join_path(codex_home, "skills"),
+                    join_path(home_path, "skills"),
                 )
-
-            prompt, has_assistant_response = build_user_prompt(
-                state.messages, handled_content=("image",)
-            )
 
             # stage input images as files in the sandbox (empty if the input
             # has no images); attached to the prompt via `--image` below
             image_files = await _stage_prompt_images(
-                collect_user_images(state.messages), sbox, identity.user, codex_home
+                collect_user_images(state.messages), sbox, identity.user, home_path
             )
 
             # build agent cmd
@@ -620,7 +654,9 @@ def codex_cli(
 
             # headless
             if centaur is False:
-                cmd.extend(["exec", "--color", "never", "--skip-git-repo-check"])
+                cmd.extend(
+                    ["exec", "--json", "--color", "never", "--skip-git-repo-check"]
+                )
 
             # default cli args
             cmd.extend(
@@ -712,18 +748,22 @@ def codex_cli(
             }
 
             # write toml config
-            await sbox.write_file(await codex_config_toml(), to_toml(toml_config))
+            await sbox.write_file(
+                join_path(home_path, "config.toml"),
+                to_toml(toml_config),
+                user=identity.user,
+            )
 
             # setup agent env
             agent_env = (
                 (identity.home_env or {})
                 | {
-                    "CODEX_HOME": codex_home,
                     "OPENAI_API_KEY": "api-key",
                     "OPENAI_BASE_URL": f"http://localhost:{bridge.port}/v1",
                     "RUST_LOG": "warning",
                 }
                 | (env or {})
+                | {"CODEX_HOME": codex_home}
             )
 
             # Compute bridged HTTP configs once at the outer scope so both the
@@ -771,17 +811,10 @@ def codex_cli(
                     "codex_attempt_count", lambda: attempt_count, 0
                 )
                 while True:
-                    # append prompt
                     agent_cmd = cmd.copy()
+                    if session_id:
+                        agent_cmd.extend(["resume", session_id])
                     agent_cmd.append(agent_prompt)
-
-                    # resume previous conversation
-                    if (
-                        has_assistant_response
-                        or attempt_count > 0
-                        or cp.attempt == "resume"
-                    ):
-                        agent_cmd.extend(["resume", "--last"])
 
                     # Image args go LAST: `--image` is multi-value, so a
                     # following positional (the prompt, or the `resume`
@@ -803,32 +836,58 @@ def codex_cli(
                             required=True,
                         )
 
-                    result = await sbox.exec_remote(
+                    if session_id:
+                        await _require_session(
+                            sbox, home_path, session_id, identity.user
+                        )
+                    check_agent_launch_limits()
+                    proc = await sbox.exec_remote(
                         cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
                         + agent_cmd,
-                        options=ExecRemoteAwaitableOptions(
+                        options=ExecRemoteStreamingOptions(
                             cwd=agent_cwd,
                             env=agent_env,
                             user=identity.user,
                             concurrency=False,
                         ),
-                        stream=False,
                     )
+                    reported_session_id = None
+
+                    def capture_session(event: dict[str, Any]) -> None:
+                        nonlocal reported_session_id, session_id
+                        if (
+                            reported_session_id is None
+                            and event.get("type") == "thread.started"
+                            and isinstance(thread_id := event.get("thread_id"), str)
+                        ):
+                            try:
+                                reported_session_id = normalize_session_uuid(thread_id)
+                            except ValueError:
+                                return
+                            if not session_id:
+                                session_id = reported_session_id
+                                store().set(session_key, session_id)
+
+                    try:
+                        result = await collect_jsonl_output(proc, capture_session)
+                    finally:
+                        # Codex doesn't carry sub-agent spans across resumes.
+                        consumer.reset()
 
                     # record output for debug
                     if debug:
-                        debug_output.append(result.stdout)
-                        debug_output.append(result.stderr)
-
-                    # close any sub-agent spans left open by this attempt so the
-                    # span tree stays balanced across restarts and on error
-                    # (Codex doesn't carry sub-agent spans across resumes)
-                    consumer.reset()
+                        debug_output.extend((result.stdout, result.stderr))
 
                     # raise for error
                     if not result.success:
                         raise RuntimeError(
-                            f"Error executing codex cli agent {result.returncode}: {result.stdout}\n{result.stderr}"
+                            f"Error executing codex cli agent {result.returncode}: "
+                            f"{result.stdout}\n{result.stderr}"
+                        )
+                    check_reported_session_id("Codex", session_id, reported_session_id)
+                    if not session_id:
+                        raise RuntimeError(
+                            "Codex did not report its native session ID."
                         )
 
                     # exit if we are at max_attempts
@@ -906,7 +965,7 @@ async def _stage_prompt_images(
     from inspect_ai._util.images import file_as_data
 
     images_dir = join_path(codex_home, "images")
-    await sandbox_exec(sandbox, f"mkdir -p {images_dir}", user=user)
+    await sandbox_exec(sandbox, f"mkdir -p -- {shlex.quote(images_dir)}", user=user)
     files: list[str] = []
     for idx, image in enumerate(images):
         image_bytes, mime_type = await file_as_data(image.image)
@@ -1095,16 +1154,25 @@ async def _run_codex_cli_centaur(
     await run_centaur(options, instructions, bashrc, state)
 
 
-async def _last_rollout(
-    sandbox: SandboxEnvironment, codex_home: str, user: str | None
-) -> str | None:
-    try:
-        rollout = await sandbox_exec(
-            sandbox,
-            f"find '{codex_home}/sessions' -type f -name 'rollout-*.jsonl' -exec ls -t -- {{}} + | head -n 1",
-            user=user,
-        )
-        return rollout
-    except RuntimeError as ex:
-        logger.warning(f"Error attempting to read rollout file: {ex}")
-        return None
+async def _require_session(
+    sandbox: SandboxEnvironment,
+    home_path: str,
+    session_id: str,
+    user: str | None,
+) -> None:
+    rollout = await find_session_files(
+        sandbox,
+        "Codex",
+        join_path(home_path, "sessions"),
+        [
+            "-type",
+            "f",
+            "-name",
+            f"rollout-*-{session_id}.jsonl",
+            "-print",
+            "-quit",
+        ],
+        user,
+    )
+    if not rollout:
+        raise missing_session_error("Codex", session_id)

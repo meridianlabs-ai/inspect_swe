@@ -33,7 +33,8 @@ The following options are supported for customizing the behavior of the agent:
 | `model` | Model name to use for agent (defaults to main model for task). |
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
-| `home_dir` | Home directory to use for codex cli. When set, AGENTS.md and the MCP configuration will be written here rather than to .codex
+| `home_dir` | Directory for Codex sessions, caller instructions, skills, and MCP configuration. Defaults to a private directory under `<cwd>/.codex` for each agent instance. A nonempty `env["CODEX_HOME"]` takes precedence. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
@@ -157,6 +158,12 @@ A few caveats:
 - The host kernel must support unprivileged user namespaces (standard on modern Linux distributions). `--privileged` also works but grants far more than necessary.
 - On macOS/Windows Docker, containers run in a Linux VM, so these settings apply to the VM's kernel; behavior matches native Linux.
 
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `codex_cli()` agent to resume its session. When starting a new headless session, the agent writes the system messages and `system_prompt` to `AGENTS.md` in its Codex home. Resumed turns reuse that file.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

@@ -14,8 +14,6 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.model import (
-    ChatMessage,
-    ChatMessageSystem,
     GenerateFilter,
     Model,
     StopReason,
@@ -43,15 +41,15 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict, Unpack
 
 from inspect_swe._claude_code._events.live_consumer import LiveConsumer
-from inspect_swe._claude_code._events.stream import (
+from inspect_swe._util.bridged_tools import resolve_bridged_tools
+from inspect_swe._util.centaur import CentaurOptions, run_centaur
+from inspect_swe._util.jsonl_stream import (
     ExitEvent,
     JsonlEvent,
     JsonlParseError,
     StderrEvent,
-    claude_code_event_stream,
+    jsonl_event_stream,
 )
-from inspect_swe._util.bridged_tools import resolve_bridged_tools
-from inspect_swe._util.centaur import CentaurOptions, run_centaur
 from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
@@ -63,7 +61,7 @@ from .._util._async import is_callable_coroutine
 from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.agentcontext import classify_filter
 from .._util.identity import refuse_centaur_in_scope, resolve_agent_identity
-from .._util.messages import build_user_prompt
+from .._util.messages import build_user_prompt, system_texts
 from .._util.sandbox import next_bridge_port, resolve_agent_cwd
 from .._util.trace import trace
 from .agentbinary import claude_code_binary_source
@@ -528,7 +526,7 @@ def claude_code(
                     claude_cmd=_centaur_claude_cmd(
                         claude_binary,
                         cmd,
-                        _system_texts(state.messages, system_prompt),
+                        system_texts(state.messages, system_prompt),
                         replace_system_prompt,
                     ),
                     agent_env=agent_env,
@@ -556,7 +554,7 @@ def claude_code(
                         # round-trips them into state.messages and appending them again
                         # would duplicate the effective prompt.
                         system_args = _system_prompt_args(
-                            _system_texts(state.messages, system_prompt),
+                            system_texts(state.messages, system_prompt),
                             replace_system_prompt,
                             is_resume=is_resume,
                         )
@@ -621,7 +619,7 @@ def claude_code(
                         stderr_data = ""
                         exit_code = 0
 
-                        async for cc_event in claude_code_event_stream(proc):
+                        async for cc_event in jsonl_event_stream(proc):
                             if isinstance(cc_event, JsonlEvent):
                                 consumer.process_jsonl_line(cc_event.raw)
                                 if cc_debug is not None:
@@ -717,20 +715,6 @@ def claude_code(
 
     # return agent with specified name and descritpion
     return agent_with(execute, name=name, description=description)
-
-
-def _system_texts(
-    messages: Sequence[ChatMessage], system_prompt: str | None
-) -> list[str]:
-    """System texts to append: the task's own, then the caller's.
-
-    Shared by the centaur and unattended launches so the operator's `claude`
-    alias and the unattended agent cannot disagree about the effective prompt.
-    """
-    texts = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
-    if system_prompt is not None:
-        texts.append(system_prompt)
-    return texts
 
 
 def _centaur_claude_cmd(
