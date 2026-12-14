@@ -10,6 +10,7 @@ that invariant's own coverage).
 """
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from inspect_ai.agent import AgentBridgeContext
@@ -663,6 +664,7 @@ async def test_claude_code_wires_filter_output_tracking(monkeypatch: Any) -> Non
 
     monkeypatch.setattr(claude_code_module, "checkpointer", fake_checkpointer)
     monkeypatch.setattr(claude_code_module, "sandbox_agent_bridge", fake_bridge)
+    monkeypatch.setattr(claude_code_module, "sandbox_env", lambda *_: AsyncMock())
 
     async def user_filter(
         model: Model,

@@ -25,6 +25,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -855,6 +856,7 @@ async def test_codex_cli_wires_filter_output_tracking(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(codex_cli_module, "checkpointer", fake_checkpointer)
     monkeypatch.setattr(codex_cli_module, "sandbox_agent_bridge", fake_bridge)
+    monkeypatch.setattr(codex_cli_module, "sandbox_env", lambda *_: AsyncMock())
     prompt = "write a fizzbuzz program and save it to /tmp/fizzbuzz.py"
 
     async def user_filter(

@@ -50,6 +50,7 @@ from tests.dsh_shapes import (
 # the package re-exports the agent function under the module's name
 dsh_module = importlib.import_module("inspect_swe._deepseek_harness.deepseek_harness")
 mcp_module = importlib.import_module("inspect_swe._deepseek_harness.mcp")
+sandbox_module = importlib.import_module("inspect_swe._util.sandbox")
 
 # embedded double quotes, blank lines, a leading dash, no trailing newline
 PROMPT = '--help me write the opposite of the word "left".\n\nAnswer with one word'
@@ -163,6 +164,7 @@ class Run:
         monkeypatch.setattr(dsh_module, "ensure_agent_binary_installed", fake_install)
         monkeypatch.setattr(dsh_module, "wait_for_mcp_endpoints", fake_wait)
         monkeypatch.setattr(dsh_module, "store", lambda: self.store)
+        monkeypatch.setattr(sandbox_module, "store", lambda: self.store)
 
     def __call__(self, messages: list[ChatMessage], **kwargs: Any) -> AgentState:
         agent = dsh_module.deepseek_harness(
