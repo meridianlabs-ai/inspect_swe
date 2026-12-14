@@ -1,15 +1,12 @@
 """Sandbox setup for mini-swe-agent multi-turn support.
 
-Handles writing the resumable agent to the sandbox, building the
-mini CLI environment, and generating stable trajectory paths for
-conversation state persistence.
+Handles writing the resumable agent to the sandbox and building the mini CLI environment.
 """
 
 import re
-import uuid
 from importlib import resources
 
-from inspect_ai.util import SandboxEnvironment, store
+from inspect_ai.util import SandboxEnvironment
 
 _MIN_MAJOR_VERSION = 2
 _VERSION_KEYWORDS = {"stable", "sandbox", "latest"}
@@ -43,7 +40,9 @@ RESUMABLE_AGENT_PATH = "/var/tmp/resumable_agent.py"
 # Carries the task's PYTHONPATH past mini's own interpreter; resumable_agent.py
 # reads it under the same name.
 TASK_PYTHONPATH_ENV = "INSPECT_SWE_TASK_PYTHONPATH"
-_TRAJECTORY_STORE_KEY = "mini_swe_agent_trajectory_path"
+
+# Must match _SYSTEM_PROMPT_ENV in resumable_agent.py.
+SYSTEM_PROMPT_ENV = "INSPECT_SWE_MINI_SYSTEM_PROMPT"
 
 
 def _read_resumable_agent_source() -> str:
@@ -55,16 +54,3 @@ async def install_resumable_agent(sbox: SandboxEnvironment) -> None:
     """Write resumable_agent.py to sandbox for --agent-class loading."""
     source = _read_resumable_agent_source()
     await sbox.write_file(RESUMABLE_AGENT_PATH, source)
-
-
-def get_trajectory_path() -> str:
-    """Get or create a stable trajectory path for this sandbox session.
-
-    The path is generated once per sample (stored in inspect's store())
-    and reused across multi-turn calls to preserve conversation state.
-    """
-    path: str | None = store().get(_TRAJECTORY_STORE_KEY, None)
-    if path is None:
-        path = f"/var/tmp/.mini-swe-trajectory-{uuid.uuid4()}.json"
-        store().set(_TRAJECTORY_STORE_KEY, path)
-    return path

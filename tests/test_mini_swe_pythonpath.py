@@ -125,7 +125,7 @@ def run_mini_swe_agent(
     monkeypatch.setattr(mini_module, "resolve_agent_cwd", fake_cwd)
     monkeypatch.setattr(mini_module, "ensure_agent_wheel_installed", fake_install)
     monkeypatch.setattr(sandbox_module, "store", lambda: store)
-    monkeypatch.setattr(mini_setup, "store", lambda: store)
+    monkeypatch.setattr(mini_module, "store", lambda: store)
 
     agent = mini_module.mini_swe_agent(model="mockllm/model", **kwargs)
     anyio.run(agent, AgentState(messages=[ChatMessageUser(content="hi")]))

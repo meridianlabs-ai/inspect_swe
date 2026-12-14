@@ -8,6 +8,7 @@ Written to sandbox at /var/tmp/resumable_agent.py and loaded via
 
 Env vars:
     MSWEA_RESUME: "true" to resume from prior trajectory
+    INSPECT_SWE_MINI_SYSTEM_PROMPT: Caller instructions for a new session.
 """
 
 from __future__ import annotations
@@ -31,6 +32,9 @@ from minisweagent.exceptions import InterruptAgentFlow
 # os.environ. The value is "=" plus the task's PYTHONPATH, or "" if the task
 # had none. Must match TASK_PYTHONPATH_ENV in setup.py.
 _TASK_PYTHONPATH_ENV = "INSPECT_SWE_TASK_PYTHONPATH"
+
+# Must match SYSTEM_PROMPT_ENV in setup.py.
+_SYSTEM_PROMPT_ENV = "INSPECT_SWE_MINI_SYSTEM_PROMPT"
 
 
 def _restore_task_pythonpath(environ: MutableMapping[str, str]) -> None:
@@ -121,11 +125,17 @@ def _load_trajectory_data(path: str) -> dict[str, Any]:
 
 class ResumableAgent(DefaultAgent):
     def run(self, task: str = "", **kwargs: Any) -> dict[str, Any]:
-        # First attempt executes normally
+        system_prompt = os.environ.pop(_SYSTEM_PROMPT_ENV, "")
         if os.environ.get("MSWEA_RESUME", "false") != "true":
+            if system_prompt:
+                # Pass caller text as template data so its delimiters stay literal.
+                self.config.system_template = (
+                    self.config.system_template.rstrip("\r\n")
+                    + "\n\n{{ inspect_swe_system_prompt }}"
+                )
+                kwargs["inspect_swe_system_prompt"] = system_prompt
             return super().run(task=task, **kwargs)
 
-        # 2 or more attempts load state from prior trajectory
         data = _load_trajectory_data(str(self.config.output_path))
         self.messages = _trajectory_to_messages(data)
 
@@ -142,12 +152,7 @@ class ResumableAgent(DefaultAgent):
             self.messages.pop()
         _fix_dangling_tool_calls(self.messages)
 
-        # Append the new task with a short exit reminder to help the agent exit.
-        resume_task = (
-            f"{task}\n\nWhen you are done, submit by running: "
-            "`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`"
-        )
-        self.add_messages(self.model.format_message(role="user", content=resume_task))
+        self.add_messages(self.model.format_message(role="user", content=task))
 
         # Below loop identical to original
         # https://github.com/SWE-agent/mini-swe-agent/blob/main/src/minisweagent/agents/default.py#L85

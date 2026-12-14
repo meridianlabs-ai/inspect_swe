@@ -14,7 +14,7 @@ The following options are supported for customizing the behavior of the agent:
 
 | Option | Description |
 |------------------------------------|------------------------------------|
-| `system_prompt` | Additional system prompt to append to default system prompt. |
+| `system_prompt` | Additional instructions for {{< meta agent_name >}}'s system template when starting a new headless session. |
 | `centaur` | Run in [Centaur Mode](#centaur-mode), which makes mini-swe-agent available to an Inspect `human_cli()` agent rather than running it unattended. |
 | `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
 | `model` | Model name to use for agent (defaults to main model for task). |
@@ -26,6 +26,7 @@ The following options are supported for customizing the behavior of the agent:
 | `user` | User to execute {{< meta agent_name >}} as in the sandbox. |
 | `sandbox` | Sandbox environment name. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -36,6 +37,12 @@ For example, here we specify a custom system prompt:
     system_prompt="You are an ace system researcher.",
 )
 ```
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `mini_swe_agent()` instance to resume its session. When starting a new headless session, {{< meta agent_name >}} renders the task's system messages and `system_prompt` through its system template. Resumed turns replay the saved conversation and append only the new task.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in `/var/tmp/.mini-swe-trajectory-<uuid>.json` and supply the new task. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

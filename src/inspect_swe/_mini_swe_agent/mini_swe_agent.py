@@ -2,6 +2,7 @@ import posixpath
 import shlex
 from textwrap import dedent
 from typing import Literal
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -12,7 +13,6 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.model import (
-    ChatMessageSystem,
     CompactionStrategy,
     GenerateFilter,
     Model,
@@ -21,6 +21,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import score
 from inspect_ai.util import sandbox as sandbox_env
+from inspect_ai.util import store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 from .._util._async import is_callable_coroutine
@@ -28,13 +29,22 @@ from .._util.agentcontext import ModelFilter, classify_filter, static_root_class
 from .._util.agentwheel import AgentWheelSource, ensure_agent_wheel_installed
 from .._util.centaur import CentaurOptions, run_centaur
 from .._util.identity import refuse_sandbox_identity
-from .._util.messages import build_user_prompt
-from .._util.sandbox import next_bridge_port, resolve_agent_cwd
+from .._util.messages import build_user_prompt, system_texts
+from .._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+)
+from .._util.session import (
+    missing_session_error,
+    owned_session_id,
+    validate_resume_session_id,
+)
 from .._util.trace import trace
 from .setup import (
     RESUMABLE_AGENT_PATH,
+    SYSTEM_PROMPT_ENV,
     TASK_PYTHONPATH_ENV,
-    get_trajectory_path,
     install_resumable_agent,
     validate_version,
 )
@@ -74,6 +84,7 @@ def mini_swe_agent(
     sandbox: str | None = None,
     version: Literal["stable", "sandbox", "latest"] | str = "stable",
     debug: bool | None = None,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """mini-swe-agent agent.
 
@@ -92,7 +103,9 @@ def mini_swe_agent(
     Args:
         name: Agent name (used in multi-agent systems with `as_tool()` and `handoff()`)
         description: Agent description (used in multi-agent systems)
-        system_prompt: Additional system prompt to include (appended to any system messages from the task).
+        system_prompt: Additional instructions appended after the task's system
+            messages in mini-swe-agent's system template when starting a new
+            headless session.
         centaur: Run in 'centaur' mode, which makes mini-swe-agent available
             to an Inspect `human_cli()` agent rather than running it unattended.
         attempts: Configure agent to make multiple attempts.
@@ -114,6 +127,8 @@ def mini_swe_agent(
             - "latest": Download and install latest version from PyPI.
             - "x.x.x": Install and use a specific version.
         debug: Trace all debug output.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For mini-swe-agent, use the trajectory UUID.
     """
     # validate version before anything else
     validate_version(version)
@@ -121,18 +136,44 @@ def mini_swe_agent(
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, headless=not centaur
+    )
 
     # resolve models
     inspect_model = f"inspect/{model}" if model is not None else "inspect"
 
     # resolve attempts
     attempts = AgentAttempts(attempts) if isinstance(attempts, int) else attempts
+    session_key = f"mini_swe_agent_session_id_{uuid4().hex}"
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("mini_swe_agent()", sandbox)
+        if not centaur:
+            check_agent_launch_limits()
+        sbox = sandbox_env(sandbox)
+
+        if not centaur:
+            prompt, has_assistant_response = build_user_prompt(state.messages)
+            session_id = owned_session_id(
+                session_key, has_assistant_response, resume_session_id
+            )
+            if session_id is None and has_assistant_response:
+                raise missing_session_error("mini-swe-agent")
+            resuming = session_id is not None
+            session_id = session_id or str(uuid4())
+            trajectory_path = f"/var/tmp/.mini-swe-trajectory-{session_id}.json"
+
+            async def require_trajectory() -> None:
+                result = await sbox.exec(["test", "-f", trajectory_path], user=user)
+                if not result.success:
+                    raise missing_session_error("mini-swe-agent", session_id)
+
+            if resuming:
+                await require_trajectory()
 
         # determine port (shared across all agent types in the sandbox)
-        port = next_bridge_port(sandbox_env(sandbox))
+        port = next_bridge_port(sbox)
 
         bridge_model = get_model(model)
         inspect_aliases: dict[str, str | Model] = {inspect_model: bridge_model}
@@ -147,9 +188,6 @@ def mini_swe_agent(
             compaction=compaction,
             port=port,
         ) as bridge:
-            # resolve sandbox
-            sbox = sandbox_env(sandbox)
-
             # resolve working directory (home dir if sandbox default is '/')
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
 
@@ -196,21 +234,6 @@ def mini_swe_agent(
                     state=state,
                 )
             else:
-                trajectory_path = get_trajectory_path()
-
-                # build prompt (incorporating system messages)
-                prompt, has_assistant_response = build_user_prompt(state.messages)
-                system_messages = [
-                    m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-                ]
-                if system_prompt is not None:
-                    system_messages.append(system_prompt)
-                if system_messages:
-                    system_context = "\n\n".join(system_messages)
-                    prompt = (
-                        f"System instructions:\n{system_context}\n\nTask:\n{prompt}"
-                    )
-
                 # base command with v2 agent-class and output flags
                 cmd = [
                     mini_binary,
@@ -228,11 +251,20 @@ def mini_swe_agent(
                 attempt_count = 0
 
                 while True:
-                    is_resume = has_assistant_response or attempt_count > 0
+                    is_resume = resuming or attempt_count > 0
+                    if is_resume:
+                        await require_trajectory()
                     run_env = agent_env | {
-                        "MSWEA_RESUME": "true" if is_resume else "false"
+                        "MSWEA_RESUME": "true" if is_resume else "false",
+                        SYSTEM_PROMPT_ENV: (
+                            ""
+                            if is_resume
+                            else "\n\n".join(
+                                system_texts(state.messages, system_prompt)
+                            )
+                        ),
                     }
-
+                    check_agent_launch_limits()
                     result = await sbox.exec_remote(
                         cmd=_unattended_cmd(cmd + ["--task", agent_prompt]),
                         options=ExecRemoteAwaitableOptions(
@@ -256,6 +288,7 @@ def mini_swe_agent(
                             f"stdout: {result.stdout}\n"
                             f"stderr: {result.stderr}"
                         )
+                    store().set(session_key, session_id)
 
                     # exit if we are at max_attempts
                     attempt_count += 1
