@@ -30,6 +30,8 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `home_dir` | Sandbox directory for Kimi sessions and configuration. Defaults to a private directory under `$HOME/.kimi-code` for each agent instance, using a nonempty `HOME` from `env` when supplied. A nonempty `KIMI_CODE_HOME` in `env` takes precedence. |
+| `resume_session_id` | Native session ID to resume on the first headless call. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,6 +46,12 @@ For example, here we specify a custom system prompt:
 {{< include _snippets/agent_mcp_servers.md >}}
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries.
+
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the `session_<uuid>` directory name under `sessions/` and the original home and working directory. For a session created with an earlier version that stored its journal under the sandbox account's home despite a `HOME` override, set `home_dir` or `KIMI_CODE_HOME` to that original native directory. Give overlapping agents distinct homes when setting `home_dir` yourself. The agent raises before launch if it cannot find the session.
 
 ## Tool Repetition Reminders
 

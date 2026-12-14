@@ -1,9 +1,11 @@
 import json
 import re
 import shlex
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 from textwrap import dedent
 from typing import Literal, Sequence
+from uuid import uuid4
 
 from inspect_ai.agent import (
     Agent,
@@ -42,6 +44,7 @@ from inspect_ai.tool import (
     install_skills,
     read_skills,
 )
+from inspect_ai.util import SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
@@ -53,12 +56,25 @@ from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
-from inspect_swe._util.messages import build_user_prompt
+from inspect_swe._util.messages import build_user_prompt, system_texts
 from inspect_swe._util.trace import trace
 
 from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.identity import refuse_sandbox_identity
-from .._util.sandbox import next_bridge_port, resolve_agent_cwd
+from .._util.path import join_path
+from .._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from .._util.session import (
+    find_session_files,
+    missing_session_error,
+    normalize_session_uuid,
+    owned_session_id,
+    validate_resume_session_id,
+)
 from .._util.toml import _format_value
 from .agentbinary import kimi_code_binary_source
 
@@ -193,6 +209,8 @@ def kimi_code(
     sandbox: str | None = None,
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
     debug: bool = False,
+    home_dir: str | None = None,
+    resume_session_id: str | None = None,
 ) -> Agent:
     """Kimi Code agent.
 
@@ -238,10 +256,20 @@ def kimi_code(
             - "stable"/"latest": Download and use the latest version
             - "x.x.x": Download and use a specific version
         debug: Trace all debug output.
+        home_dir: Directory for Kimi's native sessions and configuration. Defaults
+            to a private directory under `$HOME/.kimi-code`, using an explicit
+            nonempty HOME from env when supplied.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For Kimi Code, use the `session_<uuid>` directory name.
     """
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
+    resume_session_id = validate_resume_session_id(
+        resume_session_id,
+        headless=centaur is False,
+        normalize=partial(normalize_session_uuid, prefix="session_"),
+    )
 
     # resolve the name Kimi sends and the bridge fallback independently: the
     # bridge matches aliases against the raw requested name before stripping
@@ -257,17 +285,39 @@ def kimi_code(
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
+    instance_id = uuid4().hex
+    session_key = f"kimi_code_session_id_{instance_id}"
 
     async def execute(state: AgentState) -> AgentState:
         refuse_sandbox_identity("kimi_code()", sandbox)
+        if centaur is False:
+            check_agent_launch_limits()
 
         resolved_model = _resolve_model(model=model, model_aliases=model_aliases)
         resolved_max_context_size = _resolve_max_context_size(
             model=resolved_model, max_context_size=max_context_size
         )
 
+        sbox = sandbox_env(sandbox)
+        agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
+        sandbox_home = await resolve_sandbox_home(sbox, user, (env or {}).get("HOME"))
+        kimi_home = join_path(
+            agent_cwd,
+            (env or {}).get("KIMI_CODE_HOME")
+            or home_dir
+            or f"{sandbox_home}/.kimi-code/inspect-{instance_id}",
+        )
+
+        prompt, has_assistant_response = build_user_prompt(state.messages)
+        session_id = owned_session_id(
+            session_key, has_assistant_response, resume_session_id
+        )
+        resuming = bool(session_id) or has_assistant_response
+        if centaur is False and resuming:
+            await _require_session(sbox, kimi_home, session_id, user)
+
         # determine port (shared across all agent types in the sandbox)
-        port = next_bridge_port(sandbox_env(sandbox))
+        port = next_bridge_port(sbox)
 
         async with sandbox_agent_bridge(
             state,
@@ -282,10 +332,6 @@ def kimi_code(
             # inert unless the CLI declares a native web tool
             web_search=True,
         ) as bridge:
-            # resolve sandbox
-            sbox = sandbox_env(sandbox)
-            agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-
             # install kimi in sandbox
             kimi_binary = await ensure_agent_binary_installed(
                 kimi_code_binary_source(), version, user, sbox
@@ -294,10 +340,6 @@ def kimi_code(
             # combine static mcp configs with bridged tools' mcp servers
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
-            # detect sandbox home directory
-            home_result = await sbox.exec(["sh", "-c", "echo $HOME"], user=user)
-            sandbox_home = home_result.stdout.strip() or "/root"
-            kimi_home = f"{sandbox_home}/.kimi-code"
             await sbox.exec(["mkdir", "-p", kimi_home], user=user)
 
             # install skills (kimi discovers them via extra_skill_dirs)
@@ -318,19 +360,11 @@ def kimi_code(
                     model=requested_model,
                     max_context_size=resolved_max_context_size,
                 ),
+                user=user,
             )
-            await sbox.write_file(f"{kimi_home}/mcp.json", _mcp_json(all_mcp_servers))
-
-            # build the prompt (kimi -p takes a single message and has no
-            # separate system-prompt flag, so we prepend system messages)
-            system_messages = [
-                m.text for m in state.messages if isinstance(m, ChatMessageSystem)
-            ]
-            if system_prompt is not None:
-                system_messages.append(system_prompt)
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-            if system_messages:
-                prompt = "\n\n".join(system_messages) + "\n\n" + prompt
+            await sbox.write_file(
+                f"{kimi_home}/mcp.json", _mcp_json(all_mcp_servers), user=user
+            )
 
             cmd = [kimi_binary]
             # kimi rejects --output-format outside -p (prompt) mode, so keep the
@@ -344,11 +378,11 @@ def kimi_code(
             # once connected, but the bridge denies a bridged host tool the
             # model was never offered. Wait for discovery to settle instead, up
             # to Kimi's own 30 s per-server startup timeout.
-            agent_env = {
-                "KIMI_CODE_HOME": kimi_home,
-                "HOME": sandbox_home,
-                "KIMI_MCP_STARTUP_WAIT_MS": "30000",
-            } | (env or {})
+            agent_env = (
+                {"KIMI_MCP_STARTUP_WAIT_MS": "30000"}
+                | (env or {})
+                | {"HOME": sandbox_home, "KIMI_CODE_HOME": kimi_home}
+            )
 
             # Compute bridged HTTP configs once at the outer scope so both the
             # centaur and non-centaur paths use the same gated set. The
@@ -379,14 +413,33 @@ def kimi_code(
                 debug_output: list[str] = []
                 agent_prompt = prompt
                 attempt_count = 0
+                profile: str | None = None
+                existing_journals: set[str] = set()
+                if not resuming:
+                    existing_journals = await _session_journals(sbox, kimi_home, user)
+                    system_messages = system_texts(state.messages, system_prompt)
+                    if system_messages:
+                        profiles = join_path(kimi_home, "profiles")
+                        await sbox.exec(["mkdir", "-p", profiles], user=user)
+                        profile = join_path(profiles, f"{uuid4().hex}.md")
+                        # Kimi's single-pass renderer expands role_additional to
+                        # empty, leaving caller-provided template syntax literal.
+                        instructions = "\n\n".join(system_messages).replace(
+                            "${", "$${role_additional}{"
+                        )
+                        await sbox.write_file(
+                            profile,
+                            "---\nname: inspect-main\ndescription: Inspect SWE\n---\n"
+                            f"${{base_prompt}}\n\n{instructions}\n",
+                            user=user,
+                        )
 
                 while True:
                     agent_cmd = cmd.copy()
-
-                    # continue previous conversation between attempts (or when
-                    # the inbound state already carries an assistant turn)
-                    if has_assistant_response or attempt_count > 0:
-                        agent_cmd.append("--continue")
+                    if session_id is not None:
+                        agent_cmd.extend(["--session", session_id])
+                    elif profile is not None:
+                        agent_cmd.extend(["--agent-file", profile])
                     agent_cmd += ["-p", agent_prompt]
 
                     # Retry-loop gate: fires ONLY when this loop is actually
@@ -402,6 +455,9 @@ def kimi_code(
                             required=True,
                         )
 
+                    if session_id is not None:
+                        await _require_session(sbox, kimi_home, session_id, user)
+                    check_agent_launch_limits()
                     result = await sbox.exec_remote(
                         cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
                         + agent_cmd,
@@ -423,6 +479,16 @@ def kimi_code(
                             f"Error executing kimi code agent {result.returncode}:\n"
                             f"stdout: {result.stdout}\nstderr: {result.stderr}"
                         )
+
+                    if session_id is None:
+                        journals = await _session_journals(sbox, kimi_home, user)
+                        created = journals - existing_journals
+                        if len(created) != 1:
+                            raise RuntimeError(
+                                "Cannot identify Kimi's newly created session."
+                            )
+                        session_id = PurePosixPath(created.pop()).parents[2].name
+                    store().set(session_key, session_id)
 
                     attempt_count += 1
                     if attempt_count >= attempts.attempts:
@@ -450,6 +516,41 @@ def kimi_code(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+async def _session_journals(
+    sandbox: SandboxEnvironment,
+    kimi_home: str,
+    user: str | None,
+    session_id: str = "session_*",
+) -> set[str]:
+    output = await find_session_files(
+        sandbox,
+        "Kimi",
+        join_path(kimi_home, "sessions"),
+        ["-type", "f", "-path", f"*/{session_id}/agents/main/wire.jsonl", "-print"],
+        user,
+    )
+    return set(output.splitlines())
+
+
+async def _require_session(
+    sandbox: SandboxEnvironment,
+    kimi_home: str,
+    session_id: str | None,
+    user: str | None,
+) -> None:
+    if not session_id:
+        raise missing_session_error("Kimi")
+    journals = await _session_journals(sandbox, kimi_home, user, session_id)
+    if not journals:
+        raise missing_session_error("Kimi", session_id)
+    if len(journals) > 1:
+        raise RuntimeError(f"Cannot resume Kimi: session {session_id} is ambiguous.")
+    (journal,) = journals
+    state_file = PurePosixPath(journal).parents[2] / "state.json"
+    if not (await sandbox.exec(["test", "-f", str(state_file)], user=user)).success:
+        raise missing_session_error("Kimi", session_id)
 
 
 def _contains_repeat_reminder(text: str) -> bool:
