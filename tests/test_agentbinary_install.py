@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -512,24 +513,66 @@ def _single_binary_source(tmp_path: Path, binary: str = "claude") -> AgentBinary
     )
 
 
-def test_single_binary_install_skips_when_already_installed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("installed", [True, False], ids=["reuse", "stage"])
+def test_single_binary_install_probes_and_stages(
+    tmp_path: Path, installed: bool
+) -> None:
     payload = b"binary-bytes"
-    source = _single_binary_source(tmp_path, "claude-skip")
+    source = _single_binary_source(tmp_path)
     source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
 
-    probe_calls: list[tuple[list[str], str | None]] = []
+    calls: list[tuple[str, object]] = []
 
     class _ProbingSandbox(_FakeSandbox):
         async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            probe_calls.append((cmd, cast(str | None, kwargs.get("user"))))
+            calls.append((cmd[-1], kwargs.get("user")))
             return await super().exec(cmd, **kwargs)
 
-    sandbox = _ProbingSandbox(installed=True)
-    execs: list[str] = []
+    sandbox = _ProbingSandbox(installed=installed)
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+    ):
+        binary_path = anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            "agent",
+            cast(SandboxEnvironment, sandbox),
+        )
 
-    async def record_exec(sb: object, cmd: str, user: str | None = None) -> str:
-        execs.append(cmd)
-        return ""
+    assert binary_path == f"{SANDBOX_INSTALL_DIR}/claude-2.1.332-linux-arm64"
+    probe, user = calls[0]
+    assert user == "agent"
+    assert hashlib.sha256(payload).hexdigest() in probe
+    if installed:
+        assert sandbox.written == []
+        assert len(calls) == 1
+    else:
+        (staged_path,) = sandbox.written
+        assert staged_path.startswith(f"{binary_path}.tmp.")
+        assert calls[1:] == [
+            (
+                f"chmod a+x {staged_path} && test ! -d {binary_path} && "
+                f"mv -fT {staged_path} {binary_path}",
+                "root",
+            )
+        ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+def test_single_binary_install_rehashes_replaced_cache_file(tmp_path: Path) -> None:
+    first_payload = b"#!/bin/sh\necho first!!!\n"
+    second_payload = b"#!/bin/sh\necho second!!\n"
+    assert len(first_payload) == len(second_payload)
+    source = _single_binary_source(tmp_path, "claude-cache-replace")
+    cache_path = source.cached_binary_path("2.1.332", "linux-arm64")
+    cache_path.write_bytes(first_payload)
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
 
     with (
         patch.object(
@@ -538,9 +581,18 @@ def test_single_binary_install_skips_when_already_installed(tmp_path: Path) -> N
             AsyncMock(return_value="linux-arm64"),
         ),
         patch.object(agentbinary, "trace", lambda msg: None),
-        patch.object(agentbinary, "sandbox_exec", record_exec),
     ):
-        binary_path = anyio.run(
+        anyio.run(
+            ensure_agent_binary_installed,
+            source,
+            "2.1.332",
+            None,
+            cast(SandboxEnvironment, sandbox),
+        )
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(second_payload)
+        replacement.replace(cache_path)
+        anyio.run(
             ensure_agent_binary_installed,
             source,
             "2.1.332",
@@ -548,64 +600,11 @@ def test_single_binary_install_skips_when_already_installed(tmp_path: Path) -> N
             cast(SandboxEnvironment, sandbox),
         )
 
-    assert binary_path == f"{SANDBOX_INSTALL_DIR}/claude-skip-2.1.332-linux-arm64"
-    assert sandbox.written == []
-    assert execs == []
-    assert probe_calls == [
-        (
-            [
-                "bash",
-                "-c",
-                f"test -x {binary_path} && test -f {binary_path} && "
-                f"[ \"$(sha256sum {binary_path} | cut -d ' ' -f1)\" = "
-                f"{hashlib.sha256(payload).hexdigest()} ]",
-            ],
-            None,
-        )
-    ]
-
-
-def test_single_binary_install_stages_via_temp_file_and_moves_atomically(
-    tmp_path: Path,
-) -> None:
-    source = _single_binary_source(tmp_path, "claude-stage")
-    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary-bytes")
-
-    sandbox = _FakeSandbox(installed=False)
-    execs: list[tuple[str, str | None]] = []
-
-    async def record_exec(sb: object, cmd: str, user: str | None = None) -> str:
-        execs.append((cmd, user))
-        return ""
-
-    with (
-        patch.object(
-            agentbinary,
-            "detect_sandbox_platform",
-            AsyncMock(return_value="linux-arm64"),
-        ),
-        patch.object(agentbinary, "trace", lambda msg: None),
-        patch.object(agentbinary, "sandbox_exec", record_exec),
-    ):
-        binary_path = anyio.run(
-            ensure_agent_binary_installed,
-            source,
-            "2.1.332",
-            None,
-            cast(SandboxEnvironment, sandbox),
-        )
-
-    assert binary_path == f"{SANDBOX_INSTALL_DIR}/claude-stage-2.1.332-linux-arm64"
-    assert len(sandbox.written) == 1
-    staged_path = sandbox.written[0]
-    assert staged_path.startswith(f"{binary_path}.tmp.")
-    assert execs == [
-        (
-            f"chmod a+x {staged_path} && test ! -d {binary_path} && "
-            f"mv -f {staged_path} {binary_path}",
-            "root",
-        )
-    ]
+    target = sandbox.host_path(
+        f"{SANDBOX_INSTALL_DIR}/claude-cache-replace-2.1.332-linux-arm64"
+    )
+    assert target.read_bytes() == second_payload
+    assert len(sandbox.written) == 2
 
 
 def test_single_binary_install_cleans_up_temp_file_on_failure(tmp_path: Path) -> None:
@@ -771,6 +770,13 @@ class _HostDirSandbox:
     async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
         assert cmd[:2] == ["bash", "-c"]
         script = cmd[2].replace(SANDBOX_INSTALL_DIR, str(self.sandbox_root))
+        # The real sandbox is Linux. BSD mv has no -T on macOS, so use
+        # rename(2) directly when emulating that Linux command there.
+        if sys.platform == "darwin":
+            replace = shlex.join(
+                [sys.executable, "-c", "import os, sys; os.replace(*sys.argv[1:])"]
+            )
+            script = script.replace("mv -fT ", f"{replace} ")
         result = await anyio.run_process(["bash", "-c", script], check=False)
         return SimpleNamespace(
             success=result.returncode == 0,
@@ -878,19 +884,31 @@ def test_single_binary_install_replaces_non_executable_or_truncated_busy_binary(
     assert list(sandbox.sandbox_root.glob("*.tmp.*")) == []
 
 
-def test_single_binary_install_replaces_equal_length_different_contents(
-    tmp_path: Path,
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+@pytest.mark.parametrize("owner_only", [False, True], ids=["same-size", "owner-only"])
+def test_single_binary_install_checks_digest_and_launch_user(
+    tmp_path: Path, owner_only: bool
 ) -> None:
     payload = b"#!/bin/sh\necho requested\n"
-    source = _single_binary_source(tmp_path, "claude-digest")
+    existing = payload if owner_only else payload.replace(b"requested", b"different")
+    assert len(existing) == len(payload)
+    source = _single_binary_source(tmp_path)
     source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
+    expected = f"{SANDBOX_INSTALL_DIR}/claude-2.1.332-linux-arm64"
 
-    sandbox = _HostDirSandbox(tmp_path / "sandbox")
-    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-digest-2.1.332-linux-arm64"
-    host_binary = sandbox.host_path(expected_path)
-    host_binary.parent.mkdir(parents=True, exist_ok=True)
-    host_binary.write_bytes(b"#!/bin/sh\necho replaced!!!!\n")
-    host_binary.chmod(0o755)
+    class _AgentUserSandbox(_HostDirSandbox):
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            # Model an agent who neither owns the binary nor belongs to its group.
+            if kwargs.get("user") == "agent" and cmd[-1].startswith("test -x"):
+                if not self.host_path(expected).stat().st_mode & 0o001:
+                    return SimpleNamespace(success=False, stdout="", stderr="denied")
+            return await super().exec(cmd, **kwargs)
+
+    sandbox = _AgentUserSandbox(tmp_path / "sandbox")
+    target = sandbox.host_path(expected)
+    target.parent.mkdir()
+    target.write_bytes(existing)
+    target.chmod(0o700 if owner_only else 0o755)
 
     with (
         patch.object(
@@ -904,66 +922,39 @@ def test_single_binary_install_replaces_equal_length_different_contents(
             ensure_agent_binary_installed,
             source,
             "2.1.332",
-            None,
-            cast(SandboxEnvironment, sandbox),
-        )
-
-    assert installed == expected_path
-    assert host_binary.read_bytes() == payload
-
-
-def test_single_binary_install_replaces_file_not_executable_for_agent_user(
-    tmp_path: Path,
-) -> None:
-    payload = b"#!/bin/sh\necho requested\n"
-    source = _single_binary_source(tmp_path, "claude-user-exec")
-    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
-
-    class _AgentUserSandbox(_HostDirSandbox):
-        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if kwargs.get("user") == "agent" and cmd[-1].startswith("test -x"):
-                return SimpleNamespace(
-                    success=False, stdout="", stderr="permission denied"
-                )
-            return await super().exec(cmd, **kwargs)
-
-    sandbox = _AgentUserSandbox(tmp_path / "sandbox")
-    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-user-exec-2.1.332-linux-arm64"
-    host_binary = sandbox.host_path(expected_path)
-    host_binary.parent.mkdir(parents=True, exist_ok=True)
-    host_binary.write_bytes(payload)
-    host_binary.chmod(0o700)
-
-    with (
-        patch.object(
-            agentbinary,
-            "detect_sandbox_platform",
-            AsyncMock(return_value="linux-arm64"),
-        ),
-        patch.object(agentbinary, "trace", lambda msg: None),
-    ):
-        anyio.run(
-            ensure_agent_binary_installed,
-            source,
-            "2.1.332",
             "agent",
             cast(SandboxEnvironment, sandbox),
         )
 
-    assert host_binary.read_bytes() == payload
-    assert host_binary.stat().st_mode & 0o111
+    assert installed == expected
+    assert len(sandbox.written) == 1
+    assert target.read_bytes() == payload
+    assert target.stat().st_mode & 0o001
 
 
-def test_single_binary_install_rejects_directory_at_binary_target(
-    tmp_path: Path,
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
+@pytest.mark.parametrize("race", [False, True], ids=["existing", "after-check"])
+def test_single_binary_install_preserves_package_directory(
+    tmp_path: Path, race: bool
 ) -> None:
-    payload = b"#!/bin/sh\necho requested\n"
-    source = _single_binary_source(tmp_path, "claude-directory")
-    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(payload)
-    sandbox = _HostDirSandbox(tmp_path / "sandbox")
-    expected_path = f"{SANDBOX_INSTALL_DIR}/claude-directory-2.1.332-linux-arm64"
-    target = sandbox.host_path(expected_path)
-    target.mkdir(parents=True)
+    source = _single_binary_source(tmp_path)
+    source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary")
+    expected = f"{SANDBOX_INSTALL_DIR}/claude-2.1.332-linux-arm64"
+
+    class _PackageSandbox(_HostDirSandbox):
+        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            if race and "&& mv " in cmd[-1]:
+                # Publish a package after any preflight checks, immediately
+                # before mv. A normal mv would put the staged file inside.
+                publish = f"mkdir {expected} && echo package > {expected}/entry"
+                cmd = [*cmd[:-1], cmd[-1].replace("&& mv ", f"&& {publish} && mv ")]
+            return await super().exec(cmd, **kwargs)
+
+    sandbox = _PackageSandbox(tmp_path / "sandbox")
+    target = sandbox.host_path(expected)
+    if not race:
+        target.mkdir(parents=True)
+        (target / "entry").write_text("package\n")
 
     with (
         patch.object(
@@ -982,8 +973,8 @@ def test_single_binary_install_rejects_directory_at_binary_target(
             cast(SandboxEnvironment, sandbox),
         )
 
-    assert target.is_dir()
-    assert list(target.iterdir()) == []
+    assert len(sandbox.written) == 1
+    assert (target / "entry").read_text() == "package\n"
     assert list(sandbox.sandbox_root.rglob("*.tmp.*")) == []
 
 

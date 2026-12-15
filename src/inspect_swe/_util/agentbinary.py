@@ -1,6 +1,8 @@
 import logging
+import os
 import shlex
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, NamedTuple, TypeAlias
@@ -180,7 +182,9 @@ _failed_resolutions: dict[tuple[str, str, SandboxPlatform], tuple[int, Exception
 # install hashes and later ones reuse it. filled under the per-binary install
 # lock, which already serializes the hashing. every write or unlink of a cache
 # file below drops its entry, so a replaced file is hashed again.
-_artifact_checksums: dict[Path, str] = {}
+# A different process can also replace a file at the same cache path.
+# Keep the file identity, byte length, and modification time with the digest.
+_artifact_checksums: dict[Path, tuple[tuple[int, int, int], str]] = {}
 
 
 def _forget_artifact_checksum(cache_path: Path) -> None:
@@ -383,10 +387,18 @@ async def ensure_agent_binary_installed(
                 if package and source.cached_package_path is not None
                 else source.cached_binary_path(resolved_version, platform)
             )
-            checksum = _artifact_checksums.get(cache_path)
-            if checksum is None:
+            try:
+                stat = cache_path.stat()
+                signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                signature = None
+            cached = _artifact_checksums.get(cache_path)
+            if cached is not None and cached[0] == signature:
+                checksum = cached[1]
+            else:
                 checksum = await anyio.to_thread.run_sync(sha256_checksum, binary_bytes)
-                _artifact_checksums[cache_path] = checksum
+                if signature is not None:
+                    _artifact_checksums[cache_path] = (signature, checksum)
 
     # Serialize installs into the same sandbox without blocking other sandboxes.
     async with concurrency(
@@ -470,10 +482,12 @@ async def ensure_agent_binary_installed(
                 quoted_tmp = shlex.quote(tmp_path)
                 try:
                     await sandbox.write_file(tmp_path, binary_bytes)
+                    # A package directory can appear even after the check.
+                    # -T prevents mv from putting the staged file inside it.
                     await sandbox_exec(
                         sandbox,
                         f"chmod a+x {quoted_tmp} && test ! -d {quoted_binary} && "
-                        f"mv -f {quoted_tmp} {quoted_binary}",
+                        f"mv -fT {quoted_tmp} {quoted_binary}",
                         user="root",
                     )
                 except BaseException:
@@ -596,7 +610,9 @@ def read_cached_file(cache_path: Path, expected_checksum: str | None) -> bytes |
         binary_data = f.read()
 
     if expected_checksum is None or verify_checksum(binary_data, expected_checksum):
-        cache_path.touch()
+        # Eviction uses access time. Leave the modification time unchanged
+        # so reading an unchanged binary does not invalidate its checksum.
+        os.utime(cache_path, ns=(time.time_ns(), cache_path.stat().st_mtime_ns))
         return binary_data
     else:
         cache_path.unlink()
