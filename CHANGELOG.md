@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.6](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.5...0.3.6) (2026-12-15)
+
+
+### Features
+
+* read saved Codex CLI sessions as Inspect events ([#120](https://github.com/meridianlabs-ai/inspect_swe/issues/120)) ([0bdbf3b](https://github.com/meridianlabs-ai/inspect_swe/commit/0bdbf3b69b234bc3efdfeeb5423e0fb06bb5e082))
+
+
+### Bug Fixes
+
+* bridge ports collide across agent types in one sandbox ([#325](https://github.com/meridianlabs-ai/inspect_swe/issues/325)) ([91fee0b](https://github.com/meridianlabs-ai/inspect_swe/commit/91fee0b5cfa0fbe6057a1d468e6034875701cd8f))
+* codex_cli selects an outdated model prompt when the release catalog is unavailable ([#333](https://github.com/meridianlabs-ai/inspect_swe/issues/333)) ([b916430](https://github.com/meridianlabs-ai/inspect_swe/commit/b9164305f96f63ddabd53a0f03bacf9deabefae9))
+* converted Claude Code sessions overcount tokens for responses that make several tool calls ([#271](https://github.com/meridianlabs-ai/inspect_swe/issues/271)) ([e26621b](https://github.com/meridianlabs-ai/inspect_swe/commit/e26621b20ff615e21b280f59d3fba37a223be933))
+* DeepSeek Harness compaction calls recorded as agent turns on dsh 0.2.3a3 ([#329](https://github.com/meridianlabs-ai/inspect_swe/issues/329)) ([0c1312b](https://github.com/meridianlabs-ai/inspect_swe/commit/0c1312be2741bf812b8a982e72e8dcfca9d878ab))
+
 ## [0.3.5](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.4...0.3.5) (2026-12-08)
 
 
