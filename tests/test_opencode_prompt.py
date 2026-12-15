@@ -25,6 +25,7 @@ from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
 # the package re-exports the agent function under the module's name
 opencode_module = importlib.import_module("inspect_swe._opencode.opencode")
+sandbox_module = importlib.import_module("inspect_swe._util.sandbox")
 
 # embedded double quotes, blank lines, and no trailing newline
 PROMPT = 'Write the opposite of the word "left".\n\nAnswer with one word'
@@ -97,7 +98,7 @@ def run_opencode(
     monkeypatch.setattr(opencode_module, "sandbox_agent_bridge", fake_bridge)
     monkeypatch.setattr(opencode_module, "resolve_agent_cwd", fake_cwd)
     monkeypatch.setattr(opencode_module, "ensure_opencode_setup", fake_setup)
-    monkeypatch.setattr(opencode_module, "store", lambda: store)
+    monkeypatch.setattr(sandbox_module, "store", lambda: store)
 
     agent = opencode_module.opencode(**kwargs)
     anyio.run(agent, AgentState(messages=messages))

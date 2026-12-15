@@ -166,7 +166,7 @@ async def test_pi_executes_and_resumes(
         and item["source"].binary == item["source"].agent == "pi"
         for item in installs
     )
-    assert [call["port"] for call in bridge_calls] == [3201, 3202]
+    assert [call["port"] for call in bridge_calls] == [3001, 3002]
     assert all(
         call["sandbox"] == ("named" if optional else None)
         and call["forward_generation_config"] is True

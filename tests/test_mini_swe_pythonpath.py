@@ -27,6 +27,7 @@ from inspect_swe._mini_swe_agent.setup import RESUMABLE_AGENT_PATH
 
 mini_module = importlib.import_module("inspect_swe._mini_swe_agent.mini_swe_agent")
 mini_setup = importlib.import_module("inspect_swe._mini_swe_agent.setup")
+sandbox_module = importlib.import_module("inspect_swe._util.sandbox")
 
 # The env var that carries the task's PYTHONPATH to the agent module. A literal,
 # not an import, so this file also runs against code that predates the name.
@@ -123,7 +124,7 @@ def run_mini_swe_agent(
     monkeypatch.setattr(mini_module, "sandbox_agent_bridge", fake_bridge)
     monkeypatch.setattr(mini_module, "resolve_agent_cwd", fake_cwd)
     monkeypatch.setattr(mini_module, "ensure_agent_wheel_installed", fake_install)
-    monkeypatch.setattr(mini_module, "store", lambda: store)
+    monkeypatch.setattr(sandbox_module, "store", lambda: store)
     monkeypatch.setattr(mini_setup, "store", lambda: store)
 
     agent = mini_module.mini_swe_agent(model="mockllm/model", **kwargs)

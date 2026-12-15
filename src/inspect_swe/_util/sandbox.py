@@ -1,8 +1,9 @@
 from logging import getLogger
 from pathlib import PurePosixPath
-from typing import Literal, TypeAlias, cast
+from typing import Final, Literal, TypeAlias, cast
+from weakref import WeakKeyDictionary
 
-from inspect_ai.util import SandboxEnvironment
+from inspect_ai.util import SandboxEnvironment, store
 
 logger = getLogger(__name__)
 
@@ -12,6 +13,34 @@ SandboxPlatform: TypeAlias = Literal[
 """Target platform identifier for sandbox binary and wheel downloads."""
 
 SANDBOX_INSTALL_DIR = "/var/tmp/.5c95f967ca830048"
+
+_BRIDGE_PORT_KEY: Final = "inspect_swe_bridge_port"
+_DEFAULT_BRIDGE_PORT_BASE: Final = 3000
+
+
+# Last port handed out per sandbox. fork() and subtask() give each branch its
+# own copy of the store, so the store alone cannot keep parallel branches that
+# share a sandbox apart; this map is shared by every branch using the sandbox.
+_bridge_ports: "WeakKeyDictionary[SandboxEnvironment, int]" = WeakKeyDictionary()
+
+
+def next_bridge_port(sandbox: SandboxEnvironment) -> int:
+    """Allocate the next bridge port in `sandbox`.
+
+    Starts at 3001 (`_DEFAULT_BRIDGE_PORT_BASE + 1`) and increments without
+    reuse. All bridged agent types share one counter per sandbox, including
+    agents running in parallel `fork()` branches or `subtask()`s of the same
+    sample. The last port is also kept in `store()` so a sample resumed from a
+    checkpoint continues the sequence.
+    """
+    last = max(
+        store().get(_BRIDGE_PORT_KEY, _DEFAULT_BRIDGE_PORT_BASE),
+        _bridge_ports.get(sandbox, _DEFAULT_BRIDGE_PORT_BASE),
+    )
+    port = last + 1
+    _bridge_ports[sandbox] = port
+    store().set(_BRIDGE_PORT_KEY, port)
+    return port
 
 
 async def detect_sandbox_platform(sandbox: SandboxEnvironment) -> SandboxPlatform:

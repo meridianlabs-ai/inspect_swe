@@ -59,7 +59,7 @@ def _bridge_options(
     import inspect_swe.acp.agent as acp_agent_mod
 
     monkeypatch.setattr(acp_agent_mod, "sample_active", lambda: object())
-    monkeypatch.setattr(module, "sandbox_env", lambda sandbox=None: object())
+    monkeypatch.setattr(module, "sandbox_env", lambda sandbox=None: AsyncMock())
 
     options: dict[str, Any] = {}
 

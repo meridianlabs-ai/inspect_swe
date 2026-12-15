@@ -24,6 +24,7 @@ omitting a role's override rather than falling back to an unverified id.
 
 import importlib
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from inspect_ai import Task, eval
@@ -582,6 +583,7 @@ async def _bridge_aliases(
         raise _BridgeCaptured()
 
     monkeypatch.setattr(opencode_module, "sandbox_agent_bridge", fake_bridge)
+    monkeypatch.setattr(opencode_module, "sandbox_env", lambda *_: AsyncMock())
     agent = opencode_module.opencode(**opencode_args)
     with pytest.raises(_BridgeCaptured):
         await agent(AgentState(messages=[]))
