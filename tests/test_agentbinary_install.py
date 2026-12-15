@@ -1,7 +1,9 @@
 """Unit tests for package-archive installs in the agent binary machinery."""
 
 import hashlib
+import io
 import logging
+import os
 import shlex
 import sys
 from collections.abc import Iterator
@@ -605,6 +607,83 @@ def test_single_binary_install_rehashes_replaced_cache_file(tmp_path: Path) -> N
     )
     assert target.read_bytes() == second_payload
     assert len(sandbox.written) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file identity")
+@pytest.mark.parametrize("refill", [False, True], ids=["evict", "replace"])
+def test_cache_change_during_read(tmp_path: Path, refill: bool) -> None:
+    source = _single_binary_source(tmp_path, "cache-race")
+    cache = source.cached_binary_path("2.1.332", "linux-arm64")
+    first, second = b"#!/bin/sh\necho A\n", b"#!/bin/sh\necho B\n"
+    cache.write_bytes(first)
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
+    other = tmp_path / "replacement"
+    other.write_bytes(second)
+    os.utime(other, (1000, 1000))
+    untouched = other.stat().st_atime_ns
+
+    class EvictOnRead(io.BufferedReader):
+        def read(self, size: int | None = -1, /) -> bytes:
+            data = super().read(size)
+            if refill:
+                other.replace(cache)
+            else:
+                cache.unlink()
+            return data
+
+    def open_once(path: Path, mode: str) -> EvictOnRead:
+        assert path == cache and mode == "rb"
+        return EvictOnRead(io.FileIO(path, mode))
+
+    def install() -> Path:
+        return sandbox.host_path(
+            anyio.run(
+                ensure_agent_binary_installed,
+                source,
+                "2.1.332",
+                None,
+                cast(SandboxEnvironment, sandbox),
+            )
+        )
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        patch.object(agentbinary, "record_agent_binary_install") as record,
+    ):
+        with patch.object(agentbinary, "open", open_once, create=True):
+            target = install()
+        assert target.read_bytes() == first
+        assert record.call_args.kwargs["checksum"] == hashlib.sha256(first).hexdigest()
+        if not refill:
+            assert not cache.exists()
+            return
+        assert cache.stat().st_atime_ns == untouched
+        assert install().read_bytes() == second
+        assert record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
+        assert len(sandbox.written) == 2
+
+
+def test_invalid_cached_file_is_closed_before_removal(tmp_path: Path) -> None:
+    cache = tmp_path / "bad"
+    cache.write_bytes(b"bad")
+    reader = cache.open("rb")
+    unlink = Path.unlink
+
+    def check_closed(path: Path) -> None:
+        assert reader.closed
+        unlink(path)
+
+    with (
+        patch.object(agentbinary, "open", return_value=reader, create=True),
+        patch.object(Path, "unlink", check_closed),
+    ):
+        assert agentbinary.read_cached_file(cache, "0" * 64) == (None, None)
+    assert not cache.exists()
 
 
 def test_single_binary_install_cleans_up_temp_file_on_failure(tmp_path: Path) -> None:
