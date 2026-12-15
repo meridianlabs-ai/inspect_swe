@@ -1230,6 +1230,23 @@ def _legacy_until(events: Sequence[RolloutEvent]) -> int:
     return position
 
 
+def _repeated_token_counts(events: Sequence[RolloutEvent]) -> set[int]:
+    """Positions of ``token_count`` events that add nothing to the thread's total.
+
+    Codex writes the event again after a response that failed or was cut
+    short, with the usage of the response before it.
+    """
+    repeated: set[int] = set()
+    total: object = None
+    for position, event in enumerate(events):
+        if isinstance(event, TokenCountEvent) and event.info:
+            thread_total = event.info.get("total_token_usage")
+            if thread_total is not None and thread_total == total:
+                repeated.add(position)
+            total = thread_total
+    return repeated
+
+
 def _review_threads(
     events: Sequence[RolloutEvent], thread_id: str | None
 ) -> dict[int, str]:
@@ -1275,6 +1292,7 @@ async def _convert(
     proc: _RolloutProcessor, events: Sequence[RolloutEvent], start: int, end: int
 ) -> AsyncIterator[Event]:
     """Convert ``events[start:end]``, leaving nothing buffered or pending."""
+    repeated = _repeated_token_counts(events)
 
     def lookahead_usage(position: int) -> ModelUsage | None:
         """Usage for a response that a line other than a usage record ends.
@@ -1283,7 +1301,8 @@ async def _convert(
         the next model response and before an interrupt or undo, which no
         usage of the response crosses. Where usage records end the
         responses, every response that completed has one, so a response
-        flushed here has no usage.
+        flushed here has no usage. Nor has one whose token_count repeats
+        the one before it.
         """
         for ahead_position in range(position, min(end, proc.legacy_until)):
             ahead = events[ahead_position]
@@ -1291,7 +1310,11 @@ async def _convert(
                 ahead, (TurnAbortedEvent, ThreadRolledBackEvent)
             ):
                 return None
-            if isinstance(ahead, TokenCountEvent) and ahead.info:
+            if (
+                isinstance(ahead, TokenCountEvent)
+                and ahead.info
+                and ahead_position not in repeated
+            ):
                 usage = usage_from_token_info(ahead.info)
                 if usage is not None:
                     return usage

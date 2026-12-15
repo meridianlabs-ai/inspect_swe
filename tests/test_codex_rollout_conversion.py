@@ -918,20 +918,19 @@ def _usage_record(total_tokens: int, model: str = "gpt-record") -> dict[str, Any
     )
 
 
-def _token_count(last_total_tokens: int) -> dict[str, Any]:
-    return _line(
-        "event_msg",
-        {
-            "type": "token_count",
-            "info": {
-                "last_token_usage": {
-                    "input_tokens": last_total_tokens - 10,
-                    "output_tokens": 10,
-                    "total_tokens": last_total_tokens,
-                }
-            },
-        },
-    )
+def _token_count(
+    last_total_tokens: int, thread_total: int | None = None
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "last_token_usage": {
+            "input_tokens": last_total_tokens - 10,
+            "output_tokens": 10,
+            "total_tokens": last_total_tokens,
+        }
+    }
+    if thread_total is not None:
+        info["total_token_usage"] = {"total_tokens": thread_total}
+    return _line("event_msg", {"type": "token_count", "info": info})
 
 
 def _item_completed(
@@ -1633,6 +1632,20 @@ def _total_tokens(scout_events: list[Event]) -> list[int | None]:
                 _token_count(80),
             ],
             [None, 80],
+        ),
+        # a response cut short adds nothing to the thread's total
+        (
+            [
+                _assistant("a1"),
+                _token_count(50, thread_total=50),
+                _user("q2"),
+                _assistant("partial"),
+                _token_count(50, thread_total=50),
+                _user("q3"),
+                _assistant("a3"),
+                _token_count(50, thread_total=100),
+            ],
+            [50, None, 50],
         ),
     ],
 )
