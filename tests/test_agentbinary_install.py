@@ -668,6 +668,33 @@ def test_cache_change_during_read(tmp_path: Path, refill: bool) -> None:
         assert len(sandbox.written) == 2
 
 
+def test_cache_change_during_checksum_is_not_memoized(tmp_path: Path) -> None:
+    cache = tmp_path / "checksum-race"
+    cache.write_bytes(b"AAAA")
+    replacement = b"BBBB"
+
+    def overwrite(_data: bytes, _expected: str) -> bool:
+        cache.write_bytes(replacement)
+        os.utime(cache, ns=(2_000_000_000, 2_000_000_000))
+        return True
+
+    with patch.object(agentbinary, "verify_checksum", overwrite):
+        data, signature = agentbinary.read_cached_file(cache, "0" * 64)
+
+    assert data == b"AAAA"
+    assert signature is None
+    assert cache.read_bytes() == replacement
+
+
+def test_cached_write_publishes_atomically(tmp_path: Path) -> None:
+    source = _single_binary_source(tmp_path, "cache-atomic")
+    cache = source.cached_binary_path("2.1.332", "linux-arm64")
+    cache.write_bytes(b"old")
+    agentbinary.write_cached_file(source, b"new-content", cache)
+    assert cache.read_bytes() == b"new-content"
+    assert not list(cache.parent.glob(f".{cache.name}.*"))
+
+
 def test_invalid_cached_file_is_closed_before_removal(tmp_path: Path) -> None:
     cache = tmp_path / "bad"
     cache.write_bytes(b"bad")

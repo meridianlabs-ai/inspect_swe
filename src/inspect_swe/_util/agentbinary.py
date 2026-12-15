@@ -1,6 +1,7 @@
 import logging
 import os
 import shlex
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -103,6 +104,10 @@ _CacheSignature: TypeAlias = tuple[int, int, int, int]
 
 def _signature(st: os.stat_result) -> _CacheSignature:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _same_revision(left: os.stat_result, right: os.stat_result) -> bool:
+    return _signature(left) == _signature(right)
 
 
 class AgentBinaryDownload(NamedTuple):
@@ -627,6 +632,11 @@ def read_cached_file(
         data = f.read()
         st = os.fstat(fd)
         if expected_checksum is None or verify_checksum(data, expected_checksum):
+            # A writer may replace the path while checksum verification runs.
+            # Do not touch or memoize bytes whose descriptor changed in place.
+            after = os.fstat(fd)
+            if not _same_revision(st, after):
+                return data, None
             # An open descriptor survives eviction and still refers to the old
             # file after an atomic replacement. Never touch the new path here.
             if os.utime in os.supports_fd:
@@ -650,10 +660,23 @@ def write_cached_file(
     binary_data: bytes,
     cache_path: Path,
 ) -> _CacheSignature:
-    with open(cache_path, "wb") as f:
-        f.write(binary_data)
-        f.flush()
-        signature = _signature(os.fstat(f.fileno()))
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{cache_path.name}.", dir=cache_path.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(binary_data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, cache_path)
+    except BaseException:
+        try:
+            Path(temporary).unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    signature = _signature(cache_path.stat())
     _forget_artifact_checksum(cache_path)
 
     _cleanup_binary_cache(source, keep_count=3)
