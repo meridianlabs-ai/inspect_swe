@@ -36,6 +36,9 @@ parsed rollout lines in file order, reconstructing what the model saw
   other line ends the response, and its usage is looked ahead in the
   ``token_count`` events so the ModelEvent is complete when yielded
   (consumers may serialize events as they stream)
+- a ``token_usage_record`` line with no item of a response before it, and
+  that no compaction claims, becomes a ``ModelEvent`` with its usage and no
+  output message, so the thread's tokens add up to codex's total
 
 Unlike Claude Code there is no uuid/parentUuid tree (rollouts are
 append-ordered) and no shared-id consolidation (one model response is a run
@@ -861,14 +864,15 @@ class _RolloutProcessor:
         """
         return self._call_without_output(record, timestamp, call_id, "compaction")
 
-    def stopped_call(
+    def itemless_call(
         self, record: TokenUsageRecord, timestamp: datetime, index: int
     ) -> ModelEvent:
-        """The model call of a response codex kept no item of.
+        """The model call of a usage record with no item of its response.
 
-        A message the user sends mid-turn stops the response on its way.
-        Codex discards what had arrived and still writes the usage record,
-        so the call has its usage and no message.
+        Codex bills a response this code has no item of. A message the user
+        sends mid-turn cuts off a response before its first item is done, a
+        compaction attempt fails, or the response holds only items this
+        code does not read. The call has its usage and no message.
         """
         return self._call_without_output(
             record, timestamp, self.position_id(index), None
@@ -1400,7 +1404,7 @@ async def _convert(
             if total is not None:
                 proc.context_tokens = total.total_tokens
             if not ended_response and not makes_compaction(index):
-                yield proc.stopped_call(event, timestamp, index)
+                yield proc.itemless_call(event, timestamp, index)
         elif isinstance(event, SubAgentActivityEvent):
             proc.process_sub_agent_activity(event, timestamp)
         elif isinstance(event, CompactedEvent):

@@ -2156,8 +2156,8 @@ def test_a_tool_output_without_a_call_id_has_none_before_and_after_a_compaction(
 
 
 def test_a_response_codex_kept_no_item_of_is_a_model_call_with_its_usage() -> None:
-    # A message the user sends mid-turn stops the response on its way. Codex
-    # discards what had arrived and still writes the usage record.
+    # A message the user sends mid-turn cuts off a response before its first
+    # item is done. Codex still writes the usage record.
     scout_events = _convert(
         [
             _session_meta("thread-1"),
