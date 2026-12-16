@@ -1,6 +1,8 @@
 """Unit tests for codex rollout → scout event conversion."""
 
 import asyncio
+import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,7 +16,13 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
-from inspect_ai.model import ContentData, ContentImage, ContentReasoning, ContentText
+from inspect_ai.model import (
+    ContentData,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+)
 from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageTool,
@@ -487,7 +495,20 @@ def test_dangling_call_flushed_at_end_without_error() -> None:
     assert tool_events[0].result == "" and tool_events[0].error is None
 
 
-def test_web_search_call_emits_self_contained_span() -> None:
+def _web_searches(scout_events: list[Event]) -> list[ContentToolUse]:
+    return [
+        block
+        for event in scout_events
+        if isinstance(event, ModelEvent)
+        and isinstance(event.output.message.content, list)
+        for block in event.output.message.content
+        if isinstance(block, ContentToolUse)
+    ]
+
+
+def test_hosted_web_search_is_server_tool_use_in_the_response() -> None:
+    # The API runs a hosted search inside the response, so no tool message
+    # answers it. Inspect's OpenAI provider stores it the same way.
     scout_events = _convert(
         [
             _turn_context(),
@@ -498,20 +519,53 @@ def test_web_search_call_emits_self_contained_span() -> None:
                     "type": "web_search_call",
                     "id": "ws_1",
                     "status": "completed",
-                    "action": {"type": "search", "query": "weather"},
+                    "action": {"type": "search", "query": "météo"},
                 },
             ),
             _assistant("It is sunny."),
+            _user("thanks"),
+            _assistant("Any time."),
         ]
     )
-    tool_events = [e for e in scout_events if isinstance(e, ToolEvent)]
-    assert len(tool_events) == 1
-    assert tool_events[0].function == "web_search"
-    assert tool_events[0].arguments == {"query": "weather"}
-    # tool span closed (no dangling pending call)
-    span_begins = [e for e in scout_events if isinstance(e, SpanBeginEvent)]
-    span_ends = [e for e in scout_events if isinstance(e, SpanEndEvent)]
-    assert len(span_begins) == len(span_ends) == 1
+    assert _web_searches(scout_events) == [
+        ContentToolUse(
+            tool_type="web_search",
+            id="ws_1",
+            name="search",
+            arguments='{"type": "search", "query": "météo"}',
+            result="",
+        )
+    ]
+    model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
+    first = model_events[0].output
+    assert first.message.tool_calls is None
+    assert first.stop_reason == "stop"
+    assert first.message.text == "It is sunny."
+    assert not any(isinstance(e, (ToolEvent, SpanBeginEvent)) for e in scout_events)
+    # the later request holds the search and nothing waits for an answer
+    assert first.message in model_events[1].input
+
+
+@pytest.mark.parametrize(
+    ("item", "name", "arguments", "error"),
+    [
+        ({"status": "completed"}, "search", '{"type": "search", "query": ""}', None),
+        (
+            {"status": "failed", "action": {"type": "open_page", "url": "u"}},
+            "open_page",
+            '{"type": "open_page", "url": "u"}',
+            "failed",
+        ),
+    ],
+)
+def test_hosted_web_search_without_an_action_or_that_failed(
+    item: dict[str, Any], name: str, arguments: str, error: str | None
+) -> None:
+    scout_events = _convert(
+        [_user("q"), _line("response_item", {"type": "web_search_call", **item})]
+    )
+    (search,) = _web_searches(scout_events)
+    assert (search.name, search.arguments, search.error) == (name, arguments, error)
 
 
 def test_local_shell_call_pairs_with_output() -> None:
@@ -893,11 +947,7 @@ def test_web_searches_without_ids_stay_distinct_across_threads() -> None:
             )
         ]
 
-    searches = [
-        e.id
-        for e in asyncio.run(collect())
-        if isinstance(e, ToolEvent) and e.function == "web_search"
-    ]
+    searches = [search.id for search in _web_searches(asyncio.run(collect()))]
     assert len(searches) == 2 and len(set(searches)) == 2
 
 
@@ -2155,32 +2205,30 @@ def test_a_tool_output_without_a_call_id_has_none_before_and_after_a_compaction(
     assert [m.tool_call_id for m in after.input if m.role == "tool"] == [None]
 
 
-def test_a_usage_record_no_response_claims_is_reported(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # Codex bills a response this code read no item of. A compaction call's
-    # record has no items either, and its compacted line claims it.
-    compaction = _usage_record(60)
-    compaction["payload"]["response_id"] = "resp_compact"
-    unread = _usage_record(30)
-    unread["payload"]["response_id"] = "resp_unread"
-    with caplog.at_level("WARNING"):
-        _convert(
-            [
-                _user("q"),
-                _assistant("a"),
-                _usage_record(100),
-                compaction,
-                _compacted(
-                    [],
-                    compaction_response_id="resp_compact",
-                    latest_token_usage_record=compaction["payload"],
-                ),
-                unread,
-            ]
-        )
-    reported = [r.getMessage() for r in caplog.records if "Usage record" in r.message]
-    assert len(reported) == 1 and reported[0].endswith("resp_unread")
+def test_a_response_codex_kept_no_item_of_is_a_model_call_with_its_usage() -> None:
+    # A message the user sends mid-turn cuts off a response before its first
+    # item is done. Codex still writes the usage record.
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q"),
+            _function_call("shell", "{}", "c1"),
+            _usage_record(100),
+            _call_output("c1", "ok"),
+            _usage_record(30),
+            _user("do this instead"),
+            _assistant("a"),
+            _usage_record(140),
+        ]
+    )
+    first, stopped, last = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _total_tokens(scout_events) == [100, 30, 140]
+    assert stopped.output.choices == []
+    assert stopped.model == "gpt-record"
+    assert _roles_and_texts(stopped)[-1] == ("tool", "ok")
+    # nothing of the stopped response is in the next request
+    assert [m.role for m in last.input] == ["user", "assistant", "tool", "user"]
+    assert len({first.uuid, stopped.uuid, last.uuid}) == 3
 
 
 def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
@@ -2376,3 +2424,62 @@ def test_base_instructions_a_sub_agent_copied_from_its_parent_are_not_added() ->
     )
     (model_event,) = [e for e in _convert(lines) if isinstance(e, ModelEvent)]
     assert _system_texts(model_event) == ["You are Codex, the parent."]
+
+
+# ── JSON that Python cannot read ─────────────────────────────────────────
+
+_DEEP_ARRAY = "[" * 100_000 + "]" * 100_000
+# deeper than a ToolEvent's arguments may be
+_NESTED_ARRAY = "[" * 300 + "]" * 300
+
+
+@pytest.fixture
+def int_limit() -> Iterator[str]:
+    """An integer over Python's digit limit, with the limit at its default."""
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield "9" * 4301
+    sys.set_int_max_str_digits(limit)
+
+
+@pytest.mark.parametrize("text", ["huge integer", _DEEP_ARRAY, _NESTED_ARRAY])
+@pytest.mark.parametrize("name", ["shell", "spawn_agent"])
+def test_tool_text_python_cannot_read_as_json_is_kept_as_text(
+    name: str, text: str, request: pytest.FixtureRequest
+) -> None:
+    if text == "huge integer":
+        text = request.getfixturevalue("int_limit")
+    arguments = f'{{"n": {text}}}'
+    output = f'{{"n": {text}}}' if name == "shell" else text
+    scout_events = _convert(
+        [
+            _user("q"),
+            _function_call(name, arguments, "c1"),
+            _call_output("c1", output),
+            _assistant("done"),
+        ]
+    )
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert tool_event.arguments == {"arguments": arguments}
+    assert tool_event.result == output
+
+
+@pytest.mark.parametrize(
+    ("timeout_ms", "suffix"),
+    [("1e309", ""), ("1" + "0" * 400, f"\n\n_timeout: 1{'0' * 397}s_")],
+)
+def test_wait_agent_with_a_timeout_no_float_holds_converts(
+    timeout_ms: str, suffix: str
+) -> None:
+    scout_events = _convert(
+        [
+            _user("q"),
+            _function_call(
+                "wait_agent", f'{{"targets": ["t1"], "timeout_ms": {timeout_ms}}}', "c1"
+            ),
+            _call_output("c1", "ok"),
+        ]
+    )
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert tool_event.view is not None
+    assert tool_event.view.content == f"- `t1`{suffix}"

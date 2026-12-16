@@ -36,6 +36,9 @@ parsed rollout lines in file order, reconstructing what the model saw
   other line ends the response, and its usage is looked ahead in the
   ``token_count`` events so the ModelEvent is complete when yielded
   (consumers may serialize events as they stream)
+- a ``token_usage_record`` line with no item of a response before it, and
+  that no compaction claims, becomes a ``ModelEvent`` with its usage and no
+  output message, so the thread's tokens add up to codex's total
 
 Unlike Claude Code there is no uuid/parentUuid tree (rollouts are
 append-ordered) and no shared-id consolidation (one model response is a run
@@ -63,7 +66,13 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
-from inspect_ai.model import Content, ContentText, ModelOutput, ModelUsage
+from inspect_ai.model import (
+    Content,
+    ContentText,
+    ContentToolUse,
+    ModelOutput,
+    ModelUsage,
+)
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -76,7 +85,7 @@ from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.tool._tool import ToolResult
 from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 
-from .detection import SPAWN_AGENT
+from .detection import JSON_READ_ERRORS, SPAWN_AGENT
 from .rollout_extraction import (
     BASE_INSTRUCTIONS_KIND,
     agent_message,
@@ -204,7 +213,7 @@ def _spawn_result_thread_id(result: str) -> tuple[str | None, str | None]:
     """
     try:
         data = json.loads(result)
-    except (json.JSONDecodeError, TypeError):
+    except (*JSON_READ_ERRORS, TypeError):
         return None, None
     if isinstance(data, dict):
         agent_id = data.get("agent_id")
@@ -402,9 +411,10 @@ class _RolloutProcessor:
         ModelEvent is complete when yielded. ``completed`` is when the usage
         record was written. Without one the response ends at its last item.
 
-        Also emits self-contained spans for hosted ``web_search_call`` items
-        (which have no separate output item) and registers pending tool
-        calls for later matching by ``call_id``.
+        A hosted ``web_search_call`` item is server tool use in the output
+        message, as Inspect's OpenAI provider stores it: the API ran it and
+        no output item answers it. Also registers pending tool calls for
+        later matching by ``call_id``.
         """
         if not self.assistant_buffer:
             return []
@@ -415,7 +425,6 @@ class _RolloutProcessor:
         model_call_id = self.model_call_id(first.item, self.buffer_index)
         content: list[Content] = []
         tool_calls: list[ToolCall] = []
-        web_search_events: list[Event] = []
 
         # A call starts when its own item was written: the response's first
         # item can be much earlier (reasoning comes first).
@@ -473,32 +482,20 @@ class _RolloutProcessor:
                     timestamp=timestamp,
                 )
             elif isinstance(item, ResponseWebSearchCall):
-                # Hosted tool: no output item, so emit a self-contained span.
-                action = item.action or {}
-                arguments = {k: v for k, v in action.items() if k != "type"}
                 if item.id:
-                    call_id = item.id
+                    search_id = item.id
                 else:
-                    call_id = f"web_search_{self.thread_id}_{self.web_search_count}"
+                    search_id = f"web_search_{self.thread_id}_{self.web_search_count}"
                     self.web_search_count += 1
-                tool_calls.append(
-                    ToolCall(
-                        id=call_id,
-                        function="web_search",
-                        arguments=arguments,
-                        view=tool_view("web_search", arguments),
-                    )
-                )
-                web_search_events.extend(
-                    _tool_span_events(
-                        span_id=self.span_id("tool", call_id),
-                        call_id=call_id,
-                        function="web_search",
-                        arguments=arguments,
-                        result=item.status or "",
-                        error=None,
-                        timestamp=timestamp,
-                        completed=timestamp,
+                action = item.action or {"type": "search", "query": ""}
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=search_id,
+                        name=str(action.get("type") or "search"),
+                        arguments=json.dumps(action, ensure_ascii=False),
+                        result="",
+                        error="failed" if item.status == "failed" else None,
                     )
                 )
 
@@ -543,7 +540,7 @@ class _RolloutProcessor:
         )
         self.accumulated_messages.append(output_message)
 
-        return [model_event, *web_search_events]
+        return [model_event]
 
     # ── boundary items ───────────────────────────────────────────────────
 
@@ -898,14 +895,37 @@ class _RolloutProcessor:
         output holds the usage and no message, because what the model
         returned is not an assistant turn.
         """
+        return self._call_without_output(record, timestamp, call_id, "compaction")
+
+    def itemless_call(
+        self, record: TokenUsageRecord, timestamp: datetime, index: int
+    ) -> ModelEvent:
+        """The model call of a usage record with no item of its response.
+
+        Codex bills a response this code has no item of. A message the user
+        sends mid-turn cuts off a response before its first item is done, a
+        compaction attempt fails, or the response holds only items this
+        code does not read. The call has its usage and no message.
+        """
+        return self._call_without_output(
+            record, timestamp, self.position_id(index), None
+        )
+
+    def _call_without_output(
+        self,
+        record: TokenUsageRecord,
+        timestamp: datetime,
+        call_id: str,
+        origin: Literal["compaction"] | None,
+    ) -> ModelEvent:
         model = record.model or self.current_model or "unknown"
         return ModelEvent(
             uuid=call_id,
             model=model,
-            origin="compaction",
+            origin=origin,
             input=self.request(self.accumulated_messages),
             tools=[],
-            tool_choice="none",
+            tool_choice="none" if origin else "auto",
             config=GenerateConfig(),
             output=ModelOutput(model=model, usage=usage_from_tokens(record.usage)),
             timestamp=timestamp,
@@ -1424,10 +1444,7 @@ async def _convert(
             if total is not None:
                 proc.context_tokens = total.total_tokens
             if not ended_response and not makes_compaction(index):
-                logger.warning(
-                    "Usage record with no response items, so its tokens are "
-                    f"not counted: {event.response_id}"
-                )
+                yield proc.itemless_call(event, timestamp, index)
         elif isinstance(event, SubAgentActivityEvent):
             proc.process_sub_agent_activity(event, timestamp)
         elif isinstance(event, CompactedEvent):

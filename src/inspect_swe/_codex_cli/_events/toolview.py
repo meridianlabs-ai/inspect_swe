@@ -7,6 +7,7 @@ is rendered. `{{arg}}` placeholders are filled by the viewer from the tool call'
 arguments (same mechanism as `_claude_code/_events/toolview.py`).
 """
 
+import math
 from typing import Any, Callable, Mapping
 
 from inspect_ai.tool import ToolCallContent
@@ -70,7 +71,8 @@ def _wait_agent_view(
     timeout_ms = arguments.get("timeout_ms")
     suffix = (
         f"\n\n_timeout: {int(timeout_ms) // 1000}s_"
-        if isinstance(timeout_ms, (int, float))
+        if isinstance(timeout_ms, int)
+        or (isinstance(timeout_ms, float) and math.isfinite(timeout_ms))
         else ""
     )
     return ToolCallContent(

@@ -338,10 +338,11 @@ class ResponseCompaction(ResponseItem):
 
 
 class TokenUsageRecord(RolloutEvent):
-    """A ``token_usage_record`` line: the usage of one completed model response.
+    """A ``token_usage_record`` line: the usage of one model response.
 
     Codex writes it after the response's items, so it also marks where the
-    response ends. ``usage`` has the same keys as a ``token_count`` event's
+    response ends. A response codex cut off or kept no item of has the
+    record alone. ``usage`` has the same keys as a ``token_count`` event's
     ``last_token_usage``.
     """
 
