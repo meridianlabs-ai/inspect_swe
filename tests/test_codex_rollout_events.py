@@ -5,7 +5,8 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from inspect_ai.event import Event, InfoEvent, ModelEvent, SpanBeginEvent, ToolEvent
+from inspect_ai.event import Event, InfoEvent, ModelEvent, SpanBeginEvent
+from inspect_ai.model import ContentToolUse
 from inspect_swe._codex_cli._events.rollout import process_rollout_events
 from inspect_swe._codex_cli._events.rollout_extraction import (
     is_context_message,
@@ -174,12 +175,15 @@ def test_idless_web_search_fallback_ids_are_unique_across_responses() -> None:
         )
     )
 
-    tool_ids = [
-        event.id
+    search_ids = [
+        block.id
         for event in scout_events
-        if isinstance(event, ToolEvent) and event.function == "web_search"
+        if isinstance(event, ModelEvent)
+        and isinstance(event.output.message.content, list)
+        for block in event.output.message.content
+        if isinstance(block, ContentToolUse)
     ]
-    assert tool_ids == ["web_search_rollout_0", "web_search_rollout_1"]
+    assert search_ids == ["web_search_rollout_0", "web_search_rollout_1"]
 
 
 def test_review_mode_payload_is_surfaced_on_info_event() -> None:
