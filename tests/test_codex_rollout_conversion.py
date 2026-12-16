@@ -14,7 +14,13 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
-from inspect_ai.model import ContentData, ContentImage, ContentReasoning, ContentText
+from inspect_ai.model import (
+    ContentData,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+)
 from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageTool,
@@ -487,7 +493,20 @@ def test_dangling_call_flushed_at_end_without_error() -> None:
     assert tool_events[0].result == "" and tool_events[0].error is None
 
 
-def test_web_search_call_emits_self_contained_span() -> None:
+def _web_searches(scout_events: list[Event]) -> list[ContentToolUse]:
+    return [
+        block
+        for event in scout_events
+        if isinstance(event, ModelEvent)
+        and isinstance(event.output.message.content, list)
+        for block in event.output.message.content
+        if isinstance(block, ContentToolUse)
+    ]
+
+
+def test_hosted_web_search_is_server_tool_use_in_the_response() -> None:
+    # The API runs a hosted search inside the response, so no tool message
+    # answers it. Inspect's OpenAI provider stores it the same way.
     scout_events = _convert(
         [
             _turn_context(),
@@ -502,16 +521,49 @@ def test_web_search_call_emits_self_contained_span() -> None:
                 },
             ),
             _assistant("It is sunny."),
+            _user("thanks"),
+            _assistant("Any time."),
         ]
     )
-    tool_events = [e for e in scout_events if isinstance(e, ToolEvent)]
-    assert len(tool_events) == 1
-    assert tool_events[0].function == "web_search"
-    assert tool_events[0].arguments == {"query": "weather"}
-    # tool span closed (no dangling pending call)
-    span_begins = [e for e in scout_events if isinstance(e, SpanBeginEvent)]
-    span_ends = [e for e in scout_events if isinstance(e, SpanEndEvent)]
-    assert len(span_begins) == len(span_ends) == 1
+    assert _web_searches(scout_events) == [
+        ContentToolUse(
+            tool_type="web_search",
+            id="ws_1",
+            name="search",
+            arguments='{"type": "search", "query": "weather"}',
+            result="",
+        )
+    ]
+    model_events = [e for e in scout_events if isinstance(e, ModelEvent)]
+    first = model_events[0].output
+    assert first.message.tool_calls is None
+    assert first.stop_reason == "stop"
+    assert first.message.text == "It is sunny."
+    assert not any(isinstance(e, (ToolEvent, SpanBeginEvent)) for e in scout_events)
+    # the later request holds the search and nothing waits for an answer
+    assert first.message in model_events[1].input
+
+
+@pytest.mark.parametrize(
+    ("item", "name", "arguments", "error"),
+    [
+        ({"status": "completed"}, "search", '{"type": "search", "query": ""}', None),
+        (
+            {"status": "failed", "action": {"type": "open_page", "url": "u"}},
+            "open_page",
+            '{"type": "open_page", "url": "u"}',
+            "failed",
+        ),
+    ],
+)
+def test_hosted_web_search_without_an_action_or_that_failed(
+    item: dict[str, Any], name: str, arguments: str, error: str | None
+) -> None:
+    scout_events = _convert(
+        [_user("q"), _line("response_item", {"type": "web_search_call", **item})]
+    )
+    (search,) = _web_searches(scout_events)
+    assert (search.name, search.arguments, search.error) == (name, arguments, error)
 
 
 def test_local_shell_call_pairs_with_output() -> None:
@@ -893,11 +945,7 @@ def test_web_searches_without_ids_stay_distinct_across_threads() -> None:
             )
         ]
 
-    searches = [
-        e.id
-        for e in asyncio.run(collect())
-        if isinstance(e, ToolEvent) and e.function == "web_search"
-    ]
+    searches = [search.id for search in _web_searches(asyncio.run(collect()))]
     assert len(searches) == 2 and len(set(searches)) == 2
 
 

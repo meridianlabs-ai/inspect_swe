@@ -63,7 +63,13 @@ from inspect_ai.event import (
     SpanEndEvent,
     ToolEvent,
 )
-from inspect_ai.model import Content, ContentText, ModelOutput, ModelUsage
+from inspect_ai.model import (
+    Content,
+    ContentText,
+    ContentToolUse,
+    ModelOutput,
+    ModelUsage,
+)
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -367,9 +373,10 @@ class _RolloutProcessor:
         ModelEvent is complete when yielded. ``completed`` is when the usage
         record was written. Without one the response ends at its last item.
 
-        Also emits self-contained spans for hosted ``web_search_call`` items
-        (which have no separate output item) and registers pending tool
-        calls for later matching by ``call_id``.
+        A hosted ``web_search_call`` item is server tool use in the output
+        message, as Inspect's OpenAI provider stores it: the API ran it and
+        no output item answers it. Also registers pending tool calls for
+        later matching by ``call_id``.
         """
         if not self.assistant_buffer:
             return []
@@ -380,7 +387,6 @@ class _RolloutProcessor:
         model_call_id = self.model_call_id(first.item, self.buffer_index)
         content: list[Content] = []
         tool_calls: list[ToolCall] = []
-        web_search_events: list[Event] = []
 
         # A call starts when its own item was written: the response's first
         # item can be much earlier (reasoning comes first).
@@ -438,32 +444,20 @@ class _RolloutProcessor:
                     timestamp=timestamp,
                 )
             elif isinstance(item, ResponseWebSearchCall):
-                # Hosted tool: no output item, so emit a self-contained span.
-                action = item.action or {}
-                arguments = {k: v for k, v in action.items() if k != "type"}
                 if item.id:
-                    call_id = item.id
+                    search_id = item.id
                 else:
-                    call_id = f"web_search_{self.thread_id}_{self.web_search_count}"
+                    search_id = f"web_search_{self.thread_id}_{self.web_search_count}"
                     self.web_search_count += 1
-                tool_calls.append(
-                    ToolCall(
-                        id=call_id,
-                        function="web_search",
-                        arguments=arguments,
-                        view=tool_view("web_search", arguments),
-                    )
-                )
-                web_search_events.extend(
-                    _tool_span_events(
-                        span_id=self.span_id("tool", call_id),
-                        call_id=call_id,
-                        function="web_search",
-                        arguments=arguments,
-                        result=item.status or "",
-                        error=None,
-                        timestamp=timestamp,
-                        completed=timestamp,
+                action = item.action or {"type": "search", "query": ""}
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=search_id,
+                        name=str(action.get("type") or "search"),
+                        arguments=json.dumps(action),
+                        result="",
+                        error="failed" if item.status == "failed" else None,
                     )
                 )
 
@@ -508,7 +502,7 @@ class _RolloutProcessor:
         )
         self.accumulated_messages.append(output_message)
 
-        return [model_event, *web_search_events]
+        return [model_event]
 
     # ── boundary items ───────────────────────────────────────────────────
 
