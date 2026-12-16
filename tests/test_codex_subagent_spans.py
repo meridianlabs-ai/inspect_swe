@@ -1087,6 +1087,8 @@ def test_spawn_failed_shapes() -> None:
     errored.error = ToolCallError("unknown", "boom")
     assert spawn_failed(errored)
     assert not spawn_failed(_spawn_result_tool_message("c", '{"agent_id": "t"}'))
+    # text Python cannot read as JSON is not a JSON object either
+    assert spawn_failed(_spawn_result_tool_message("c", "[" * 100_000))
     assert not spawn_failed(
         ChatMessageTool(content="oops", tool_call_id="c", function="wait_agent")
     )

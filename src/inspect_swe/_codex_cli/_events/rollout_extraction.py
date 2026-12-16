@@ -21,8 +21,9 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.tool._tool_call import ToolCall
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from .detection import SUMMARY_PREFIX
+from .detection import JSON_READ_ERRORS, SUMMARY_PREFIX
 from .rollout_models import ResponseReasoning, message_content_kinds
 from .toolview import tool_view
 
@@ -327,7 +328,7 @@ def output_to_result(
         if output.startswith("{"):
             try:
                 parsed = json.loads(output)
-            except json.JSONDecodeError:
+            except JSON_READ_ERRORS:
                 parsed = None
             if (
                 isinstance(parsed, dict)
@@ -377,17 +378,23 @@ def custom_tool_call(call_id: str, name: str, tool_input: str) -> ToolCall:
     )
 
 
+_TOOL_ARGUMENTS = TypeAdapter(dict[str, JsonValue])
+
+
 def parse_arguments(arguments: str) -> dict[str, Any]:
     """Parse a function_call arguments JSON string, tolerating bad JSON."""
     if not arguments:
         return {}
     try:
         parsed = json.loads(arguments)
-    except json.JSONDecodeError:
+    except JSON_READ_ERRORS:
         return {"arguments": arguments}
-    if isinstance(parsed, dict):
-        return parsed
-    return {"arguments": parsed}
+    parsed = parsed if isinstance(parsed, dict) else {"arguments": parsed}
+    try:
+        return _TOOL_ARGUMENTS.validate_python(parsed)
+    except ValidationError:
+        # nested deeper than a tool call's arguments may be
+        return {"arguments": arguments}
 
 
 # ── usage ────────────────────────────────────────────────────────────────

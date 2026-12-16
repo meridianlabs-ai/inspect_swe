@@ -82,7 +82,7 @@ from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.tool._tool import ToolResult
 from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 
-from .detection import SPAWN_AGENT
+from .detection import JSON_READ_ERRORS, SPAWN_AGENT
 from .rollout_extraction import (
     agent_message,
     content_items_to_content,
@@ -209,7 +209,7 @@ def _spawn_result_thread_id(result: str) -> tuple[str | None, str | None]:
     """
     try:
         data = json.loads(result)
-    except (json.JSONDecodeError, TypeError):
+    except (*JSON_READ_ERRORS, TypeError):
         return None, None
     if isinstance(data, dict):
         agent_id = data.get("agent_id")
