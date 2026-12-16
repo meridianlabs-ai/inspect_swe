@@ -2225,3 +2225,44 @@ def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
     assert asyncio.run(convert(inside_span=True)) == asyncio.run(
         convert(inside_span=False)
     )
+
+
+# ── JSON that Python cannot read ─────────────────────────────────────────
+
+_HUGE_INTEGER = "9" * 4301  # over Python's limit for integer strings
+_DEEP_ARRAY = "[" * 100_000 + "]" * 100_000
+
+
+@pytest.mark.parametrize("text", [_HUGE_INTEGER, _DEEP_ARRAY])
+@pytest.mark.parametrize("name", ["shell", "spawn_agent"])
+def test_tool_text_python_cannot_read_as_json_is_kept_as_text(
+    name: str, text: str
+) -> None:
+    arguments = f'{{"n": {text}}}'
+    output = f'{{"n": {text}}}' if name == "shell" else text
+    scout_events = _convert(
+        [
+            _user("q"),
+            _function_call(name, arguments, "c1"),
+            _call_output("c1", output),
+            _assistant("done"),
+        ]
+    )
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert tool_event.arguments == {"arguments": arguments}
+    assert tool_event.result == output
+
+
+def test_wait_agent_with_an_infinite_timeout_converts() -> None:
+    scout_events = _convert(
+        [
+            _user("q"),
+            _function_call(
+                "wait_agent", '{"targets": ["t1"], "timeout_ms": 1e309}', "c1"
+            ),
+            _call_output("c1", "ok"),
+        ]
+    )
+    (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
+    assert tool_event.view is not None
+    assert tool_event.view.content == "- `t1`"

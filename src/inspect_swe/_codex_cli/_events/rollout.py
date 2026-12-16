@@ -78,6 +78,7 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 
 from .detection import SPAWN_AGENT
 from .rollout_extraction import (
+    JSON_READ_ERRORS,
     agent_message,
     content_items_to_content,
     custom_tool_call,
@@ -203,7 +204,7 @@ def _spawn_result_thread_id(result: str) -> tuple[str | None, str | None]:
     """
     try:
         data = json.loads(result)
-    except (json.JSONDecodeError, TypeError):
+    except (*JSON_READ_ERRORS, TypeError):
         return None, None
     if isinstance(data, dict):
         agent_id = data.get("agent_id")

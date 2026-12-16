@@ -309,6 +309,11 @@ def reasoning_to_content(item: ResponseReasoning) -> ContentReasoning | None:
 # ── tool output conversion ───────────────────────────────────────────────
 
 
+# What ``json.loads`` raises on text a tool or the model wrote. Besides bad
+# JSON: an integer longer than Python reads, and nesting past its stack.
+JSON_READ_ERRORS = (ValueError, RecursionError)
+
+
 def output_to_result(
     output: Any,
 ) -> tuple[str | list[Content], int | None]:
@@ -327,7 +332,7 @@ def output_to_result(
         if output.startswith("{"):
             try:
                 parsed = json.loads(output)
-            except json.JSONDecodeError:
+            except JSON_READ_ERRORS:
                 parsed = None
             if (
                 isinstance(parsed, dict)
@@ -383,7 +388,7 @@ def parse_arguments(arguments: str) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(arguments)
-    except json.JSONDecodeError:
+    except JSON_READ_ERRORS:
         return {"arguments": arguments}
     if isinstance(parsed, dict):
         return parsed
