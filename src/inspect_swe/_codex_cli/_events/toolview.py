@@ -71,7 +71,8 @@ def _wait_agent_view(
     timeout_ms = arguments.get("timeout_ms")
     suffix = (
         f"\n\n_timeout: {int(timeout_ms) // 1000}s_"
-        if isinstance(timeout_ms, (int, float)) and math.isfinite(timeout_ms)
+        if isinstance(timeout_ms, int)
+        or (isinstance(timeout_ms, float) and math.isfinite(timeout_ms))
         else ""
     )
     return ToolCallContent(

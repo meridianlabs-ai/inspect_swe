@@ -1,6 +1,8 @@
 """Unit tests for codex rollout → scout event conversion."""
 
 import asyncio
+import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -2229,15 +2231,27 @@ def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
 
 # ── JSON that Python cannot read ─────────────────────────────────────────
 
-_HUGE_INTEGER = "9" * 4301  # over Python's limit for integer strings
 _DEEP_ARRAY = "[" * 100_000 + "]" * 100_000
+# deeper than a ToolEvent's arguments may be
+_NESTED_ARRAY = "[" * 300 + "]" * 300
 
 
-@pytest.mark.parametrize("text", [_HUGE_INTEGER, _DEEP_ARRAY])
+@pytest.fixture
+def int_limit() -> Iterator[str]:
+    """An integer over Python's digit limit, with the limit at its default."""
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield "9" * 4301
+    sys.set_int_max_str_digits(limit)
+
+
+@pytest.mark.parametrize("text", ["huge integer", _DEEP_ARRAY, _NESTED_ARRAY])
 @pytest.mark.parametrize("name", ["shell", "spawn_agent"])
 def test_tool_text_python_cannot_read_as_json_is_kept_as_text(
-    name: str, text: str
+    name: str, text: str, request: pytest.FixtureRequest
 ) -> None:
+    if text == "huge integer":
+        text = request.getfixturevalue("int_limit")
     arguments = f'{{"n": {text}}}'
     output = f'{{"n": {text}}}' if name == "shell" else text
     scout_events = _convert(
@@ -2253,16 +2267,22 @@ def test_tool_text_python_cannot_read_as_json_is_kept_as_text(
     assert tool_event.result == output
 
 
-def test_wait_agent_with_an_infinite_timeout_converts() -> None:
+@pytest.mark.parametrize(
+    ("timeout_ms", "suffix"),
+    [("1e309", ""), ("1" + "0" * 400, f"\n\n_timeout: 1{'0' * 397}s_")],
+)
+def test_wait_agent_with_a_timeout_no_float_holds_converts(
+    timeout_ms: str, suffix: str
+) -> None:
     scout_events = _convert(
         [
             _user("q"),
             _function_call(
-                "wait_agent", '{"targets": ["t1"], "timeout_ms": 1e309}', "c1"
+                "wait_agent", f'{{"targets": ["t1"], "timeout_ms": {timeout_ms}}}', "c1"
             ),
             _call_output("c1", "ok"),
         ]
     )
     (tool_event,) = [e for e in scout_events if isinstance(e, ToolEvent)]
     assert tool_event.view is not None
-    assert tool_event.view.content == "- `t1`"
+    assert tool_event.view.content == f"- `t1`{suffix}"

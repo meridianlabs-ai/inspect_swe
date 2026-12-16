@@ -21,8 +21,9 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.tool._tool_call import ToolCall
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from .detection import SUMMARY_PREFIX
+from .detection import JSON_READ_ERRORS, SUMMARY_PREFIX
 from .rollout_models import ResponseReasoning, message_content_kinds
 from .toolview import tool_view
 
@@ -309,11 +310,6 @@ def reasoning_to_content(item: ResponseReasoning) -> ContentReasoning | None:
 # ── tool output conversion ───────────────────────────────────────────────
 
 
-# What ``json.loads`` raises on text a tool or the model wrote. Besides bad
-# JSON: an integer longer than Python reads, and nesting past its stack.
-JSON_READ_ERRORS = (ValueError, RecursionError)
-
-
 def output_to_result(
     output: Any,
 ) -> tuple[str | list[Content], int | None]:
@@ -382,6 +378,9 @@ def custom_tool_call(call_id: str, name: str, tool_input: str) -> ToolCall:
     )
 
 
+_TOOL_ARGUMENTS = TypeAdapter(dict[str, JsonValue])
+
+
 def parse_arguments(arguments: str) -> dict[str, Any]:
     """Parse a function_call arguments JSON string, tolerating bad JSON."""
     if not arguments:
@@ -390,9 +389,12 @@ def parse_arguments(arguments: str) -> dict[str, Any]:
         parsed = json.loads(arguments)
     except JSON_READ_ERRORS:
         return {"arguments": arguments}
-    if isinstance(parsed, dict):
-        return parsed
-    return {"arguments": parsed}
+    parsed = parsed if isinstance(parsed, dict) else {"arguments": parsed}
+    try:
+        return _TOOL_ARGUMENTS.validate_python(parsed)
+    except ValidationError:
+        # nested deeper than a tool call's arguments may be
+        return {"arguments": arguments}
 
 
 # ── usage ────────────────────────────────────────────────────────────────

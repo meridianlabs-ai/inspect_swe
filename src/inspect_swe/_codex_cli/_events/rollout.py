@@ -76,9 +76,8 @@ from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.tool._tool import ToolResult
 from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 
-from .detection import SPAWN_AGENT
+from .detection import JSON_READ_ERRORS, SPAWN_AGENT
 from .rollout_extraction import (
-    JSON_READ_ERRORS,
     agent_message,
     content_items_to_content,
     custom_tool_call,
