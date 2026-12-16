@@ -2155,32 +2155,30 @@ def test_a_tool_output_without_a_call_id_has_none_before_and_after_a_compaction(
     assert [m.tool_call_id for m in after.input if m.role == "tool"] == [None]
 
 
-def test_a_usage_record_no_response_claims_is_reported(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # Codex bills a response this code read no item of. A compaction call's
-    # record has no items either, and its compacted line claims it.
-    compaction = _usage_record(60)
-    compaction["payload"]["response_id"] = "resp_compact"
-    unread = _usage_record(30)
-    unread["payload"]["response_id"] = "resp_unread"
-    with caplog.at_level("WARNING"):
-        _convert(
-            [
-                _user("q"),
-                _assistant("a"),
-                _usage_record(100),
-                compaction,
-                _compacted(
-                    [],
-                    compaction_response_id="resp_compact",
-                    latest_token_usage_record=compaction["payload"],
-                ),
-                unread,
-            ]
-        )
-    reported = [r.getMessage() for r in caplog.records if "Usage record" in r.message]
-    assert len(reported) == 1 and reported[0].endswith("resp_unread")
+def test_a_response_codex_kept_no_item_of_is_a_model_call_with_its_usage() -> None:
+    # A message the user sends mid-turn stops the response on its way. Codex
+    # discards what had arrived and still writes the usage record.
+    scout_events = _convert(
+        [
+            _session_meta("thread-1"),
+            _user("q"),
+            _function_call("shell", "{}", "c1"),
+            _usage_record(100),
+            _call_output("c1", "ok"),
+            _usage_record(30),
+            _user("do this instead"),
+            _assistant("a"),
+            _usage_record(140),
+        ]
+    )
+    first, stopped, last = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _total_tokens(scout_events) == [100, 30, 140]
+    assert stopped.output.choices == []
+    assert stopped.model == "gpt-record"
+    assert _roles_and_texts(stopped)[-1] == ("tool", "ok")
+    # nothing of the stopped response is in the next request
+    assert [m.role for m in last.input] == ["user", "assistant", "tool", "user"]
+    assert len({first.uuid, stopped.uuid, last.uuid}) == 3
 
 
 def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:

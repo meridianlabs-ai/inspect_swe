@@ -859,14 +859,36 @@ class _RolloutProcessor:
         output holds the usage and no message, because what the model
         returned is not an assistant turn.
         """
+        return self._call_without_output(record, timestamp, call_id, "compaction")
+
+    def stopped_call(
+        self, record: TokenUsageRecord, timestamp: datetime, index: int
+    ) -> ModelEvent:
+        """The model call of a response codex kept no item of.
+
+        A message the user sends mid-turn stops the response on its way.
+        Codex discards what had arrived and still writes the usage record,
+        so the call has its usage and no message.
+        """
+        return self._call_without_output(
+            record, timestamp, self.position_id(index), None
+        )
+
+    def _call_without_output(
+        self,
+        record: TokenUsageRecord,
+        timestamp: datetime,
+        call_id: str,
+        origin: Literal["compaction"] | None,
+    ) -> ModelEvent:
         model = record.model or self.current_model or "unknown"
         return ModelEvent(
             uuid=call_id,
             model=model,
-            origin="compaction",
+            origin=origin,
             input=list(self.accumulated_messages),
             tools=[],
-            tool_choice="none",
+            tool_choice="none" if origin else "auto",
             config=GenerateConfig(),
             output=ModelOutput(model=model, usage=usage_from_tokens(record.usage)),
             timestamp=timestamp,
@@ -1378,10 +1400,7 @@ async def _convert(
             if total is not None:
                 proc.context_tokens = total.total_tokens
             if not ended_response and not makes_compaction(index):
-                logger.warning(
-                    "Usage record with no response items, so its tokens are "
-                    f"not counted: {event.response_id}"
-                )
+                yield proc.stopped_call(event, timestamp, index)
         elif isinstance(event, SubAgentActivityEvent):
             proc.process_sub_agent_activity(event, timestamp)
         elif isinstance(event, CompactedEvent):
