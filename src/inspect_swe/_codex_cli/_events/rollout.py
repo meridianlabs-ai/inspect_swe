@@ -455,7 +455,7 @@ class _RolloutProcessor:
                         tool_type="web_search",
                         id=search_id,
                         name=str(action.get("type") or "search"),
-                        arguments=json.dumps(action),
+                        arguments=json.dumps(action, ensure_ascii=False),
                         result="",
                         error="failed" if item.status == "failed" else None,
                     )

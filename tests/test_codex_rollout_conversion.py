@@ -517,7 +517,7 @@ def test_hosted_web_search_is_server_tool_use_in_the_response() -> None:
                     "type": "web_search_call",
                     "id": "ws_1",
                     "status": "completed",
-                    "action": {"type": "search", "query": "weather"},
+                    "action": {"type": "search", "query": "météo"},
                 },
             ),
             _assistant("It is sunny."),
@@ -530,7 +530,7 @@ def test_hosted_web_search_is_server_tool_use_in_the_response() -> None:
             tool_type="web_search",
             id="ws_1",
             name="search",
-            arguments='{"type": "search", "query": "weather"}',
+            arguments='{"type": "search", "query": "météo"}',
             result="",
         )
     ]
