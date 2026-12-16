@@ -235,8 +235,7 @@ class _RolloutProcessor:
         # Position of each review's start → the thread that did the review
         self.review_threads = review_threads or {}
 
-        # The thread's base instructions, where no line of the rollout has
-        # them as a message (see ``_base_instructions``)
+        # The thread's base instructions, from ``session_meta`` (see ``request``)
         self.base_instructions: str | None = None
         # Compactions so far. Each one starts a new history.
         self.compactions: int = 0
@@ -335,21 +334,26 @@ class _RolloutProcessor:
         return self.request(self.accumulated_messages[:end])
 
     def request(self, messages: Sequence[ChatMessage]) -> list[ChatMessage]:
-        """A request's messages, after the thread's base instructions.
+        """A request's messages, with the thread's base instructions first.
 
-        The instructions get a new id in each history a compaction starts,
-        as the message has that current codex writes for them: an importer
-        that joins the histories then has no id twice.
+        Codex sends the instructions with every request. For a model that
+        takes its tools incrementally it also writes them as a developer
+        message (codex 0.165 on), and a compaction keeps that message. A
+        history without the message gets one here.
+
+        The message gets a new id in each history a compaction starts, as
+        the one codex writes has: an importer that joins the histories then
+        has no id twice.
         """
-        if self.base_instructions is None:
+        base = self.base_instructions
+        if base is None or any(
+            message.role == "system" and message.text == base for message in messages
+        ):
             return list(messages)
         message_id = f"{self.thread_id}-base-instructions"
         if self.compactions:
             message_id += f"-{self.compactions}"
-        return [
-            ChatMessageSystem(id=message_id, content=self.base_instructions),
-            *messages,
-        ]
+        return [ChatMessageSystem(id=message_id, content=base), *messages]
 
     def _sequence(self, position: int) -> int:
         message_id = self.accumulated_messages[position].id
@@ -1136,6 +1140,8 @@ async def process_rollout_events(
         ids taken from the rollout items they came from. Where the file
         has none, the id is the thread id plus the item's position in
         ``events``, so converting the same rollout again gives the same ids.
+        The base-instructions message, which no item holds, is named
+        after the thread.
         The events are a record of a session that ran elsewhere: none of
         them belongs to an Inspect span the caller is in.
     """
@@ -1153,7 +1159,8 @@ async def process_rollout_events(
         review_threads=_review_threads(events, thread_id),
     )
 
-    proc.base_instructions = _base_instructions(events, meta)
+    if meta and meta.base_instructions:
+        proc.base_instructions = meta.base_instructions.text or None
 
     # A sub-agent's rollout starts with its parent's history. Replay it for
     # the messages only: the parent's own rollout has the events.
@@ -1227,25 +1234,6 @@ def _session_meta(events: Sequence[RolloutEvent]) -> SessionMetaEvent | None:
     fork-copied files have a second one.
     """
     return next((e for e in events if isinstance(e, SessionMetaEvent)), None)
-
-
-def _base_instructions(
-    events: Sequence[RolloutEvent], meta: SessionMetaEvent | None
-) -> str | None:
-    """The thread's base instructions, if ``session_meta`` alone has them.
-
-    Codex sends them with every request. Since 0.165 it also writes them
-    as the thread's first developer message, and a compaction keeps that
-    message. Before, no line but ``session_meta`` has them.
-    """
-    text = meta.base_instructions.text if meta and meta.base_instructions else ""
-    if not text:
-        return None
-    for event in events:
-        if isinstance(event, ResponseMessage) and event.role != "assistant":
-            if content_items_to_content(event.content) == text:
-                return None
-    return text
 
 
 def _legacy_until(events: Sequence[RolloutEvent]) -> int:

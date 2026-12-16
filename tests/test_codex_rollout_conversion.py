@@ -2279,3 +2279,60 @@ def test_base_instructions_the_rollout_holds_as_a_message_are_not_repeated() -> 
     )
     (model_event,) = [e for e in scout_events if isinstance(e, ModelEvent)]
     assert _system_texts(model_event) == ["You are Codex."]
+
+
+def test_base_instructions_a_compaction_kept_as_a_message_are_not_repeated() -> None:
+    # A thread from before 0.165 that current codex resumes and compacts:
+    # the new history holds the instructions as a message.
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _compacted([_history_message("developer", "You are Codex.")]),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(before) == _system_texts(after) == ["You are Codex."]
+
+
+def test_base_instructions_start_a_compaction_calls_input() -> None:
+    record = {"response_id": "resp_compact", "usage": {"total_tokens": 100}}
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _usage_record(50),
+            _line("token_usage_record", record),
+            _compacted(
+                [],
+                compaction_response_id="resp_compact",
+                latest_token_usage_record=record,
+            ),
+        ]
+    )
+    (call,) = [
+        e
+        for e in scout_events
+        if isinstance(e, ModelEvent) and e.origin == "compaction"
+    ]
+    assert _system_texts(call) == ["You are Codex."]
+
+
+def test_base_instructions_get_a_new_id_after_an_encrypted_compaction() -> None:
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _line("response_item", {"type": "compaction", "encrypted_content": "xyz"}),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert before.input[0].id == "thread-1-base-instructions"
+    assert after.input[0].id == "thread-1-base-instructions-1"
