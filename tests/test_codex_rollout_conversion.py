@@ -2225,3 +2225,57 @@ def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
     assert asyncio.run(convert(inside_span=True)) == asyncio.run(
         convert(inside_span=False)
     )
+
+
+# ── base instructions ────────────────────────────────────────────────────
+
+
+def _meta_with_base_instructions(text: str) -> dict[str, Any]:
+    return _line(
+        "session_meta", {"id": "thread-1", "base_instructions": {"text": text}}
+    )
+
+
+def _developer(text: str) -> dict[str, Any]:
+    return _line("response_item", _history_message("developer", text))
+
+
+def _system_texts(event: ModelEvent) -> list[str]:
+    return [message.text for message in event.input if message.role == "system"]
+
+
+def test_base_instructions_in_session_meta_start_every_model_input() -> None:
+    # Codex before 0.165 keeps its base instructions in session_meta only.
+    # They are the request's instructions, also after a compaction.
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _developer("<permissions>p1</permissions>"),
+            _user("q1"),
+            _assistant("a1"),
+            _compacted(
+                [_history_message("developer", "<permissions>p2</permissions>")]
+            ),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(before) == ["You are Codex.", "<permissions>p1</permissions>"]
+    assert _system_texts(after) == ["You are Codex.", "<permissions>p2</permissions>"]
+    # scout joins the two sides into one list, where an id can be used once
+    assert before.input[0].id == "thread-1-base-instructions"
+    assert after.input[0].id == "thread-1-base-instructions-1"
+
+
+def test_base_instructions_the_rollout_holds_as_a_message_are_not_repeated() -> None:
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _developer("You are Codex."),
+            _user("q"),
+            _assistant("a"),
+        ]
+    )
+    (model_event,) = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(model_event) == ["You are Codex."]

@@ -235,6 +235,11 @@ class _RolloutProcessor:
         # Position of each review's start → the thread that did the review
         self.review_threads = review_threads or {}
 
+        # The thread's base instructions, where no line of the rollout has
+        # them as a message (see ``_base_instructions``)
+        self.base_instructions: str | None = None
+        # Compactions so far. Each one starts a new history.
+        self.compactions: int = 0
         self.accumulated_messages: list[ChatMessage] = []
         # Message id → its item's place in codex's history (see sampled_input)
         self.sequences: dict[str, int] = {}
@@ -327,7 +332,24 @@ class _RolloutProcessor:
         if sampled is not None:
             while end > 0 and self._sequence(end - 1) > sampled:
                 end -= 1
-        return self.accumulated_messages[:end]
+        return self.request(self.accumulated_messages[:end])
+
+    def request(self, messages: Sequence[ChatMessage]) -> list[ChatMessage]:
+        """A request's messages, after the thread's base instructions.
+
+        The instructions get a new id in each history a compaction starts,
+        as the message has that current codex writes for them: an importer
+        that joins the histories then has no id twice.
+        """
+        if self.base_instructions is None:
+            return list(messages)
+        message_id = f"{self.thread_id}-base-instructions"
+        if self.compactions:
+            message_id += f"-{self.compactions}"
+        return [
+            ChatMessageSystem(id=message_id, content=self.base_instructions),
+            *messages,
+        ]
 
     def _sequence(self, position: int) -> int:
         message_id = self.accumulated_messages[position].id
@@ -835,6 +857,7 @@ class _RolloutProcessor:
             )
         )
 
+        self.compactions += 1
         if history is not None:
             self.accumulated_messages = history.messages
             self.user_turn_starts = history.user_turn_starts
@@ -864,7 +887,7 @@ class _RolloutProcessor:
             uuid=call_id,
             model=model,
             origin="compaction",
-            input=list(self.accumulated_messages),
+            input=self.request(self.accumulated_messages),
             tools=[],
             tool_choice="none",
             config=GenerateConfig(),
@@ -882,6 +905,7 @@ class _RolloutProcessor:
             metadata={"encrypted": True},
             timestamp=timestamp,
         )
+        self.compactions += 1
         self.accumulated_messages = []
         self.user_turn_starts = []
         return [compaction]
@@ -1129,6 +1153,8 @@ async def process_rollout_events(
         review_threads=_review_threads(events, thread_id),
     )
 
+    proc.base_instructions = _base_instructions(events, meta)
+
     # A sub-agent's rollout starts with its parent's history. Replay it for
     # the messages only: the parent's own rollout has the events.
     own_start = _own_history_start(events, meta)
@@ -1201,6 +1227,25 @@ def _session_meta(events: Sequence[RolloutEvent]) -> SessionMetaEvent | None:
     fork-copied files have a second one.
     """
     return next((e for e in events if isinstance(e, SessionMetaEvent)), None)
+
+
+def _base_instructions(
+    events: Sequence[RolloutEvent], meta: SessionMetaEvent | None
+) -> str | None:
+    """The thread's base instructions, if ``session_meta`` alone has them.
+
+    Codex sends them with every request. Since 0.165 it also writes them
+    as the thread's first developer message, and a compaction keeps that
+    message. Before, no line but ``session_meta`` has them.
+    """
+    text = meta.base_instructions.text if meta and meta.base_instructions else ""
+    if not text:
+        return None
+    for event in events:
+        if isinstance(event, ResponseMessage) and event.role != "assistant":
+            if content_items_to_content(event.content) == text:
+                return None
+    return text
 
 
 def _legacy_until(events: Sequence[RolloutEvent]) -> int:

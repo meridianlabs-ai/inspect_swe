@@ -72,6 +72,14 @@ class HistoryBase(BaseModel):
     end_ordinal_exclusive: int
 
 
+class BaseInstructions(BaseModel):
+    """The instructions codex sends with every request of a thread."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    text: str = ""
+
+
 # Sub-agent threads codex starts for its own housekeeping
 _INTERNAL_SUBAGENTS = ("compact", "memory_consolidation")
 # The thread that reviews an approval request has a kind codex names itself
@@ -116,6 +124,7 @@ class SessionMetaEvent(RolloutEvent):
     # lines start at this ordinal.
     subagent_history_start_ordinal: int | None = None
     git: GitInfo | None = None
+    base_instructions: BaseInstructions | None = None
 
     @model_validator(mode="wrap")
     @classmethod
