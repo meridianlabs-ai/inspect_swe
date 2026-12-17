@@ -362,22 +362,42 @@ Multi-turn (`multi_call`), `attempts`, and retries of uncaught errors relaunch
 the CLI. Use the CLI's resume mechanism so that the model sees the full history
 through the bridge (d4ae16b), and:
 
-- don't send the system prompt again on resume; it doubled on every turn
-  (#64);
+- keep the original caller instructions in the CLI's native instruction
+  carrier. Set them up on a fresh launch and reuse the saved instructions on
+  resume. If a CLI needs a per-launch flag to preserve those instructions
+  across compaction, pass the original text captured for that session (#203).
+  The bridge's system messages can already include the CLI's own prompt (#64);
 - if the CLI rebuilds environment-dependent parts of its system prompt on
   resume, pin the root system prompt to its first value (#142,
   `_claude_code/systemprompt.py` `pin_system_prompt_filter`). Otherwise every
   turn misses the prompt cache, and the agent can notice that it was restarted;
 - reset the consumer state per attempt (C3).
 
+For headless adapters, resume the exact native session owned by this agent
+instance and sample. Keep its ID in the sample store and isolate the state and
+launch files the adapter provisions. Honor explicit paths for existing native
+state. Where supported, `resume_session_id` attaches to an existing native
+session on the first headless call, with the same meaning as the ACP parameter
+in #69. Validate it using the CLI's native ID format. Raise before launching if
+the requested or owned session is missing, including if it disappears during
+setup. A fresh start would lose history while the Inspect log still shows it.
+Check active limits again immediately before dispatch.
+
+For `mini_swe_agent`, render caller instructions in the native system template
+on a fresh launch. On resume, replay that trajectory and add the new user task
+with its exit reminder so the agent submits for that turn.
+
 *Verify:* in a multi-turn run, each turn's system prompt is byte-identical, and
-the history is not duplicated.
+each earlier message appears once. Test two instances sharing one sandbox,
+explicit attachment, and refusal before launch with a missing session (#337).
 
 **C8. SHOULD: support checkpoint and resume.**
 `claude_code` and `codex_cli` run the bridge under `checkpointer()`: they pass
 `checkpointer=cp`, return early on `cp.attempt == "resume_for_scoring"`, and
 `cp.track(...)` the session id and attempt count. A new agent should do the
 same or state that it doesn't support checkpointing.
+Test that checkpoint restore reopens the saved native session rather than one
+owned by a different sample.
 
 **C9. MUST: make exits and refusals map to scoreable outcomes.**
 A refusal the bridge has already recorded must not turn into a sample error
@@ -416,6 +436,13 @@ context counters, and tool lists that change mid-run.
 every main-thread call, including the final answer, is a turn and not a
 `utility` span. A unit test over recorded requests is enough; the viewer just
 renders what `timeline_build()` returns.
+
+When adding native session attribution (#337), record the ID on the headless
+launch's `ModelEvent` metadata and preserve existing span attribution. Emit
+events when they occur. If the ID arrives later, update the earlier events in
+place with `transcript()._event_updated(event)`. Installing a sink on a bridge
+that previously had none replaces its live partial-output snapshots. Verify
+that an event emitted before the ID was known is updated in its original span.
 
 ## D. Feature parity
 
