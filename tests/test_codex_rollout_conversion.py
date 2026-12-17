@@ -2275,6 +2275,157 @@ def test_conversion_inside_an_inspect_span_gives_the_same_events() -> None:
     )
 
 
+# ── base instructions ────────────────────────────────────────────────────
+
+
+def _meta_with_base_instructions(text: str) -> dict[str, Any]:
+    return _line(
+        "session_meta", {"id": "thread-1", "base_instructions": {"text": text}}
+    )
+
+
+def _developer(text: str) -> dict[str, Any]:
+    return _line("response_item", _history_message("developer", text))
+
+
+def _base_message(text: str) -> dict[str, Any]:
+    """The developer message codex writes its base instructions as."""
+    return {
+        **_history_message("developer", text),
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": ["model.base_instructions"]
+        },
+    }
+
+
+def _system_texts(event: ModelEvent) -> list[str]:
+    return [message.text for message in event.input if message.role == "system"]
+
+
+def test_base_instructions_in_session_meta_start_every_model_input() -> None:
+    # Codex before 0.165 keeps its base instructions in session_meta only.
+    # They are the request's instructions, also after a compaction.
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _developer("<permissions>p1</permissions>"),
+            _user("q1"),
+            _assistant("a1"),
+            _compacted(
+                [_history_message("developer", "<permissions>p2</permissions>")]
+            ),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(before) == ["You are Codex.", "<permissions>p1</permissions>"]
+    assert _system_texts(after) == ["You are Codex.", "<permissions>p2</permissions>"]
+    # scout joins the two sides into one list, where an id can be used once
+    assert before.input[0].id == "thread-1-base-instructions"
+    assert after.input[0].id == "thread-1-base-instructions-1"
+
+
+@pytest.mark.parametrize("text", ["You are Codex.", "You are Codex, on a new model."])
+def test_base_instructions_the_rollout_holds_as_a_message_are_not_added(
+    text: str,
+) -> None:
+    # Codex renders the message for the model in use, so its text can differ
+    # from the one session_meta recorded when the thread started.
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _line("response_item", _base_message(text)),
+            _user("q"),
+            _assistant("a"),
+        ]
+    )
+    (model_event,) = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(model_event) == [text]
+
+
+@pytest.mark.parametrize("text", ["You are Codex.", "You are Codex, on a new model."])
+def test_base_instructions_a_compaction_kept_as_a_message_are_not_added(
+    text: str,
+) -> None:
+    # A thread from before 0.165 that current codex resumes and compacts:
+    # the new history holds the instructions as a message.
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _compacted([_base_message(text)]),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert _system_texts(before) == ["You are Codex."]
+    assert _system_texts(after) == [text]
+
+
+def test_base_instructions_start_a_compaction_calls_input() -> None:
+    record = {"response_id": "resp_compact", "usage": {"total_tokens": 100}}
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _usage_record(50),
+            _line("token_usage_record", record),
+            _compacted(
+                [],
+                compaction_response_id="resp_compact",
+                latest_token_usage_record=record,
+            ),
+        ]
+    )
+    (call,) = [
+        e
+        for e in scout_events
+        if isinstance(e, ModelEvent) and e.origin == "compaction"
+    ]
+    assert _system_texts(call) == ["You are Codex."]
+
+
+def test_base_instructions_get_a_new_id_after_an_encrypted_compaction() -> None:
+    scout_events = _convert(
+        [
+            _meta_with_base_instructions("You are Codex."),
+            _user("q1"),
+            _assistant("a1"),
+            _line("response_item", {"type": "compaction", "encrypted_content": "xyz"}),
+            _user("q2"),
+            _assistant("a2"),
+        ]
+    )
+    before, after = [e for e in scout_events if isinstance(e, ModelEvent)]
+    assert before.input[0].id == "thread-1-base-instructions"
+    assert after.input[0].id == "thread-1-base-instructions-1"
+
+
+def test_base_instructions_a_sub_agent_copied_from_its_parent_are_not_added() -> None:
+    lines = _numbered(
+        [
+            _line(
+                "session_meta",
+                {
+                    "id": "child",
+                    "base_instructions": {"text": "You are Codex."},
+                    "subagent_history_start_ordinal": 3,
+                },
+            ),
+            _line("response_item", _base_message("You are Codex, the parent.")),
+            _user("parent q"),
+            _user("child task"),
+            _assistant("done"),
+        ]
+    )
+    (model_event,) = [e for e in _convert(lines) if isinstance(e, ModelEvent)]
+    assert _system_texts(model_event) == ["You are Codex, the parent."]
+
+
 # ── JSON that Python cannot read ─────────────────────────────────────────
 
 _DEEP_ARRAY = "[" * 100_000 + "]" * 100_000

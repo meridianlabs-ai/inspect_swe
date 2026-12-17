@@ -87,6 +87,7 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 
 from .detection import JSON_READ_ERRORS, SPAWN_AGENT
 from .rollout_extraction import (
+    BASE_INSTRUCTIONS_KIND,
     agent_message,
     content_items_to_content,
     custom_tool_call,
@@ -244,6 +245,12 @@ class _RolloutProcessor:
         # Position of each review's start → the thread that did the review
         self.review_threads = review_threads or {}
 
+        # The thread's base instructions, from ``session_meta`` (see ``request``)
+        self.base_instructions: str | None = None
+        # Ids of the messages codex wrote its base instructions as
+        self.base_instructions_ids: set[str] = set()
+        # Compactions so far. Each one starts a new history.
+        self.compactions: int = 0
         self.accumulated_messages: list[ChatMessage] = []
         # Message id → its item's place in codex's history (see sampled_input)
         self.sequences: dict[str, int] = {}
@@ -336,7 +343,35 @@ class _RolloutProcessor:
         if sampled is not None:
             while end > 0 and self._sequence(end - 1) > sampled:
                 end -= 1
-        return self.accumulated_messages[:end]
+        return self.request(self.accumulated_messages[:end])
+
+    def request(self, messages: Sequence[ChatMessage]) -> list[ChatMessage]:
+        """A request's messages, with the thread's base instructions first.
+
+        Codex sends the instructions with every request. For a model that
+        takes its tools incrementally it also writes them as a developer
+        message (codex 0.165 on), marked as such, and a compaction keeps
+        that message. A history without the message gets one here, with
+        the text ``session_meta`` has.
+
+        The message is known by its mark and not by its text: codex renders
+        it for the model in use, which a thread can change.
+
+        The message added here gets a new id in each history a compaction
+        starts, as the one codex writes has: an importer that joins the
+        histories then has no id twice.
+        """
+        if self.base_instructions is None or any(
+            message.id in self.base_instructions_ids for message in messages
+        ):
+            return list(messages)
+        message_id = f"{self.thread_id}-base-instructions"
+        if self.compactions:
+            message_id += f"-{self.compactions}"
+        return [
+            ChatMessageSystem(id=message_id, content=self.base_instructions),
+            *messages,
+        ]
 
     def _sequence(self, position: int) -> int:
         message_id = self.accumulated_messages[position].id
@@ -524,6 +559,8 @@ class _RolloutProcessor:
         kinds = event.content_kinds
         if starts_user_turn(event.role, converted, kinds):
             self.user_turn_starts.append(len(self.accumulated_messages))
+        if BASE_INSTRUCTIONS_KIND in kinds:
+            self.base_instructions_ids.add(message_id)
         if is_instruction_message(event.role, converted, kinds):
             self.accumulate(ChatMessageSystem(id=message_id, content=converted), event)
         else:
@@ -832,8 +869,10 @@ class _RolloutProcessor:
             )
         )
 
+        self.compactions += 1
         if history is not None:
             self.accumulated_messages = history.messages
+            self.base_instructions_ids.update(history.base_instructions_ids)
             self.user_turn_starts = history.user_turn_starts
         else:
             # Codex re-injects the summary as a user-role bridge message
@@ -884,7 +923,7 @@ class _RolloutProcessor:
             uuid=call_id,
             model=model,
             origin=origin,
-            input=list(self.accumulated_messages),
+            input=self.request(self.accumulated_messages),
             tools=[],
             tool_choice="none" if origin else "auto",
             config=GenerateConfig(),
@@ -902,6 +941,7 @@ class _RolloutProcessor:
             metadata={"encrypted": True},
             timestamp=timestamp,
         )
+        self.compactions += 1
         self.accumulated_messages = []
         self.user_turn_starts = []
         return [compaction]
@@ -1132,6 +1172,8 @@ async def process_rollout_events(
         ids taken from the rollout items they came from. Where the file
         has none, the id is the thread id plus the item's position in
         ``events``, so converting the same rollout again gives the same ids.
+        The base-instructions message, which no item holds, is named
+        after the thread.
         The events are a record of a session that ran elsewhere: none of
         them belongs to an Inspect span the caller is in.
     """
@@ -1149,6 +1191,9 @@ async def process_rollout_events(
         review_threads=_review_threads(events, thread_id),
     )
 
+    if meta and meta.base_instructions:
+        proc.base_instructions = meta.base_instructions.text or None
+
     # A sub-agent's rollout starts with its parent's history. Replay it for
     # the messages only: the parent's own rollout has the events.
     own_start = _own_history_start(events, meta)
@@ -1157,6 +1202,7 @@ async def process_rollout_events(
         async for _ in _convert(inherited, events, 0, own_start):
             pass
         proc.accumulated_messages = inherited.accumulated_messages
+        proc.base_instructions_ids = inherited.base_instructions_ids
         proc.user_turn_starts = inherited.user_turn_starts
         proc.current_model = inherited.current_model
         proc.last_timestamp = inherited.last_timestamp

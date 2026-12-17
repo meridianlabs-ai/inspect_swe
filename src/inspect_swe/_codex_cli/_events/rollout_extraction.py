@@ -441,10 +441,17 @@ def usage_from_tokens(tokens: dict[str, Any]) -> ModelUsage | None:
 # ── replacement history conversion ───────────────────────────────────────
 
 
+# What codex says a message's content is where the message is the thread's
+# base instructions (see ``message_content_kinds``)
+BASE_INSTRUCTIONS_KIND = "model.base_instructions"
+
+
 class ReplacementHistory(NamedTuple):
     """A compaction's replacement history as chat messages."""
 
     messages: list[ChatMessage]
+    base_instructions_ids: list[str]
+    """Ids of the messages codex wrote its base instructions as."""
     user_turn_starts: list[int]
     """Positions in ``messages`` where a user turn starts (see ``starts_user_turn``)."""
     encrypted: bool
@@ -470,6 +477,7 @@ def history_to_messages(
     compaction, so it can't share the id of the first.
     """
     messages: list[ChatMessage] = []
+    base_instructions_ids: list[str] = []
     user_turn_starts: list[int] = []
     encrypted = False
     # Kept call id → the function called
@@ -534,6 +542,8 @@ def history_to_messages(
             )
             if starts_user_turn(role, converted, kinds):
                 user_turn_starts.append(len(messages))
+            if BASE_INSTRUCTIONS_KIND in kinds:
+                base_instructions_ids.append(message_id)
             if role == "assistant":
                 messages.append(ChatMessageAssistant(id=message_id, content=converted))
             elif is_instruction_message(role, converted, kinds):
@@ -541,7 +551,10 @@ def history_to_messages(
             else:
                 messages.append(ChatMessageUser(id=message_id, content=converted))
     return ReplacementHistory(
-        messages=messages, user_turn_starts=user_turn_starts, encrypted=encrypted
+        messages=messages,
+        base_instructions_ids=base_instructions_ids,
+        user_turn_starts=user_turn_starts,
+        encrypted=encrypted,
     )
 
 
