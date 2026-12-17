@@ -1,5 +1,6 @@
 """Tests for the OpenCode agent install/setup utilities."""
 
+import json
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, patch
@@ -123,16 +124,45 @@ def test_opencode_resolve_version_resolves_alias_with_a_single_api_call() -> Non
     with (
         patch.object(
             agentbinary,
-            "_fetch_latest_release",
-            AsyncMock(return_value=_RELEASE_ASSETS),
-        ) as mock_fetch_latest,
+            "download_text_file",
+            AsyncMock(return_value=json.dumps(_RELEASE_ASSETS)),
+        ) as mock_download,
         patch.object(
             agentbinary, "_fetch_release_assets", AsyncMock()
         ) as mock_fetch_assets,
     ):
         resolved = anyio.run(source.resolve_version, "stable", "linux-x64")
-    mock_fetch_latest.assert_awaited_once()
+    mock_download.assert_awaited_once()
+    assert mock_download.await_args is not None
+    assert mock_download.await_args.args[0].endswith("/releases/latest")
     mock_fetch_assets.assert_not_awaited()
+    assert resolved.version == "1.14.30"
+    assert resolved.expected_checksum == "baseline-x64"
+
+
+def test_opencode_resolve_version_skips_non_cli_latest_release() -> None:
+    # anomalyco/opencode is a monorepo that also publishes other components'
+    # releases (process-daemon-v*, cli-rs-v*). On 2026-12-17 GitHub's "latest"
+    # release pointed at process-daemon-v0.6.1, which has no CLI assets, and
+    # every "stable"/"latest" OpenCode install failed. An alias must resolve
+    # to the newest stable CLI (vX.Y.Z) release, compared numerically, even
+    # when "latest" is some other component.
+    process_daemon = {"tag_name": "process-daemon-v0.6.1", "assets": []}
+    releases = [
+        process_daemon,
+        {"tag_name": "cli-rs-v0.1.0-preview.6", "prerelease": True, "assets": []},
+        {"tag_name": "v9.0.0", "prerelease": True, "assets": []},
+        {"tag_name": "v9.1.0", "draft": True, "assets": []},
+        {"tag_name": "v1.14.29", "assets": []},
+        _RELEASE_ASSETS,
+        {"tag_name": "v1.9.99", "assets": []},
+    ]
+    source = agentbinary.opencode_binary_source()
+    with patch.object(agentbinary, "download_text_file", AsyncMock()) as mock_download:
+        mock_download.side_effect = lambda url: json.dumps(
+            process_daemon if url.endswith("/releases/latest") else releases
+        )
+        resolved = anyio.run(source.resolve_version, "stable", "linux-x64")
     assert resolved.version == "1.14.30"
     assert resolved.expected_checksum == "baseline-x64"
 
