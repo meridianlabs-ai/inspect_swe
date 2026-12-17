@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -59,9 +60,10 @@ def opencode_binary_source() -> AgentBinarySource:
         # lookup. Halving the request count also halves how often a sample
         # queued behind a rate-limited neighbor has to repeat the exact call
         # that just failed. A pinned version still needs its own,
-        # unavoidable per-tag lookup.
+        # unavoidable per-tag lookup. (Only when "latest" is not a CLI
+        # release does _fetch_latest_cli_release need a second call.)
         if version in ["stable", "latest"]:
-            release = await _fetch_latest_release()
+            release = await _fetch_latest_cli_release()
             version = str(release["tag_name"]).lstrip("v")
         else:
             release = await _fetch_release_assets(version)
@@ -148,11 +150,42 @@ def _asset_name_candidates(platform: SandboxPlatform) -> list[str]:
     return [f"opencode-{platform}.tar.gz"]
 
 
-async def _fetch_latest_release() -> dict[str, Any]:
-    """Fetch the latest opencode release, tag and assets together."""
-    latest_url = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
-    result: dict[str, Any] = json.loads(await download_text_file(latest_url))
-    return result
+# CLI releases are tagged vX.Y.Z. anomalyco/opencode is a monorepo that also
+# publishes other components' releases (process-daemon-v*, cli-rs-v*), which
+# upstream's own tooling skips by this same pattern.
+_CLI_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+async def _fetch_latest_cli_release() -> dict[str, Any]:
+    """Fetch the latest opencode CLI release, tag and assets together."""
+    releases_url = "https://api.github.com/repos/anomalyco/opencode/releases"
+    latest: dict[str, Any] = json.loads(
+        await download_text_file(f"{releases_url}/latest")
+    )
+    if _CLI_TAG.match(str(latest["tag_name"])):
+        return latest
+
+    # GitHub's "latest" release is normally the newest CLI release, but on
+    # 2026-12-17 it pointed at process-daemon-v0.6.1 for a while. Fall back
+    # to the newest CLI release among the most recent releases. The listing
+    # is large (release notes plus ~25 assets each), so it is only fetched
+    # when "latest" is not a CLI release.
+    releases: list[dict[str, Any]] = json.loads(
+        await download_text_file(f"{releases_url}?per_page=30")
+    )
+    cli_releases = [
+        (tuple(int(part) for part in match.groups()), release)
+        for release in releases
+        if not release.get("draft") and not release.get("prerelease")
+        if (match := _CLI_TAG.match(str(release["tag_name"])))
+    ]
+    if not cli_releases:
+        raise RuntimeError(
+            f"No opencode CLI release found: latest release is "
+            f"{latest['tag_name']} and no vX.Y.Z release is among the "
+            f"{len(releases)} most recent"
+        )
+    return max(cli_releases, key=lambda item: item[0])[1]
 
 
 async def _fetch_release_assets(version: str) -> dict[str, Any]:
