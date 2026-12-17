@@ -163,7 +163,7 @@ A few caveats:
 
 Pass the previous turn's state back to the same `codex_cli()` agent in the same Inspect store to resume its session. When starting a new headless session, the agent writes the system messages and `system_prompt` to `AGENTS.md` in its Codex home. Resumed turns reuse that file. Independent stores get separate default homes even when they share an agent and sandbox. If you set a home explicitly, give concurrent workers different directories so they do not overwrite each other's instructions or bridge configuration.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the `.jsonl` or `.jsonl.zst` rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

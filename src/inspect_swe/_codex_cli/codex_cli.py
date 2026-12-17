@@ -1168,8 +1168,13 @@ async def _require_session(
         [
             "-type",
             "f",
+            "(",
             "-name",
             f"rollout-*-{session_id}.jsonl",
+            "-o",
+            "-name",
+            f"rollout-*-{session_id}.jsonl.zst",
+            ")",
             "-print",
             "-quit",
         ],

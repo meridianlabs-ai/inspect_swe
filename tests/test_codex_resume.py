@@ -64,7 +64,11 @@ class CodexSandbox:
                     path
                     for path in self.files
                     if path.startswith(f"{cmd[4]}/")
-                    and PurePosixPath(path).match(cmd[cmd.index("-name") + 1])
+                    and any(
+                        PurePosixPath(path).match(cmd[i + 1])
+                        for i, arg in enumerate(cmd)
+                        if arg == "-name"
+                    )
                 ),
                 "",
             )
@@ -438,8 +442,11 @@ async def test_codex_reuses_first_instruction_carrier(
     assert codex_sandbox.files[carrier] == "Caller rules\n\nAdditional rules"
 
 
-async def test_codex_attaches_to_existing_session(codex_sandbox: CodexSandbox) -> None:
-    codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID)] = "Existing session"
+@pytest.mark.parametrize("suffix", ["", ".zst"])
+async def test_codex_attaches_to_existing_session(
+    codex_sandbox: CodexSandbox, suffix: str
+) -> None:
+    codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID) + suffix] = "Existing session"
     carrier = f"{CALLER_HOME}/AGENTS.md"
     codex_sandbox.files[carrier] = "Original rules"
     await codex_cli(cwd=WORKSPACE, home_dir=CALLER_HOME, resume_session_id=SESSION_ID)(
@@ -459,7 +466,7 @@ async def test_codex_refuses_missing_session(
     if case == "deleted":
         await agent(first_turn())
         owned = next(path for path in codex_sandbox.files if "/sessions/" in path)
-        del codex_sandbox.files[owned]
+        codex_sandbox.files[owned + ".bak"] = codex_sandbox.files.pop(owned)
     else:
         codex_sandbox.install.side_effect = RuntimeError("installer unavailable")
     codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID)] = "Unrelated session"
