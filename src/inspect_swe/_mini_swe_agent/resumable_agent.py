@@ -152,7 +152,12 @@ class ResumableAgent(DefaultAgent):
             self.messages.pop()
         _fix_dangling_tool_calls(self.messages)
 
-        self.add_messages(self.model.format_message(role="user", content=task))
+        # Each resumed task needs its own submission.
+        resume_task = (
+            f"{task}\n\nWhen you are done, submit by running: "
+            "`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`"
+        )
+        self.add_messages(self.model.format_message(role="user", content=resume_task))
 
         # Below loop identical to original
         # https://github.com/SWE-agent/mini-swe-agent/blob/main/src/minisweagent/agents/default.py#L85

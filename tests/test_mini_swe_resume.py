@@ -243,7 +243,7 @@ def test_mini_renders_literal_system_text(
     ]
 
 
-def test_mini_appends_resume_task_verbatim(
+def test_mini_appends_resume_task_with_exit_reminder(
     mini_agent: ResumableAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     history = [
@@ -258,4 +258,10 @@ def test_mini_appends_resume_task_verbatim(
     task = "  New task\nKeep this spacing.\n"
     mini_agent.run(task)
 
-    assert mini_agent.messages[:-1] == history + [{"role": "user", "content": task}]
+    assert mini_agent.messages[:-1] == history + [
+        {
+            "role": "user",
+            "content": task + "\n\nWhen you are done, submit by running: "
+            "`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`",
+        }
+    ]

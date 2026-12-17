@@ -40,7 +40,7 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `mini_swe_agent()` instance to resume its session. When starting a new headless session, {{< meta agent_name >}} renders the task's system messages and `system_prompt` through its system template. Resumed turns replay the saved conversation and append only the new task.
+Pass the previous turn's state back to the same `mini_swe_agent()` instance to resume its session. When starting a new headless session, {{< meta agent_name >}} renders the task's system messages and `system_prompt` through its system template. Resumed turns replay the saved conversation and append the new task with the exit reminder.
 
 To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in `/var/tmp/.mini-swe-trajectory-<uuid>.json` and supply the new task. The agent raises before launch if it cannot find the session.
 
