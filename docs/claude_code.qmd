@@ -66,8 +66,11 @@ To replace Claude Code's built-in system prompt instead, use `replace_system_pro
 ## Resuming Sessions
 
 Pass the previous turn's state back to the same `claude_code()` agent to resume its session. Each sample has its own session, even when samples share an agent instance.
+Headless resumes reapply the original caller instructions so they remain available after Claude Code compacts the conversation.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the journal's UUID. The journal must exist under `~/.claude/projects/` or under `projects/` in the directory set by `CLAUDE_CONFIG_DIR`. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call, pass its journal UUID as `resume_session_id`. The agent raises before launch if it cannot find the session under `projects/` in the configured directory.
+
+Settings and session journals use the directory set by `CLAUDE_CONFIG_DIR` in `env`, or `$HOME/.claude` by default. To keep each session's user configuration separate, pass `isolate_config_dir=True`. This uses `$HOME/.claude-inspect/<session-id>` unless `CLAUDE_CONFIG_DIR` is set. Claude Code can still load project and managed settings.
 
 ## Installation
 

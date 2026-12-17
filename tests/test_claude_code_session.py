@@ -25,6 +25,7 @@ from inspect_ai.util import (
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import claude_code
 from inspect_swe._claude_code import claude_code as adapter
+from inspect_swe._claude_code.claude_code import _seed_claude_config
 
 SAVED_ID = "18e430c0-c8b0-4370-bc9b-dc088173df61"
 
@@ -38,6 +39,7 @@ class ClaudeSandbox:
         self.sandbox.exec.side_effect = self.exec
         self.sandbox.exec_remote.side_effect = self.exec_remote
         self.launches: list[list[str]] = []
+        self.launch_envs: list[dict[str, str]] = []
         self.on_launch = AsyncMock(return_value=0)
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
 
@@ -45,9 +47,18 @@ class ClaudeSandbox:
         return self.project / f"{session_id}.jsonl"
 
     async def exec(
-        self, cmd: list[str], *, cwd: str, user: str | None, env: dict[str, str]
+        self,
+        cmd: list[str],
+        *,
+        cwd: str,
+        user: str | None,
+        env: dict[str, str] | None,
+        input: str | None = None,
     ) -> ExecResult[str]:
-        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+        sandbox_env = {"HOME": str(self.cwd / "default home")} | (env or {})
+        result = subprocess.run(
+            cmd, cwd=cwd, env=sandbox_env, input=input, capture_output=True, text=True
+        )
         return ExecResult(
             result.returncode == 0, result.returncode, result.stdout, result.stderr
         )
@@ -59,9 +70,16 @@ class ClaudeSandbox:
         stream: bool,
     ) -> AsyncIterator[ExecOutput]:
         self.launches.append(cmd[5:])
+        self.launch_envs.append(options.env or {})
         flag, session_id = cmd[5:7]
         if flag == "--session-id":
-            self.journal(session_id).touch()
+            env = self.launch_envs[-1]
+            config_dir = env.get("CLAUDE_CONFIG_DIR") or str(
+                Path(env["HOME"]) / ".claude"
+            )
+            projects = self.cwd / config_dir / "projects" / "-workspace"
+            projects.mkdir(parents=True, exist_ok=True)
+            (projects / f"{session_id}.jsonl").touch()
         exit_code = await self.on_launch(flag, session_id)
 
         async def events() -> AsyncIterator[ExecOutput]:
@@ -69,11 +87,11 @@ class ClaudeSandbox:
 
         return events()
 
-    def agent(self, **kwargs: Any) -> Agent:
+    def agent(self, env: dict[str, str] | None = None, **kwargs: Any) -> Agent:
         return claude_code(
             model="mockllm/model",
             cwd=str(self.cwd),
-            env={"CLAUDE_CONFIG_DIR": "claude data"},
+            env=env if env is not None else {"CLAUDE_CONFIG_DIR": "claude data"},
             **kwargs,
         )
 
@@ -88,9 +106,13 @@ def claude_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ClaudeSan
     async def fake_checkpointer() -> AsyncIterator[SimpleNamespace]:
         saved = store().get("checkpoint_session_id")
 
-        def track(key: str, getter: Callable[[], Any], initial: Any) -> Any:
+        def track(
+            key: str, getter: Callable[[], Any], initial: Any, **kwargs: Any
+        ) -> Any:
             if key == "claude_code_session_id" and saved is not None:
                 return saved
+            if key == "claude_code_appended_system_prompt" and saved is not None:
+                return store().get("checkpoint_appended_prompt", initial)
             return initial
 
         yield SimpleNamespace(attempt="resume" if saved else "initial", track=track)
@@ -161,6 +183,76 @@ async def test_claude_code_fresh_call_starts_a_new_session(
     first, second = claude_sandbox.launches
     assert first[0] == second[0] == "--session-id"
     assert first[1] != second[1]
+
+
+async def test_claude_code_resends_original_system_prompt_after_compaction(
+    claude_sandbox: ClaudeSandbox,
+) -> None:
+    claude_sandbox.on_launch.side_effect = [1, 0, 0]
+    run = claude_sandbox.agent(system_prompt="Agent rules")
+    await run(first_turn())
+    resumed = followup_turn()
+    resumed.messages[0] = ChatMessageSystem(content="Claude Code's own prompt")
+    resumed.messages[1] = ChatMessageUser(content="Compacted history")
+    await run(resumed)
+
+    assert [command[0] for command in claude_sandbox.launches] == [
+        "--session-id",
+        "--resume",
+        "--resume",
+    ]
+    for command in claude_sandbox.launches:
+        assert command.count("--append-system-prompt") == 1
+        index = command.index("--append-system-prompt")
+        assert command[index + 1] == "Caller rules\n\nAgent rules"
+
+
+async def test_claude_code_restores_original_system_prompt_from_checkpoint(
+    claude_sandbox: ClaudeSandbox,
+) -> None:
+    claude_sandbox.journal(SAVED_ID).touch()
+    store().set("checkpoint_session_id", SAVED_ID)
+    store().set("checkpoint_appended_prompt", ["Original rules"])
+    state = followup_turn()
+    state.messages[0] = ChatMessageSystem(content="Claude Code's own prompt")
+    await claude_sandbox.agent()(state)
+
+    [command] = claude_sandbox.launches
+    assert command[:2] == ["--resume", SAVED_ID]
+    assert command.count("--append-system-prompt") == 1
+    index = command.index("--append-system-prompt")
+    assert command[index + 1] == "Original rules"
+
+
+@pytest.mark.parametrize(
+    ("config", "isolate"), [("explicit", True), ("home", False), ("isolated", True)]
+)
+async def test_claude_code_seeds_settings_where_it_launches(
+    claude_sandbox: ClaudeSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    config: str,
+    isolate: bool,
+) -> None:
+    monkeypatch.setattr(adapter, "_seed_claude_config", _seed_claude_config)
+    home = claude_sandbox.cwd / "sandbox home"
+    env = {"HOME": str(home)}
+    if config == "explicit":
+        env["CLAUDE_CONFIG_DIR"] = "config override"
+    run = claude_sandbox.agent(env=env, isolate_config_dir=isolate)
+    await run(first_turn())
+    await run(followup_turn())
+
+    first, resumed = claude_sandbox.launches
+    if config == "isolated":
+        config_dir = home / ".claude-inspect" / first[1]
+    elif config == "explicit":
+        config_dir = claude_sandbox.cwd / "config override"
+    else:
+        config_dir = home / ".claude"
+    assert resumed[:2] == ["--resume", first[1]]
+    assert (config_dir / "settings.json").is_file()
+    if config != "home":
+        assert not (home / ".claude" / "settings.json").exists()
 
 
 @pytest.mark.parametrize("blocked", [True, False], ids=["limit", "exec"])
@@ -246,6 +338,7 @@ async def test_claude_code_checkpoint_restore_preserves_another_samples_retry(
 
     first_b, restored_a, retry_b_launch, next_a = claude_sandbox.launches
     assert restored_a[:2] == next_a[:2] == ["--resume", SAVED_ID]
+    assert "--append-system-prompt" not in restored_a
     assert retry_b_launch[:2] == ["--resume", first_b[1]]
 
 

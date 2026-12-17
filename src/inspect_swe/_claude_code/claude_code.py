@@ -68,6 +68,7 @@ from .._util.sandbox import (
     check_agent_launch_limits,
     next_bridge_port,
     resolve_agent_cwd,
+    resolve_sandbox_home,
 )
 from .._util.session import (
     FIND_SESSION_FILES,
@@ -85,6 +86,8 @@ from .systemprompt import pin_system_prompt_filter
 ClaudeCodePermissionMode = Literal[
     "acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"
 ]
+
+_RESOLVE_CONFIG_DIR = "config_dir=${CLAUDE_CONFIG_DIR:-${HOME:-~}/.claude}; "
 
 
 class ClaudeCodeDeprecatedArgs(TypedDict, total=False):
@@ -172,6 +175,7 @@ def claude_code(
     tools: list[str] | None = None,
     strict_mcp_config: bool = False,
     resume_session_id: str | None = None,
+    isolate_config_dir: bool = False,
     **deprecated_args: Unpack[ClaudeCodeDeprecatedArgs],
 ) -> Agent:
     """Claude Code agent.
@@ -302,6 +306,9 @@ def claude_code(
             any other MCP configuration present in the sandbox.
         resume_session_id: Native session ID to resume on the first headless
             call. For Claude Code, use the journal's UUID.
+        isolate_config_dir: Put settings and session journals in a separate
+            directory for this session under the sandbox user's home. An
+            explicit `CLAUDE_CONFIG_DIR` in `env` takes precedence.
         **deprecated_args: Supports the deprecated `auto_mode` argument. Set
             `auto_mode=True` maps to `permission_mode="auto"`.
     """
@@ -338,7 +345,7 @@ def claude_code(
     session_key = f"claude_code_session_id_{uuid.uuid4().hex}"
 
     # each --resume rebuilds the system prompt from the current environment
-    # (regenerated git status, dropped --append-system-prompt text), busting
+    # (such as regenerated git status), busting
     # the prompt cache for the whole conversation prefix and leaking that the
     # session was restarted -- pin the root conversation's system prompt to
     # its first-seen value (see systemprompt.py). Built once per agent
@@ -515,6 +522,18 @@ def claude_code(
             )
             if identity.home_env is not None:
                 agent_env = identity.home_env | agent_env
+            config_env: dict[str, str] = {
+                key: agent_env[key]
+                for key in ("HOME", "CLAUDE_CONFIG_DIR")
+                if key in agent_env
+            }
+            if isolate_config_dir and not config_env.get("CLAUDE_CONFIG_DIR"):
+                home = await resolve_sandbox_home(
+                    sbox, identity.user, config_env.get("HOME")
+                )
+                config_dir = join_path(home, f".claude-inspect/{session_id}")
+                config_env["CLAUDE_CONFIG_DIR"] = config_dir
+                agent_env["CLAUDE_CONFIG_DIR"] = config_dir
 
             # Claude Code 2.1.37 reports "has Authorization header: false"
             # despite ANTHROPIC_AUTH_TOKEN being set in the environment,
@@ -523,7 +542,7 @@ def claude_code(
             # supplies a key through a path that does work.
             api_key = agent_env.get("ANTHROPIC_AUTH_TOKEN", "dummy-key-for-bridge")
             await _seed_claude_config(
-                sbox, api_key, identity.user, agent_cwd, identity.home_env
+                sbox, api_key, identity.user, agent_cwd, config_env or None
             )
 
             # Pre-launch MCP readiness gate. Both centaur (interactive) and
@@ -555,6 +574,28 @@ def claude_code(
                     state=state,
                 )
             else:
+                # The bridge replaces state.messages with Claude Code's prompt.
+                # Read the caller's original text before the first native turn.
+                appended_key = f"claude_code_appended_system_prompt:{session_id}"
+                appended_system: list[str] | None = store().get(appended_key)
+                if appended_system is None:
+                    appended_system = system_texts(
+                        []
+                        if continuing or resume_session_id is not None
+                        else state.messages,
+                        system_prompt,
+                    )
+                appended_system = cp.track(
+                    "claude_code_appended_system_prompt",
+                    lambda: appended_system,
+                    appended_system,
+                    value_type=list[str],
+                )
+                store().set(appended_key, appended_system)
+                system_args = _system_prompt_args(
+                    appended_system, replace_system_prompt
+                )
+
                 # execute the agent (track debug output)
                 debug_output: list[str] = []
                 agent_prompt = prompt
@@ -571,16 +612,6 @@ def claude_code(
                         )
                         # Prompt pinning needs the candidate ID while the CLI runs.
                         store().set(session_key, session_id)
-
-                        # Replacement flags are per-invocation, so re-send them on
-                        # resume. Appended messages are not re-sent because the bridge
-                        # round-trips them into state.messages and appending them again
-                        # would duplicate the effective prompt.
-                        system_args = _system_prompt_args(
-                            system_texts(state.messages, system_prompt),
-                            replace_system_prompt,
-                            is_resume=is_resume,
-                        )
 
                         # resume previous conversation
                         if is_resume:
@@ -624,7 +655,7 @@ def claude_code(
 
                         if is_resume:
                             await _require_session(
-                                sbox, session_id, identity.user, agent_cwd, agent_env
+                                sbox, session_id, identity.user, agent_cwd, config_env
                             )
 
                         # launch Claude Code in streaming mode; drain stdout in
@@ -760,14 +791,14 @@ async def _require_session(
     session_id: str,
     user: str | None,
     cwd: str,
-    env: Mapping[str, str],
+    config_env: dict[str, str],
 ) -> None:
     journal = await sandbox.exec(
         [
             "bash",
             "-c",
             FIND_SESSION_FILES
-            + "config_dir=${CLAUDE_CONFIG_DIR:-${HOME:-~}/.claude}; "
+            + _RESOLVE_CONFIG_DIR
             + 'find_session_files "$config_dir/projects/" -mindepth 2 -maxdepth 2 '
             + '-type f -name "$1.jsonl" -print -quit',
             "bash",
@@ -775,7 +806,7 @@ async def _require_session(
         ],
         user=user,
         cwd=cwd,
-        env={key: env[key] for key in ("HOME", "CLAUDE_CONFIG_DIR") if key in env},
+        env=config_env,
     )
     if not session_lookup_output("Claude Code", journal):
         raise missing_session_error("Claude Code", session_id)
@@ -798,57 +829,51 @@ def _centaur_claude_cmd(
     return (
         [claude_binary]
         + list(cmd)
-        + _system_prompt_args(
-            system_texts,
-            replace_system_prompt,
-            is_resume=False,
-        )
+        + _system_prompt_args(system_texts, replace_system_prompt)
     )
 
 
 def _system_prompt_args(
     system_texts: Sequence[str],
     replace_system_prompt: str | None,
-    *,
-    is_resume: bool,
 ) -> list[str]:
     args: list[str] = []
     if replace_system_prompt is not None:
         args.extend(["--system-prompt", replace_system_prompt])
-    if system_texts and not is_resume:
+    if system_texts:
         args.extend(["--append-system-prompt", "\n\n".join(system_texts)])
 
     return args
 
 
 async def _seed_claude_config(
-    sbox: Any,
+    sbox: SandboxEnvironment,
     api_key: str,
     user: str | None,
     cwd: str,
-    home_env: dict[str, str] | None = None,
+    config_env: dict[str, str] | None = None,
 ) -> None:
-    """Write ~/.claude/settings.json with an apiKeyHelper.
+    """Write settings.json in the CLI's config directory with an apiKeyHelper.
 
     Claude Code 2.1.37 does not use ANTHROPIC_AUTH_TOKEN from the
     environment for API requests.  Providing an apiKeyHelper in
     settings.json supplies the key through a path it does use.
-
-    `home_env` sets the `HOME` the file is written under.
     """
-    await sbox.exec(
+    settings = to_json({"apiKeyHelper": f"echo {shlex.quote(api_key)}"}).decode()
+    result = await sbox.exec(
         cmd=[
             "bash",
             "-c",
-            'mkdir -p "$HOME/.claude"'
-            " && echo '"
-            '{"apiKeyHelper": "echo ' + api_key + '"}'
-            '\' > "$HOME/.claude/settings.json"',
+            _RESOLVE_CONFIG_DIR
+            + 'mkdir -p -- "$config_dir" && cat > "$config_dir/settings.json"',
         ],
+        input=settings,
         user=user,
         cwd=cwd,
-        env=home_env,
+        env=config_env,
     )
+    if not result.success:
+        raise RuntimeError("Cannot seed Claude Code settings in its config directory.")
 
 
 def resolve_mcp_servers(
