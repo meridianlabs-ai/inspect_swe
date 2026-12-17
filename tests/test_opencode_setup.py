@@ -144,21 +144,21 @@ def test_opencode_resolve_version_skips_non_cli_latest_release() -> None:
     # anomalyco/opencode is a monorepo that also publishes other components'
     # releases (process-daemon-v*, cli-rs-v*). On 2026-12-17 GitHub's "latest"
     # release pointed at process-daemon-v0.6.1, which has no CLI assets, and
-    # every OpenCode install failed. An alias must resolve to the newest CLI
-    # (vX.Y.Z) release even when "latest" is some other component.
+    # every "stable"/"latest" OpenCode install failed. An alias must resolve
+    # to the newest stable CLI (vX.Y.Z) release, compared numerically, even
+    # when "latest" is some other component.
     process_daemon = {"tag_name": "process-daemon-v0.6.1", "assets": []}
     releases = [
         process_daemon,
         {"tag_name": "cli-rs-v0.1.0-preview.6", "prerelease": True, "assets": []},
+        {"tag_name": "v9.0.0", "prerelease": True, "assets": []},
+        {"tag_name": "v9.1.0", "draft": True, "assets": []},
         {"tag_name": "v1.14.29", "assets": []},
         _RELEASE_ASSETS,
-        {"tag_name": "v1.14.28", "assets": []},
+        {"tag_name": "v1.9.99", "assets": []},
     ]
     source = agentbinary.opencode_binary_source()
-    with (
-        patch.object(agentbinary, "download_text_file", AsyncMock()) as mock_download,
-        patch.object(agentbinary, "_fetch_release_assets", AsyncMock()),
-    ):
+    with patch.object(agentbinary, "download_text_file", AsyncMock()) as mock_download:
         mock_download.side_effect = lambda url: json.dumps(
             process_daemon if url.endswith("/releases/latest") else releases
         )

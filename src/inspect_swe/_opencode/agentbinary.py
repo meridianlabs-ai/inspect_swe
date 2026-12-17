@@ -166,7 +166,8 @@ async def _fetch_latest_cli_release() -> dict[str, Any]:
         return latest
 
     # GitHub's "latest" release is normally the newest CLI release, but on
-    # 2026-12-17 it pointed at process-daemon-v0.6.1 for a while. Fall back
+    # 2026-12-17 it pointed at process-daemon-v0.6.1 while a CLI release was
+    # in progress (which may recur with later CLI releases). Fall back
     # to the newest CLI release among the most recent releases. The listing
     # is large (release notes plus ~25 assets each), so it is only fetched
     # when "latest" is not a CLI release.
