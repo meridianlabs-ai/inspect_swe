@@ -230,7 +230,7 @@ def codex_cli(
         retry_refusals: Should refusals be retried? (pass number of times to retry)
         home_dir: Home directory for Codex sessions, caller instructions, skills,
             and MCP configuration. Defaults to a private directory under
-            `<cwd>/.codex` for each agent instance.
+            `<cwd>/.codex` for each agent instance in each Inspect store.
             Inside a sandbox identity scope it must expand to an absolute
             path (such as `~/.codex`); a relative one raises an error.
         cwd: Working directory to run codex cli within.
@@ -588,8 +588,9 @@ def codex_cli(
             if env_codex_home:
                 codex_home = env_codex_home
             elif home_dir is None:
-                codex_home = store().get(
-                    home_key, join_path(agent_cwd, f".codex/inspect-{instance_id}")
+                # Independent stores can run the same agent in one sandbox.
+                codex_home = store().get(home_key) or join_path(
+                    agent_cwd, f".codex/inspect-{uuid4().hex}"
                 )
             else:
                 # Resolve ~ and $VARS inside the sandbox

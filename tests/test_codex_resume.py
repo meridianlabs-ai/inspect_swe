@@ -191,6 +191,27 @@ async def test_codex_homes_isolate_agents_and_preserve_workspace(
         assert f"{home}/config.toml" in codex_sandbox.files
 
 
+async def test_codex_isolates_one_agent_across_stores(
+    codex_sandbox: CodexSandbox,
+) -> None:
+    agent = codex_cli(cwd=WORKSPACE)
+    stores = [Store(), Store()]
+    for branch in stores:
+        init_subtask_store(branch)
+        await agent(first_turn())
+
+    homes = [home for _, home in codex_sandbox.launches]
+    assert homes[0] != homes[1]
+    for branch, home in zip(stores, homes, strict=True):
+        init_subtask_store(branch)
+        await agent(followup_turn())
+        cmd, resumed_home = codex_sandbox.launches[-1]
+        assert resumed_home == home
+        assert cmd[-3] == "resume"
+        assert rollout(home, cmd[-2]) in codex_sandbox.files
+        assert codex_sandbox.writes.count(f"{home}/AGENTS.md") == 1
+
+
 async def test_codex_followup_resumes_owned_session(
     codex_sandbox: CodexSandbox,
 ) -> None:
