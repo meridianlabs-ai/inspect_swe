@@ -335,6 +335,14 @@ async def test_explicit_resume_uses_original_state(
         "Next task",
     ]
 
+    await attached(_first_turn("Independent task", "Independent instructions"))
+    fresh, fresh_id = antigravity_sandbox.launches[-1]
+    assert fresh["conversation_id"] is None
+    assert fresh_id != session_id
+    assert fresh["system_instructions"] == "Independent instructions"
+    await attached(_followup_turn("Follow-up"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == fresh_id
+
 
 @pytest.mark.parametrize("duplicate", [False, True], ids=["missing", "ambiguous"])
 async def test_refuses_invalid_explicit_session_location(

@@ -354,8 +354,11 @@ def antigravity(
         check_agent_launch_limits()
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
+        requested_session_id = (
+            resume_session_id if store().get(session_key) is None else None
+        )
         conversation_id = owned_session_id(
-            session_key, has_assistant_response, resume_session_id
+            session_key, has_assistant_response, requested_session_id
         )
         if has_assistant_response and conversation_id is None:
             raise missing_session_error("Antigravity")

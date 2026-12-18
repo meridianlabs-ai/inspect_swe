@@ -45,6 +45,6 @@ If the `google-antigravity` SDK is already importable in the sandbox image (reco
 
 ## Conversation Resumption
 
-On re-invocation (handoff back, operator follow-up), the agent resumes its own SDK conversation with the original system instructions and sends the new user turn. Each conversation has a separate database and tool-output directory, including when agent instances share a sandbox.
+On re-invocation (handoff back, operator follow-up), the agent resumes its own SDK conversation with the original system instructions and sends the new user turn. Each conversation has a separate database and tool-output directory, including when agent instances share a sandbox. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the database filename stem under `~/.antigravity-state/session/` and the original sandbox and user. The database and its saved system instructions must be present. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the database filename stem under `~/.antigravity-state/session/` and the original sandbox and user. The database and its saved system instructions must be present. The agent raises before launch if it cannot find the session.
