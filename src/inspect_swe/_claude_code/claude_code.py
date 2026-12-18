@@ -29,8 +29,10 @@ from inspect_ai.tool import (
 )
 from inspect_ai.util import (
     ExecRemoteStreamingOptions,
+    SandboxEnvironment,
     StoreModel,
     checkpointer,
+    store,
     store_as,
 )
 from inspect_ai.util import (
@@ -62,7 +64,19 @@ from .._util.agentbinary import ensure_agent_binary_installed
 from .._util.agentcontext import classify_filter
 from .._util.identity import refuse_centaur_in_scope, resolve_agent_identity
 from .._util.messages import build_user_prompt, system_texts
-from .._util.sandbox import next_bridge_port, resolve_agent_cwd
+from .._util.sandbox import (
+    check_agent_launch_limits,
+    next_bridge_port,
+    resolve_agent_cwd,
+    resolve_sandbox_home,
+)
+from .._util.session import (
+    FIND_SESSION_FILES,
+    missing_session_error,
+    owned_session_id,
+    session_lookup_output,
+    validate_resume_session_id,
+)
 from .._util.trace import trace
 from .agentbinary import claude_code_binary_source
 from .env import claude_code_agent_env
@@ -72,6 +86,8 @@ from .systemprompt import pin_system_prompt_filter
 ClaudeCodePermissionMode = Literal[
     "acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"
 ]
+
+_RESOLVE_CONFIG_DIR = "config_dir=${CLAUDE_CONFIG_DIR:-${HOME:-~}/.claude}; "
 
 
 class ClaudeCodeDeprecatedArgs(TypedDict, total=False):
@@ -158,6 +174,8 @@ def claude_code(
     allowlist_bridged_tools: bool = True,
     tools: list[str] | None = None,
     strict_mcp_config: bool = False,
+    resume_session_id: str | None = None,
+    isolate_config_dir: bool = False,
     **deprecated_args: Unpack[ClaudeCodeDeprecatedArgs],
 ) -> Agent:
     """Claude Code agent.
@@ -286,6 +304,11 @@ def claude_code(
         strict_mcp_config: Only use the MCP servers passed via `mcp_servers`
             and `bridged_tools` (Claude Code `--strict-mcp-config`), ignoring
             any other MCP configuration present in the sandbox.
+        resume_session_id: Native session ID to resume on the first headless
+            call. For Claude Code, use the journal's UUID.
+        isolate_config_dir: Put settings and session journals in a separate
+            directory for this session under the sandbox user's home. An
+            explicit `CLAUDE_CONFIG_DIR` in `env` takes precedence.
         **deprecated_args: Supports the deprecated `auto_mode` argument. Set
             `auto_mode=True` maps to `permission_mode="auto"`.
     """
@@ -297,6 +320,9 @@ def claude_code(
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
+    resume_session_id = validate_resume_session_id(
+        resume_session_id, headless=centaur is False
+    )
 
     # resolve skills
     resolved_skills = read_skills(skills) if skills is not None else None
@@ -316,20 +342,16 @@ def claude_code(
             "Code's classifier, so the eval would complete toolless."
         )
 
-    # allocate session_id once per agent instance so that all calls to execute()
-    # for the same sample share the same session. this enables --resume <id> to
-    # replay the full conversation history through the bridge on continuation runs,
-    # giving the model proper context (unlike --continue which only sends the new turn).
-    session_id = str(uuid.uuid4())
+    session_key = f"claude_code_session_id_{uuid.uuid4().hex}"
 
     # each --resume rebuilds the system prompt from the current environment
-    # (regenerated git status, dropped --append-system-prompt text), busting
+    # (such as regenerated git status), busting
     # the prompt cache for the whole conversation prefix and leaking that the
     # session was restarted -- pin the root conversation's system prompt to
     # its first-seen value (see systemprompt.py). Built once per agent
     # instance: the bridge caches filter dispatch by id(fn), and the lambda
-    # reads the session_id cell that execute() rebinds on checkpoint restore.
-    pinned_filter = pin_system_prompt_filter(lambda: session_id, filter)
+    # reads the current sample's session ID, including after checkpoint restore.
+    pinned_filter = pin_system_prompt_filter(lambda: store().get(session_key), filter)
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
@@ -396,13 +418,25 @@ def claude_code(
         ):
             if cp.attempt == "resume_for_scoring":
                 return bridge.state
+            if centaur is False:
+                check_agent_launch_limits()
 
-            # restore session_id from checkpoint so --resume targets the
-            # session that exists in the restored sandbox
-            nonlocal session_id
+            prompt, has_assistant_response = build_user_prompt(state.messages)
+            continuing = has_assistant_response or cp.attempt == "resume"
+            requested_session_id = (
+                resume_session_id if store().get(session_key) is None else None
+            )
+            session_id = (
+                owned_session_id(session_key, continuing, requested_session_id) or ""
+            )
+            resuming = continuing or requested_session_id is not None
+            if not session_id and (not continuing or centaur is not False):
+                session_id = str(uuid.uuid4())
             session_id = cp.track(
                 "claude_code_session_id", lambda: session_id, session_id
             )
+            if centaur is False and not session_id:
+                raise missing_session_error("Claude Code")
 
             # ensure claude is installed and get binary location
             claude_binary = await ensure_agent_binary_installed(
@@ -467,8 +501,6 @@ def claude_code(
                 cmd.append("--disallowed-tools")
                 cmd.append(",".join(disallowed_tools))
 
-            prompt, has_assistant_response = build_user_prompt(state.messages)
-
             # resolve sandbox
             sbox = sandbox_env(sandbox)
 
@@ -494,6 +526,18 @@ def claude_code(
             )
             if identity.home_env is not None:
                 agent_env = identity.home_env | agent_env
+            config_env: dict[str, str] = {
+                key: agent_env[key]
+                for key in ("HOME", "CLAUDE_CONFIG_DIR")
+                if key in agent_env
+            }
+            if isolate_config_dir and not config_env.get("CLAUDE_CONFIG_DIR"):
+                home = await resolve_sandbox_home(
+                    sbox, identity.user, config_env.get("HOME")
+                )
+                config_dir = join_path(home, f".claude-inspect/{session_id}")
+                config_env["CLAUDE_CONFIG_DIR"] = config_dir
+                agent_env["CLAUDE_CONFIG_DIR"] = config_dir
 
             # Claude Code 2.1.37 reports "has Authorization header: false"
             # despite ANTHROPIC_AUTH_TOKEN being set in the environment,
@@ -502,7 +546,7 @@ def claude_code(
             # supplies a key through a path that does work.
             api_key = agent_env.get("ANTHROPIC_AUTH_TOKEN", "dummy-key-for-bridge")
             await _seed_claude_config(
-                sbox, api_key, identity.user, agent_cwd, identity.home_env
+                sbox, api_key, identity.user, agent_cwd, config_env or None
             )
 
             # Pre-launch MCP readiness gate. Both centaur (interactive) and
@@ -521,6 +565,7 @@ def claude_code(
 
             # centaur mode uses human_cli with custom instructions and bash rc
             if centaur:
+                store().set(session_key, session_id)
                 await run_claude_code_centaur(
                     options=centaur,
                     claude_cmd=_centaur_claude_cmd(
@@ -533,6 +578,26 @@ def claude_code(
                     state=state,
                 )
             else:
+                # The bridge replaces state.messages with Claude Code's prompt.
+                # Read the caller's original text before the first native turn.
+                appended_key = f"claude_code_appended_system_prompt:{session_id}"
+                appended_system: list[str] | None = store().get(appended_key)
+                if appended_system is None:
+                    appended_system = system_texts(
+                        [] if resuming else state.messages,
+                        system_prompt,
+                    )
+                appended_system = cp.track(
+                    "claude_code_appended_system_prompt",
+                    lambda: appended_system,
+                    appended_system,
+                    value_type=list[str],
+                )
+                store().set(appended_key, appended_system)
+                system_args = _system_prompt_args(
+                    appended_system, replace_system_prompt
+                )
+
                 # execute the agent (track debug output)
                 debug_output: list[str] = []
                 agent_prompt = prompt
@@ -540,24 +605,13 @@ def claude_code(
                     "claude_code_attempt_count", lambda: attempt_count, 0
                 )
                 uncaught_error_count = 0
+                owned_id: str | None = store().get(session_key)
                 try:
                     while True:
-                        is_resume = (
-                            has_assistant_response
-                            or attempt_count > 0
-                            or uncaught_error_count > 0
-                            or cp.attempt == "resume"
-                        )
-
-                        # Replacement flags are per-invocation, so re-send them on
-                        # resume. Appended messages are not re-sent because the bridge
-                        # round-trips them into state.messages and appending them again
-                        # would duplicate the effective prompt.
-                        system_args = _system_prompt_args(
-                            system_texts(state.messages, system_prompt),
-                            replace_system_prompt,
-                            is_resume=is_resume,
-                        )
+                        is_retry = attempt_count > 0 or uncaught_error_count > 0
+                        is_resume = resuming or is_retry
+                        # Prompt pinning needs the candidate ID while the CLI runs.
+                        store().set(session_key, session_id)
 
                         # resume previous conversation
                         if is_resume:
@@ -590,7 +644,6 @@ def claude_code(
                         # agent sees "No such tool available" and its output is
                         # graded as a normal (toolless) sample. Raises if
                         # unreachable so the sample errors instead of being scored.
-                        is_retry = attempt_count > 0 or uncaught_error_count > 0
                         if http_mcp_configs and is_retry:
                             await wait_for_mcp_endpoints(
                                 http_mcp_configs,
@@ -600,9 +653,15 @@ def claude_code(
                                 required=True,
                             )
 
+                        if is_resume:
+                            await _require_session(
+                                sbox, session_id, identity.user, agent_cwd, config_env
+                            )
+
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
+                        check_agent_launch_limits()
                         proc = await sbox.exec_remote(
                             cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
                             + agent_cmd,
@@ -668,6 +727,8 @@ def claude_code(
                                     f"Error executing claude code agent {exit_code}: {stderr_data}"
                                 )
 
+                        owned_id = session_id
+
                         # reset uncaught error counter
                         uncaught_error_count = 0
 
@@ -698,6 +759,14 @@ def claude_code(
                             else:
                                 agent_prompt = attempts.incorrect_message
                 finally:
+                    if (
+                        owned_id != session_id
+                        and store().get(session_key) == session_id
+                    ):
+                        if owned_id is None:
+                            store().delete(session_key)
+                        else:
+                            store().set(session_key, owned_id)
                     # Close any spans the final attempt left open — covers
                     # both normal exit (last subprocess ran cleanly but a
                     # sub-agent never returned its tool_result) and
@@ -717,6 +786,32 @@ def claude_code(
     return agent_with(execute, name=name, description=description)
 
 
+async def _require_session(
+    sandbox: SandboxEnvironment,
+    session_id: str,
+    user: str | None,
+    cwd: str,
+    config_env: dict[str, str],
+) -> None:
+    journal = await sandbox.exec(
+        [
+            "bash",
+            "-c",
+            FIND_SESSION_FILES
+            + _RESOLVE_CONFIG_DIR
+            + 'find_session_files "$config_dir/projects/" -mindepth 2 -maxdepth 2 '
+            + '-type f -name "$1.jsonl" -print -quit',
+            "bash",
+            session_id,
+        ],
+        user=user,
+        cwd=cwd,
+        env=config_env,
+    )
+    if not session_lookup_output("Claude Code", journal):
+        raise missing_session_error("Claude Code", session_id)
+
+
 def _centaur_claude_cmd(
     claude_binary: str,
     cmd: Sequence[str],
@@ -734,57 +829,51 @@ def _centaur_claude_cmd(
     return (
         [claude_binary]
         + list(cmd)
-        + _system_prompt_args(
-            system_texts,
-            replace_system_prompt,
-            is_resume=False,
-        )
+        + _system_prompt_args(system_texts, replace_system_prompt)
     )
 
 
 def _system_prompt_args(
     system_texts: Sequence[str],
     replace_system_prompt: str | None,
-    *,
-    is_resume: bool,
 ) -> list[str]:
     args: list[str] = []
     if replace_system_prompt is not None:
         args.extend(["--system-prompt", replace_system_prompt])
-    if system_texts and not is_resume:
+    if system_texts:
         args.extend(["--append-system-prompt", "\n\n".join(system_texts)])
 
     return args
 
 
 async def _seed_claude_config(
-    sbox: Any,
+    sbox: SandboxEnvironment,
     api_key: str,
     user: str | None,
     cwd: str,
-    home_env: dict[str, str] | None = None,
+    config_env: dict[str, str] | None = None,
 ) -> None:
-    """Write ~/.claude/settings.json with an apiKeyHelper.
+    """Write settings.json in the CLI's config directory with an apiKeyHelper.
 
     Claude Code 2.1.37 does not use ANTHROPIC_AUTH_TOKEN from the
     environment for API requests.  Providing an apiKeyHelper in
     settings.json supplies the key through a path it does use.
-
-    `home_env` sets the `HOME` the file is written under.
     """
-    await sbox.exec(
+    settings = to_json({"apiKeyHelper": f"echo {shlex.quote(api_key)}"}).decode()
+    result = await sbox.exec(
         cmd=[
             "bash",
             "-c",
-            'mkdir -p "$HOME/.claude"'
-            " && echo '"
-            '{"apiKeyHelper": "echo ' + api_key + '"}'
-            '\' > "$HOME/.claude/settings.json"',
+            _RESOLVE_CONFIG_DIR
+            + 'mkdir -p -- "$config_dir" && cat > "$config_dir/settings.json"',
         ],
+        input=settings,
         user=user,
         cwd=cwd,
-        env=home_env,
+        env=config_env,
     )
+    if not result.success:
+        raise RuntimeError("Cannot seed Claude Code settings in its config directory.")
 
 
 def resolve_mcp_servers(
