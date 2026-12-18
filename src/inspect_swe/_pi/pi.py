@@ -225,7 +225,7 @@ def pi(
     resume_session_id = validate_resume_session_id(
         resume_session_id, headless=centaur is False
     )
-    resolved_skills = (
+    configured_skills = (
         read_skills(skills=skills)
         if skills is not None and resume_session_id is None
         else None
@@ -244,10 +244,20 @@ def pi(
         if not centaur:
             check_agent_launch_limits()
         prompt, has_assistant_response = build_user_prompt(messages=state.messages)
-        session = store().get(session_key) if has_assistant_response else None
-        if session is None and has_assistant_response and resume_session_id is None:
+        recorded_session: dict[str, str] | None = store().get(session_key)
+        session = recorded_session if has_assistant_response else None
+        attached_id = (
+            resume_session_id
+            if recorded_session is None
+            or (session is not None and session.get("id") == resume_session_id)
+            else None
+        )
+        if session is None and has_assistant_response and attached_id is None:
             raise missing_session_error("Pi")
-        resuming = session is not None or resume_session_id is not None
+        resuming = session is not None or attached_id is not None
+        resolved_skills = configured_skills
+        if attached_id is None and resume_session_id is not None and skills is not None:
+            resolved_skills = read_skills(skills=skills)
         sbox = sandbox_env(name=sandbox)
         agent_cwd = await resolve_agent_cwd(sandbox=sbox, user=user, cwd=cwd)
         resolved_model = resolve_inspect_model(
@@ -271,8 +281,8 @@ def pi(
         )
 
         # Keep each agent's config and session separate, including within one sample.
-        if session is None and resume_session_id is not None:
-            session = await _attach_session(sbox, resume_session_id, user)
+        if session is None and attached_id is not None:
+            session = await _attach_session(sbox, attached_id, user)
         elif session is None:
             directory = await sandbox_exec(
                 sbox, "mktemp -d /tmp/inspect-pi-XXXXXXXX", user=user
@@ -339,7 +349,7 @@ def pi(
                 ),
                 user=user,
             )
-            if agents_md is not None and resume_session_id is None:
+            if agents_md is not None and attached_id is None:
                 await sbox.write_file(
                     file=f"{pi_dir}/AGENTS.md", contents=agents_md, user=user
                 )
@@ -353,7 +363,7 @@ def pi(
             # instructions, never the full Pi prompt captured by the bridge.
             if session["system_prompt"]:
                 system_file = f"{pi_dir}/system.txt"
-                if resuming and resume_session_id is None:
+                if resuming and attached_id is None:
                     await sbox.write_file(
                         file=system_file, contents=session["system_prompt"], user=user
                     )
@@ -364,7 +374,7 @@ def pi(
                     skills=resolved_skills, sandbox=sbox, user=user, dir=skills_dir
                 )
             if resolved_skills is not None or (
-                resume_session_id is not None
+                attached_id is not None
                 and (await sbox.exec(["test", "-d", skills_dir], user=user)).success
             ):
                 cmd.extend(["--skill", skills_dir])
@@ -382,15 +392,15 @@ def pi(
                 )
                 store().set(key=session_key, value=session)
             else:
-                native_id = resume_session_id or session.get("id")
+                native_id = attached_id or session.get("id")
                 for attempt in range(attempts.attempts):
                     sink.last_stop_reason = None
                     # Stdin avoids argv limits and Pi's @file argument expansion.
                     prompt_file = f"{pi_dir}/prompt.txt"
                     await sbox.write_file(file=prompt_file, contents=prompt, user=user)
-                    if resume_session_id is not None:
+                    if attached_id is not None:
                         await _read_session_instructions(
-                            sbox, pi_dir, resume_session_id, user
+                            sbox, pi_dir, attached_id, user
                         )
                     if resuming or attempt > 0:
                         if native_id is None:

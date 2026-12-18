@@ -400,14 +400,35 @@ async def test_pi_attaches_by_native_uuid_and_preserves_carriers(
     assert directory != f"/tmp/inspect-pi-{native_id}"
     original_header = sbox.files[journal]
     init_subtask_store(Store())
-    await pi_module.pi(
+    agent = pi_module.pi(
         resume_session_id=native_id.upper(), agents_md="Replacement project rules."
-    )(pi_state("Replacement instructions."))
+    )
+    await agent(pi_state("Replacement instructions."))
     cmd, _, _ = sbox.remote[-1]
     assert cmd[cmd.index("--session") + 1] == journal
     assert sbox.files[journal] == original_header
     assert sbox.files[f"{directory}/system.txt"] == "Original rules."
     assert sbox.files[f"{directory}/AGENTS.md"] == "Original project rules."
+
+    fresh = pi_state("Independent instructions.")
+    await agent(fresh)
+    cmd, _, _ = sbox.remote[-1]
+    fresh_journal = cmd[cmd.index("--session") + 1]
+    assert fresh_journal != journal
+    assert (
+        sbox.files[f"{PurePosixPath(fresh_journal).parent}/system.txt"]
+        == "Independent instructions."
+    )
+    assert (
+        sbox.files[f"{PurePosixPath(fresh_journal).parent}/AGENTS.md"]
+        == "Replacement project rules."
+    )
+    fresh.messages.extend(
+        [ChatMessageAssistant(content="Done"), ChatMessageUser(content="Follow-up")]
+    )
+    await agent(fresh)
+    cmd, _, _ = sbox.remote[-1]
+    assert cmd[cmd.index("--session") + 1] == fresh_journal
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["follow-up", "retry"])
