@@ -1,3 +1,4 @@
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -536,6 +537,7 @@ def claude_code(
                     + cmd
                     + await _system_prompt_args(
                         sbox,
+                        claude_binary,
                         _system_prompt_files(
                             _system_texts(state.messages, system_prompt),
                             replace_system_prompt,
@@ -569,6 +571,7 @@ def claude_code(
                         # would duplicate the effective prompt.
                         system_args = await _system_prompt_args(
                             sbox,
+                            claude_binary,
                             _system_prompt_files(
                                 _system_texts(state.messages, system_prompt),
                                 replace_system_prompt,
@@ -651,6 +654,18 @@ def claude_code(
                                     cc_debug.stderr.append(cc_event.data)
                             elif isinstance(cc_event, ExitEvent):
                                 exit_code = cc_event.code
+
+                        prompt_files = [
+                            path
+                            for flag, path in zip(
+                                system_args[::2], system_args[1::2], strict=True
+                            )
+                            if flag.endswith("-file")
+                        ]
+                        if prompt_files:
+                            await sbox.exec(
+                                ["rm", "-f", *prompt_files], user=identity.user
+                            )
 
                         if debug:
                             debug_output.append(stderr_data)
@@ -763,7 +778,7 @@ def _system_prompt_files(
 
 
 async def _system_prompt_args(
-    sbox: SandboxEnvironment, files: Mapping[str, str], user: str | None
+    sbox: SandboxEnvironment, binary: str, files: Mapping[str, str], user: str | None
 ) -> list[str]:
     """Write each system prompt to a file and return the flags naming the files.
 
@@ -771,6 +786,19 @@ async def _system_prompt_args(
     `pkill -f` whose pattern occurs in it kills the agent. The files go in /tmp,
     readable by `user` only: the home may not be writable.
     """
+    if not files:
+        return []
+    # Claude Code before 2.0.33 has no file form of these flags.
+    version = re.search(
+        r"(\d+)\.(\d+)\.(\d+) \(Claude Code\)",
+        (await sbox.exec([binary, "--version"], user=user)).stdout,
+    )
+    if version and tuple(map(int, version.groups())) < (2, 0, 33):
+        return [
+            arg
+            for flag, text in files.items()
+            for arg in (flag.removesuffix("-file"), text)
+        ]
     args: list[str] = []
     for flag, text in files.items():
         result = await sbox.exec(

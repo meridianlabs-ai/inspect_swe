@@ -67,6 +67,7 @@ def test_claude_code_keeps_prompts_off_argv_on_first_and_resumed_launch(
     count_on_argv = (
         "echo ZEBRAS=$(ps -eo args | grep -c zebr[a])"
         " REPLACED=$(ps -eo args | grep -q -- --system-prompt-fil[e] && echo yes || echo no)"
+        " FILES=$(ls /tmp | grep -c system-prompt-file)"
     )
     agent_args: dict[str, Any] = {system_prompt_arg: "Caller prompt: zebra-caller."}
     task = Task(
@@ -104,10 +105,12 @@ def test_claude_code_keeps_prompts_off_argv_on_first_and_resumed_launch(
     calls = [event for event in sample.events if event.event == "model"]
     last = calls[-1].input
     counts = [
-        " ".join(m.text.split()[:2]) for m in last if isinstance(m, ChatMessageTool)
+        " ".join(m.text.split()[:3]) for m in last if isinstance(m, ChatMessageTool)
     ]
     replaced = "yes" if system_prompt_arg == "replace_system_prompt" else "no"
-    assert counts == [f"ZEBRAS=0 REPLACED={replaced}"] * 2
+    # the first launch's files are deleted, and appended text is not sent again
+    files = [2, 1] if replaced == "yes" else [1, 0]
+    assert counts == [f"ZEBRAS=0 REPLACED={replaced} FILES={n}" for n in files]
     for call in calls:
         system = "\n".join(m.text for m in call.input if m.role == "system")
         assert system.count("zebra-task") == 1
