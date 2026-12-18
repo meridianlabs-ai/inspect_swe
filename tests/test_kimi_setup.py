@@ -260,17 +260,33 @@ async def test_kimi_reattaches_to_a_saved_home(kimi_sandbox: KimiSandbox) -> Non
     journal = _journal(home, _SAVED_ID)
     kimi_sandbox.files[journal] = "Saved journal"
     kimi_sandbox.files[str(PurePosixPath(journal).parents[2] / "state.json")] = "{}"
-    await kimi_code(
+    agent = kimi_code(
         cwd="/workspace",
         home_dir=home,
         resume_session_id=_SAVED_ID,
         max_context_size=2000,
-    )(_kimi_turn())
+    )
+    await agent(_kimi_turn())
 
     [(cmd, resumed_home)] = kimi_sandbox.launches
     assert resumed_home == home
     assert "--agent-file" not in cmd
     assert cmd[-4:] == ["--session", _SAVED_ID, "-p", "First task"]
+
+    await agent(_kimi_turn())
+    assert "--session" not in kimi_sandbox.launches[-1][0]
+    (fresh_id,) = [
+        PurePosixPath(path).parents[2].name
+        for path in kimi_sandbox.files
+        if path.endswith("/wire.jsonl") and path != journal
+    ]
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-4:] == [
+        "--session",
+        fresh_id,
+        "-p",
+        "Next task",
+    ]
 
 
 async def test_kimi_refuses_a_journal_without_session_state(

@@ -49,9 +49,9 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries.
+Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the `session_<uuid>` directory name under `sessions/` and the original home and working directory. For a session created with an earlier version that stored its journal under the sandbox account's home despite a `HOME` override, set `home_dir` or `KIMI_CODE_HOME` to that original native directory. Give overlapping agents distinct homes when setting `home_dir` yourself. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the `session_<uuid>` directory name under `sessions/` and the original home and working directory. For a session created with an earlier version that stored its journal under the sandbox account's home despite a `HOME` override, set `home_dir` or `KIMI_CODE_HOME` to that original native directory. Give overlapping agents distinct homes when setting `home_dir` yourself. The agent raises before launch if it cannot find the session.
 
 ## Tool Repetition Reminders
 

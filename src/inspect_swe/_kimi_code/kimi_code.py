@@ -309,8 +309,11 @@ def kimi_code(
         )
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
+        requested_session_id = (
+            resume_session_id if store().get(session_key) is None else None
+        )
         session_id = owned_session_id(
-            session_key, has_assistant_response, resume_session_id
+            session_key, has_assistant_response, requested_session_id
         )
         resuming = bool(session_id) or has_assistant_response
         if centaur is False and resuming:
