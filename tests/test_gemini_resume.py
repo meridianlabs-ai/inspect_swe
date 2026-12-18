@@ -390,12 +390,27 @@ async def test_gemini_attaches_to_an_existing_native_session(
     await gemini_cli(cwd=WORKSPACE, env=env)(first_turn())
     _, home, sid = gemini_sandbox.launches[-1]
 
-    await gemini_cli(cwd=WORKSPACE, env=env, resume_session_id=sid)(first_turn())
+    agent = gemini_cli(cwd=WORKSPACE, env=env, resume_session_id=sid)
+    await agent(first_turn())
 
     cmd, attached_home, attached_sid = gemini_sandbox.launches[-1]
     assert (attached_home, attached_sid) == (home, sid)
     assert cmd[-3:] == ["--resume", sid, "First task"]
     assert gemini_sandbox.writes.count(f"{home}/.gemini/GEMINI.md") == 1
+
+    fresh = first_turn()
+    fresh.messages[0] = ChatMessageSystem(content="Independent rules")
+    await agent(fresh)
+    fresh_cmd, fresh_home, fresh_id = gemini_sandbox.launches[-1]
+    assert "--resume" not in fresh_cmd
+    assert fresh_id != sid
+    assert (fresh_home != home) == managed_home
+    assert (
+        gemini_sandbox.files[f"{fresh_home}/.gemini/GEMINI.md"] == "Independent rules"
+    )
+
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (fresh_home, fresh_id)
 
 
 @pytest.mark.parametrize("case", ["orphan", "deleted", "foreign-project", "ambiguous"])
@@ -430,8 +445,9 @@ async def test_gemini_refuses_a_session_it_cannot_locate(
         install.assert_not_awaited()
 
 
+@pytest.mark.parametrize("metadata", [{"kind": "main"}, {}], ids=["main", "untyped"])
 async def test_gemini_refuses_subagent_journals_before_launch(
-    gemini_sandbox: GeminiSandbox, tmp_path: Path
+    gemini_sandbox: GeminiSandbox, tmp_path: Path, metadata: dict[str, str]
 ) -> None:
     node = shutil.which("node")
     if node is None:
@@ -471,10 +487,9 @@ async def test_gemini_refuses_subagent_journals_before_launch(
         await agent(first_turn())
     assert not gemini_sandbox.launches
 
-    for metadata in ({"sessionId": sid, "kind": "main"}, {"sessionId": sid}):
-        journal.write_text(json.dumps(metadata) + "\n")
-        await agent(first_turn())
-        assert gemini_sandbox.launches[-1][0][-3:] == ["--resume", sid, "First task"]
+    journal.write_text(json.dumps({"sessionId": sid} | metadata) + "\n")
+    await agent(first_turn())
+    assert gemini_sandbox.launches[-1][0][-3:] == ["--resume", sid, "First task"]
 
 
 @pytest.mark.parametrize(

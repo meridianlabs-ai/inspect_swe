@@ -204,8 +204,11 @@ def gemini_cli(
             check_agent_launch_limits()
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
+        requested_session_id = (
+            resume_session_id if store().get(session_key) is None else None
+        )
         session_id = owned_session_id(
-            session_key, has_assistant_response, resume_session_id
+            session_key, has_assistant_response, requested_session_id
         )
         if centaur is False and has_assistant_response and session_id is None:
             raise missing_session_error("Gemini")

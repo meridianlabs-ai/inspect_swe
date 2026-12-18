@@ -48,9 +48,9 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
-Each new conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox unless you set `env["GEMINI_CLI_HOME"]`. Settings, caller instructions, and session history live there. In headless mode, follow-up calls and scored retries resume the same session by UUID.
+Each new conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox unless you set `env["GEMINI_CLI_HOME"]`. Settings, caller instructions, and session history live there. In headless mode, follow-up calls and scored retries resume the same session by UUID. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the session journal's UUID and the original working directory. Inspect searches the homes it created under `$HOME/.inspect-gemini/`. For a caller-managed home, set a nonempty `env["GEMINI_CLI_HOME"]` to the original directory containing `.gemini/`. Give agents distinct homes when they share a workspace. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the session journal's UUID and the original working directory. Inspect searches the homes it created under `$HOME/.inspect-gemini/`. For a caller-managed home, set a nonempty `env["GEMINI_CLI_HOME"]` to the original directory containing `.gemini/`. Use separate homes for sessions with different instructions that must stay resumable, even when they run sequentially. The agent raises before launch if it cannot find the session.
 
 ## Installation
 
