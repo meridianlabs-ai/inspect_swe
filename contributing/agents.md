@@ -379,7 +379,7 @@ conversations. Keep the native session ID in the store and resume that exact
 session. Isolate the state and launch files the adapter provisions. Honor
 explicit paths for existing native state. Where supported,
 `resume_session_id` attaches to an existing native
-session on the first headless call, with the same meaning as the ACP parameter
+session on the first headless call in a store, with the same meaning as the ACP parameter
 in #69. Validate it using the CLI's native ID format. Raise before launching if
 the requested or owned session is missing, including if it disappears during
 setup. A fresh start would lose history while the Inspect log still shows it.

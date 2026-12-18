@@ -167,7 +167,7 @@ Each fresh headless session gets a separate default home, including repeated cal
 
 If you set `home_dir` or `CODEX_HOME` explicitly, give concurrent workers separate homes to keep their bridge configurations independent. Each home holds one set of instructions. Even when sessions run sequentially, use separate homes if you need to resume them with different instructions. Starting a new session in the same home can overwrite the earlier session's `AGENTS.md`.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the `.jsonl` or `.jsonl.zst` rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the UUID in the `.jsonl` or `.jsonl.zst` rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
 
 Checkpoints from older versions may lack a saved session ID. To retry one, supply the original UUID and home explicitly. Without the ID, the agent stops before launch.
 
