@@ -1,14 +1,26 @@
+from collections.abc import Sequence
 from logging import getLogger
 from typing import Collection, NamedTuple
 
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageUser,
     ContentImage,
 )
 
 logger = getLogger(__name__)
+
+
+def system_texts(
+    messages: Sequence[ChatMessage], system_prompt: str | None
+) -> list[str]:
+    """System texts to append: the task's own, then the caller's."""
+    texts = [m.text for m in messages if isinstance(m, ChatMessageSystem)]
+    if system_prompt is not None:
+        texts.append(system_prompt)
+    return texts
 
 
 class UserTurn(NamedTuple):
