@@ -283,14 +283,29 @@ async def test_codex_refuses_retry_if_rollout_disappears_during_mcp_readiness(
     assert len(codex_sandbox.launches) == 1
 
 
+@pytest.mark.parametrize(
+    ("home_dir", "env", "expected_home"),
+    [
+        (None, None, f"{WORKSPACE}/.codex"),
+        (CALLER_HOME, None, CALLER_HOME),
+        (CALLER_HOME, {"CODEX_HOME": "/custom"}, "/custom"),
+    ],
+)
 async def test_codex_centaur_stages_rules_with_existing_transcript(
-    codex_sandbox: CodexSandbox, monkeypatch: pytest.MonkeyPatch
+    codex_sandbox: CodexSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    home_dir: str | None,
+    env: dict[str, str] | None,
+    expected_home: str,
 ) -> None:
     centaur = AsyncMock()
     monkeypatch.setattr(adapter, "_run_codex_cli_centaur", centaur)
-    await codex_cli(cwd=WORKSPACE, home_dir=CALLER_HOME, centaur=True)(followup_turn())
-    centaur.assert_awaited_once()
-    assert codex_sandbox.files[f"{CALLER_HOME}/AGENTS.md"] == (
+    await codex_cli(cwd=WORKSPACE, home_dir=home_dir, env=env, centaur=True)(
+        followup_turn()
+    )
+    (call,) = centaur.await_args_list
+    assert call.kwargs["agent_env"]["CODEX_HOME"] == expected_home
+    assert codex_sandbox.files[f"{expected_home}/AGENTS.md"] == (
         "Instructions observed by the bridge"
     )
 
