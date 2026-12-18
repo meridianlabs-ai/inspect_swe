@@ -423,9 +423,13 @@ def claude_code(
 
             prompt, has_assistant_response = build_user_prompt(state.messages)
             continuing = has_assistant_response or cp.attempt == "resume"
-            session_id = (
-                owned_session_id(session_key, continuing, resume_session_id) or ""
+            requested_session_id = (
+                resume_session_id if store().get(session_key) is None else None
             )
+            session_id = (
+                owned_session_id(session_key, continuing, requested_session_id) or ""
+            )
+            resuming = continuing or requested_session_id is not None
             if not session_id and (not continuing or centaur is not False):
                 session_id = str(uuid.uuid4())
             session_id = cp.track(
@@ -580,9 +584,7 @@ def claude_code(
                 appended_system: list[str] | None = store().get(appended_key)
                 if appended_system is None:
                     appended_system = system_texts(
-                        []
-                        if continuing or resume_session_id is not None
-                        else state.messages,
+                        [] if resuming else state.messages,
                         system_prompt,
                     )
                 appended_system = cp.track(
@@ -607,9 +609,7 @@ def claude_code(
                 try:
                     while True:
                         is_retry = attempt_count > 0 or uncaught_error_count > 0
-                        is_resume = (
-                            continuing or resume_session_id is not None or is_retry
-                        )
+                        is_resume = resuming or is_retry
                         # Prompt pinning needs the candidate ID while the CLI runs.
                         store().set(session_key, session_id)
 

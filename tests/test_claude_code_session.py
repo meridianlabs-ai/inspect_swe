@@ -352,12 +352,19 @@ async def test_claude_code_attaches_to_the_selected_session(
         target = projects.with_name("external projects")
         projects.rename(target)
         projects.symlink_to(target, target_is_directory=True)
-    await claude_sandbox.agent(resume_session_id=SAVED_ID)(first_turn())
+    agent = claude_sandbox.agent(resume_session_id=SAVED_ID)
+    await agent(first_turn())
+    await agent(first_turn())
+    await agent(followup_turn())
 
-    [launch] = claude_sandbox.launches
+    launch, fresh, followup = claude_sandbox.launches
     assert launch[:2] == ["--resume", SAVED_ID]
     assert launch[-2:] == ["--", "First task"]
     assert "--append-system-prompt" not in launch
+    assert fresh[0] == "--session-id"
+    assert fresh[1] != SAVED_ID
+    assert fresh[fresh.index("--append-system-prompt") + 1] == "Caller rules"
+    assert followup[:2] == ["--resume", fresh[1]]
 
 
 @pytest.mark.parametrize("absent_root", [False, True], ids=["empty", "absent"])
