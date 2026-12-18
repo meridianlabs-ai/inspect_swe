@@ -246,7 +246,9 @@ def gemini_cli(
             # mcp servers
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
-            sandbox_home = await resolve_sandbox_home(sbox, user, env.get("HOME"))
+            sandbox_home = await resolve_sandbox_home(
+                sbox, user, env.get("HOME") if centaur is False else None
+            )
             managed_homes = join_path(sandbox_home, ".inspect-gemini")
             configured_home = env.get("GEMINI_CLI_HOME")
             gemini_home = (
@@ -273,7 +275,11 @@ def gemini_cli(
                 store().set(session_key, session_id)
                 store().set(home_key, gemini_home)
             elif gemini_home is None:
-                gemini_home = join_path(managed_homes, uuid4().hex)
+                gemini_home = (
+                    join_path(managed_homes, uuid4().hex)
+                    if centaur is False
+                    else sandbox_home
+                )
 
             # write settings.json: disable Clearcut usage-statistics telemetry
             # (on by default; only disable is via this settings key — env

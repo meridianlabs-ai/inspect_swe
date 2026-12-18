@@ -295,7 +295,7 @@ async def test_gemini_centaur_reuses_its_home_on_followup(
     assert gemini_sandbox.files[carrier] == "Caller rules"
 
 
-@pytest.mark.parametrize("home", [None, CALLER_HOME], ids=["managed", "caller"])
+@pytest.mark.parametrize("home", [None, CALLER_HOME], ids=["default", "caller"])
 async def test_gemini_centaur_stages_rules_with_existing_transcript(
     gemini_sandbox: GeminiSandbox, monkeypatch: pytest.MonkeyPatch, home: str | None
 ) -> None:
@@ -309,8 +309,7 @@ async def test_gemini_centaur_stages_rules_with_existing_transcript(
     first, second = run_centaur.await_args_list
     first_home = first.kwargs["agent_env"]["GEMINI_CLI_HOME"]
     assert second.kwargs["agent_env"]["GEMINI_CLI_HOME"] == first_home
-    if home:
-        assert first_home == home
+    assert first_home == (home or "/home/user")
     carrier = f"{first_home}/.gemini/GEMINI.md"
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Instructions observed by the bridge"
