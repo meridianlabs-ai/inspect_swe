@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -195,18 +196,21 @@ async def test_codex_homes_isolate_agents_and_preserve_workspace(
         assert f"{home}/config.toml" in codex_sandbox.files
 
 
+@pytest.mark.parametrize("used_parent", [False, True])
 async def test_codex_isolates_one_agent_across_stores(
-    codex_sandbox: CodexSandbox,
+    codex_sandbox: CodexSandbox, used_parent: bool
 ) -> None:
     agent = codex_cli(cwd=WORKSPACE)
-    stores = [Store(), Store()]
+    if used_parent:
+        await agent(first_turn())
+    stores = [deepcopy(store()), deepcopy(store())]
     for branch in stores:
         init_subtask_store(branch)
         await agent(first_turn())
 
     homes = [home for _, home in codex_sandbox.launches]
-    assert homes[0] != homes[1]
-    for branch, home in zip(stores, homes, strict=True):
+    assert len(set(homes)) == len(homes)
+    for branch, home in zip(stores, homes[-2:], strict=True):
         init_subtask_store(branch)
         await agent(followup_turn())
         cmd, resumed_home = codex_sandbox.launches[-1]
@@ -360,35 +364,46 @@ async def test_codex_poll_timeout_kills_process_and_keeps_reported_id(
     assert store().get(owned_key) == SESSION_ID
 
 
-async def test_codex_tool_starts_a_fresh_session_on_each_call(
+async def test_failed_fresh_call_preserves_the_previous_codex_home(
     codex_sandbox: CodexSandbox,
 ) -> None:
-    for home_dir in (CALLER_HOME, None):
-        tool = as_tool(
-            codex_cli(cwd=WORKSPACE, home_dir=home_dir, system_prompt="Caller rules")
-        )
-        await tool("First task")
-        await tool("Second task")
+    agent = codex_cli(cwd=WORKSPACE)
+    await agent(first_turn())
+    _, home = codex_sandbox.launches[-1]
+    codex_sandbox.reported_id = "invalid"
+    with pytest.raises(RuntimeError, match="native session ID"):
+        await agent(first_turn())
+    codex_sandbox.reported_id = None
+    await agent(followup_turn())
+    cmd, resumed_home = codex_sandbox.launches[-1]
+    assert resumed_home == home
+    assert cmd[-3] == "resume"
 
-        [(first, home), (second, second_home)] = codex_sandbox.launches[-2:]
-        assert (first[-1], second[-1]) == ("First task", "Second task")
-        assert all("resume" not in cmd for cmd in (first, second))
-        assert home == second_home
+
+@pytest.mark.parametrize("home_dir", [CALLER_HOME, None])
+async def test_codex_tool_starts_a_fresh_session_on_each_call(
+    codex_sandbox: CodexSandbox, home_dir: str | None
+) -> None:
+    tool = as_tool(
+        codex_cli(cwd=WORKSPACE, home_dir=home_dir, system_prompt="Caller rules")
+    )
+    await tool("First task")
+    await tool("Second task")
+
+    [(first, home), (second, second_home)] = codex_sandbox.launches
+    assert (first[-1], second[-1]) == ("First task", "Second task")
+    assert all("resume" not in cmd for cmd in (first, second))
+    if home_dir is None:
+        assert home != second_home
+    else:
+        assert home == second_home == home_dir
+    for path in {home, second_home}:
+        calls = 1 if home_dir is None else 2
+        assert codex_sandbox.writes.count(f"{path}/AGENTS.md") == calls
         assert (
-            len(
-                [
-                    path
-                    for path in codex_sandbox.files
-                    if path.startswith(f"{home}/sessions/")
-                ]
-            )
-            == 2
+            sum(file.startswith(f"{path}/sessions/") for file in codex_sandbox.files)
+            == calls
         )
-        assert codex_sandbox.writes.count(f"{home}/AGENTS.md") == 2
-        if home_dir is None:
-            assert home.startswith(f"{WORKSPACE}/.codex/inspect-")
-        else:
-            assert home == home_dir
 
 
 async def test_empty_codex_home_preserves_workspace(

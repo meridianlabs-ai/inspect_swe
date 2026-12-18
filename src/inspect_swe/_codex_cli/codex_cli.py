@@ -230,7 +230,7 @@ def codex_cli(
         retry_refusals: Should refusals be retried? (pass number of times to retry)
         home_dir: Home directory for Codex sessions, caller instructions, skills,
             and MCP configuration. Defaults to a private directory under
-            `<cwd>/.codex` for each agent instance in each Inspect store.
+            `<cwd>/.codex` for each new headless session. Resumes reuse it.
             Inside a sandbox identity scope it must expand to an absolute
             path (such as `~/.codex`); a relative one raises an error.
         cwd: Working directory to run codex cli within.
@@ -585,11 +585,14 @@ def codex_cli(
             )
 
             env_codex_home = (env or {}).get("CODEX_HOME")
+            default_home = home_dir is None and not env_codex_home
+            reuse_home = resuming or centaur is not False
             if env_codex_home:
                 codex_home = env_codex_home
             elif home_dir is None:
-                # Independent stores can run the same agent in one sandbox.
-                codex_home = store().get(home_key) or join_path(
+                # fork() copies the parent's store, including any previous home.
+                previous_home = store().get(home_key) if reuse_home else None
+                codex_home = previous_home or join_path(
                     agent_cwd, f".codex/inspect-{uuid4().hex}"
                 )
             else:
@@ -612,13 +615,13 @@ def codex_cli(
                     f"path inside a sandbox identity scope; got {codex_home!r}."
                 )
             codex_home = cp.track("codex_home", lambda: codex_home, codex_home)
-            if home_dir is None and not env_codex_home:
-                store().set(home_key, codex_home)
             home_path = join_path(agent_cwd, codex_home)
 
             if resuming:
                 await _require_session(sbox, home_path, session_id, identity.user)
                 store().set(session_key, session_id)
+            if default_home and reuse_home:
+                store().set(home_key, codex_home)
 
             await sandbox_exec(
                 sbox, cmd=f"mkdir -p -- {shlex.quote(home_path)}", user=identity.user
@@ -868,6 +871,9 @@ def codex_cli(
                             if not session_id:
                                 session_id = reported_session_id
                                 store().set(session_key, session_id)
+                                # A failed fresh launch must leave the previous pair intact.
+                                if default_home:
+                                    store().set(home_key, codex_home)
 
                     try:
                         result = await collect_jsonl_output(proc, capture_session)

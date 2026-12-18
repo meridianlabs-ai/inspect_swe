@@ -33,7 +33,7 @@ The following options are supported for customizing the behavior of the agent:
 | `model` | Model name to use for agent (defaults to main model for task). |
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
-| `home_dir` | Directory for Codex sessions, caller instructions, skills, and MCP configuration. Defaults to a private directory under `<cwd>/.codex` for each agent instance in each Inspect store. A nonempty `env["CODEX_HOME"]` takes precedence. |
+| `home_dir` | Directory for Codex sessions, caller instructions, skills, and MCP configuration. Each new headless session defaults to a private directory under `<cwd>/.codex`. A nonempty `env["CODEX_HOME"]` takes precedence. |
 | `resume_session_id` | Native session ID to resume on the first headless call. |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
@@ -161,9 +161,13 @@ A few caveats:
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `codex_cli()` agent in the same Inspect store to resume its session. When starting a new headless session, the agent writes the system messages and `system_prompt` to `AGENTS.md` in its Codex home. Resumed turns reuse that file. Independent stores get separate default homes even when they share an agent and sandbox. If you set a home explicitly, give concurrent workers different directories so they do not overwrite each other's instructions or bridge configuration.
+Pass the previous turn's state back to the same `codex_cli()` agent in the same Inspect store to resume its session. When starting a new headless session, the agent writes the system messages and `system_prompt` to `AGENTS.md` in its Codex home. Resumed turns reuse that home and file.
+
+Each fresh session gets a separate default home, including repeated calls through `as_tool()` and new sessions in `fork()` branches. If you set a home explicitly, give concurrent workers different directories so they do not overwrite each other's instructions or bridge configuration.
 
 To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the `.jsonl` or `.jsonl.zst` rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
+
+Checkpoints from older versions may lack a saved session ID. To retry one, supply the original UUID and home explicitly. Without the ID, the agent stops before launch.
 
 ## Installation
 
