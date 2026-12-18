@@ -257,8 +257,9 @@ def kimi_code(
             - "x.x.x": Download and use a specific version
         debug: Trace all debug output.
         home_dir: Directory for Kimi's native sessions and configuration. Defaults
-            to a private directory under `$HOME/.kimi-code`, using an explicit
-            nonempty HOME from env when supplied.
+            to a private directory under `$HOME/.kimi-code` in headless mode,
+            using an explicit nonempty HOME from env when supplied. Centaur mode
+            defaults to the sandbox user's `.kimi-code` directory.
         resume_session_id: Native session ID to resume on the first headless
             call. For Kimi Code, use the `session_<uuid>` directory name.
     """
@@ -300,12 +301,15 @@ def kimi_code(
 
         sbox = sandbox_env(sandbox)
         agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-        sandbox_home = await resolve_sandbox_home(sbox, user, (env or {}).get("HOME"))
+        sandbox_home = await resolve_sandbox_home(
+            sbox, user, (env or {}).get("HOME") if centaur is False else None
+        )
+        default_home = join_path(sandbox_home, ".kimi-code")
+        if centaur is False:
+            default_home = join_path(default_home, f"inspect-{instance_id}")
         kimi_home = join_path(
             agent_cwd,
-            (env or {}).get("KIMI_CODE_HOME")
-            or home_dir
-            or f"{sandbox_home}/.kimi-code/inspect-{instance_id}",
+            (env or {}).get("KIMI_CODE_HOME") or home_dir or default_home,
         )
 
         prompt, has_assistant_response = build_user_prompt(state.messages)

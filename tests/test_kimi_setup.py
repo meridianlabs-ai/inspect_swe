@@ -289,6 +289,33 @@ async def test_kimi_reattaches_to_a_saved_home(kimi_sandbox: KimiSandbox) -> Non
     ]
 
 
+@pytest.mark.parametrize(
+    ("home_dir", "env", "expected"),
+    [
+        pytest.param(None, None, "/root/.kimi-code", id="default"),
+        pytest.param("/custom", None, "/custom", id="home-dir"),
+        pytest.param("/custom", {"KIMI_CODE_HOME": "/override"}, "/override", id="env"),
+    ],
+)
+async def test_kimi_centaur_uses_the_native_home(
+    kimi_sandbox: KimiSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    home_dir: str | None,
+    env: dict[str, str] | None,
+    expected: str,
+) -> None:
+    run_centaur = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
+    await kimi_code(
+        cwd="/workspace",
+        centaur=True,
+        home_dir=home_dir,
+        env=env,
+        max_context_size=2000,
+    )(_kimi_turn())
+    assert run_centaur.call_args.kwargs["agent_env"]["KIMI_CODE_HOME"] == expected
+
+
 async def test_kimi_refuses_a_journal_without_session_state(
     kimi_sandbox: KimiSandbox,
 ) -> None:
