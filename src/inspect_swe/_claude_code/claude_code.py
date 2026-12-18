@@ -522,7 +522,11 @@ def claude_code(
                     required=True,
                 )
 
-            # centaur mode uses human_cli with custom instructions and bash rc
+            # centaur mode uses human_cli with custom instructions and bash rc.
+            # The operator's `claude --resume` runs through the same alias as a
+            # first launch, so it sends the appended text again: releases differ
+            # on whether a resumed session keeps it (2.1.258 drops it, 2.1.285
+            # keeps it), and neither duplicates it when it is passed again.
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
@@ -530,15 +534,12 @@ def claude_code(
                     + cmd
                     + await _system_prompt_args(
                         sbox,
-                        session_id,
                         _system_prompt_files(
                             _system_texts(state.messages, system_prompt),
                             replace_system_prompt,
                             is_resume=False,
                         ),
                         identity.user,
-                        agent_cwd,
-                        identity.home_env,
                     ),
                     agent_env=agent_env,
                     state=state,
@@ -566,15 +567,12 @@ def claude_code(
                         # would duplicate the effective prompt.
                         system_args = await _system_prompt_args(
                             sbox,
-                            session_id,
                             _system_prompt_files(
                                 _system_texts(state.messages, system_prompt),
                                 replace_system_prompt,
                                 is_resume=is_resume,
                             ),
                             identity.user,
-                            agent_cwd,
-                            identity.home_env,
                         )
 
                         # resume previous conversation
@@ -616,7 +614,9 @@ def claude_code(
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
-                        # The prompt goes on stdin, which `pkill -f` cannot match.
+                        # The prompt goes on stdin, which `pkill -f` cannot match;
+                        # exec_remote closes stdin after writing it, so Claude Code
+                        # sees EOF.
                         proc = await sbox.exec_remote(
                             cmd=agent_cmd,
                             options=ExecRemoteStreamingOptions(
@@ -751,14 +751,7 @@ def _system_prompt_files(
     *,
     is_resume: bool,
 ) -> dict[str, str]:
-    """The system prompt flags to pass, each with the text of the file it names.
-
-    The operator's `claude --resume` in a Centaur shell runs through the same
-    alias as a first launch, so it sends the appended text again. Claude Code
-    releases differ on whether a resumed session keeps appended text that is
-    not passed again (2.1.258 drops it, 2.1.285 keeps it), and neither
-    duplicates it when it is passed again.
-    """
+    """The system prompt flags to pass, each with the text of the file it names."""
     files: dict[str, str] = {}
     if replace_system_prompt is not None:
         files["--system-prompt-file"] = replace_system_prompt
@@ -768,17 +761,13 @@ def _system_prompt_files(
 
 
 async def _system_prompt_args(
-    sbox: SandboxEnvironment,
-    session_id: str,
-    files: Mapping[str, str],
-    user: str | None,
-    cwd: str,
-    home_env: dict[str, str] | None,
+    sbox: SandboxEnvironment, files: Mapping[str, str], user: str | None
 ) -> list[str]:
-    """Write each system prompt under ~/.claude and return the flags naming the files.
+    """Write each system prompt to a file and return the flags naming the files.
 
     Text passed as an argument is on Claude Code's command line, where a
-    `pkill -f` whose pattern occurs in it kills the agent.
+    `pkill -f` whose pattern occurs in it kills the agent. The files go in the
+    temp directory, readable by `user` only: the home may not be writable.
     """
     args: list[str] = []
     for flag, text in files.items():
@@ -786,15 +775,13 @@ async def _system_prompt_args(
             cmd=[
                 "bash",
                 "-c",
-                'mkdir -p "$HOME/.claude" && cat > "$HOME/.claude/$1"'
-                ' && echo "$HOME/.claude/$1"',
+                'umask 077; f=$(mktemp "${TMPDIR:-/tmp}/claude$1.XXXXXX")'
+                ' && cat > "$f" && echo "$f"',
                 "bash",
-                f"{flag.removeprefix('--')}-{session_id}.md",
+                flag.removeprefix("-"),
             ],
             input=text,
             user=user,
-            cwd=cwd,
-            env=home_env,
         )
         if not result.success:
             raise RuntimeError(

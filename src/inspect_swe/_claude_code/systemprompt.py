@@ -12,7 +12,7 @@ a launch and its resume:
   regenerated from the CURRENT repo state, so the agent sees its own
   mid-episode edits presented as the starting state -- agents have used
   the contradiction to recognize they are running inside an evaluation;
-- ``--append-system-prompt-file`` text is only passed on the first launch, so
+- ``--append-system-prompt`` text is only passed on the first launch, so
   it disappears on resume and the identity line flips.
 
 The system prompt heads every request and carries a cache_control

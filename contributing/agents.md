@@ -429,7 +429,7 @@ error and say so in the docs and the PR.
 | D3 web search | SHOULD. Pass `web_search=` to the bridge to match the CLI's native tool config (#116, `_util/websearch.py`). | `claude_code.resolve_web_search_enabled` |
 | D4 `attempts` | MUST. `AgentAttempts`: score after each attempt and resume with `incorrect_message`. | `claude_code.execute` loop |
 | D5 multi-turn | IF the CLI can resume a session, MUST (otherwise N/A, stated in the PR). `build_user_prompt(state.messages)` returns `has_assistant_response`, which switches to resume. | all agents |
-| D6 `system_prompt` | MUST. Append (and replace, if the CLI allows it) without duplication (C7). | `_system_prompt_args` |
+| D6 `system_prompt` | MUST. Append (and replace, if the CLI allows it) without duplication (C7). | `_system_prompt_files` |
 | D7 `filter` | MUST. Wrapped by `classify_filter` (B1). Legacy `str`-first filters still work. | `_util/agentcontext.py` |
 | D8 `centaur` | SHOULD. `CentaurOptions` and `run_centaur`; the sink still runs, and spans are closed afterwards (C3; the reference centaur path doesn't call `reset()` yet). | `run_claude_code_centaur` |
 | D9 `cwd`, `env`, `user`, `sandbox`, `model_aliases`, `debug`, `retry_refusals` | MUST. Same names and meanings as the other agents. | all agents |
