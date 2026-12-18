@@ -33,7 +33,7 @@ The following options are supported for customizing the behavior of the agent:
 | `model` | Model name to use for agent (defaults to main model for task). |
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
-| `home_dir` | Directory for Codex sessions, caller instructions, skills, and MCP configuration. Each new headless session defaults to a private directory under `<cwd>/.codex`. A nonempty `env["CODEX_HOME"]` takes precedence. |
+| `home_dir` | Directory for Codex sessions, caller instructions, skills, and MCP configuration. Each new headless session defaults to a private directory under `<cwd>/.codex`. Centaur mode defaults to `<cwd>/.codex` itself. A nonempty `env["CODEX_HOME"]` takes precedence. |
 | `resume_session_id` | Native session ID to resume on the first headless call. |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
@@ -161,9 +161,11 @@ A few caveats:
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `codex_cli()` agent in the same Inspect store to resume its session. When starting a new headless session, the agent writes the system messages and `system_prompt` to `AGENTS.md` in its Codex home. Resumed turns reuse that home and file.
+Pass the previous turn's state back to the same `codex_cli()` agent in the same Inspect store to resume its session. Each agent instance continues only its most recent conversation in that store. Use separate instances for independent conversations.
 
-Each fresh session gets a separate default home, including repeated calls through `as_tool()` and new sessions in `fork()` branches. If you set a home explicitly, give concurrent workers different directories so they do not overwrite each other's instructions or bridge configuration.
+Each fresh headless session gets a separate default home, including repeated calls through `as_tool()` and new sessions in `fork()` branches. The agent writes the system messages and `system_prompt` to `AGENTS.md` in that home. Resumed turns reuse the same file.
+
+If you set `home_dir` or `CODEX_HOME` explicitly, give concurrent workers separate homes to keep their bridge configurations independent. Each home holds one set of instructions. Even when sessions run sequentially, use separate homes if you need to resume them with different instructions. Starting a new session in the same home can overwrite the earlier session's `AGENTS.md`.
 
 To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the UUID in the `.jsonl` or `.jsonl.zst` rollout filename under `sessions/` and set `home_dir` to the original Codex home. The agent raises before launch if it cannot find the session.
 

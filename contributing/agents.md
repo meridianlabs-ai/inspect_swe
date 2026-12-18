@@ -373,10 +373,12 @@ through the bridge (d4ae16b), and:
   turn misses the prompt cache, and the agent can notice that it was restarted;
 - reset the consumer state per attempt (C3).
 
-For headless adapters, resume the exact native session owned by this agent
-instance and sample. Keep its ID in the sample store and isolate the state and
-launch files the adapter provisions. Honor explicit paths for existing native
-state. Where supported, `resume_session_id` attaches to an existing native
+For headless adapters, each agent instance continues only its most recent
+conversation in each Inspect store. Use separate instances for independent
+conversations. Keep the native session ID in the store and resume that exact
+session. Isolate the state and launch files the adapter provisions. Honor
+explicit paths for existing native state. Where supported,
+`resume_session_id` attaches to an existing native
 session on the first headless call, with the same meaning as the ACP parameter
 in #69. Validate it using the CLI's native ID format. Raise before launching if
 the requested or owned session is missing, including if it disappears during
@@ -392,10 +394,12 @@ each earlier message appears once. Test two instances sharing one sandbox,
 explicit attachment, and refusal before launch with a missing session (#337).
 
 **C8. SHOULD: support checkpoint and resume.**
-`claude_code` and `codex_cli` run the bridge under `checkpointer()`: they pass
-`checkpointer=cp`, return early on `cp.attempt == "resume_for_scoring"`, and
-`cp.track(...)` the session id and attempt count. A new agent should do the
-same or state that it doesn't support checkpointing.
+`claude_code` and `codex_cli` run the bridge under `checkpointer()`. They pass
+the checkpointer to the bridge, return early on
+`cp.attempt == "resume_for_scoring"`, and `cp.track(...)` the session ID and
+attempt count. Codex defers automatic checkpoints until it knows the session
+ID. A new agent should do the same or state that it doesn't support
+checkpointing.
 Test that checkpoint restore reopens the saved native session rather than one
 owned by a different sample.
 
