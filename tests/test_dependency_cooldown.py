@@ -9,8 +9,10 @@ Testing against the newest releases happens in meridianlabs-ai/canaries,
 outside this repository.
 """
 
+import os
 import pathlib
 import re
+import subprocess
 import tomllib
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -408,25 +410,79 @@ def test_releases_publish_only_from_the_release_run() -> None:
     ]
     assert on_release == [], f"publish from the release run, not {on_release}"
     gate = "${{ needs.release-please.outputs.release_created }}"
-    credentialed = {
+    # A job that can publish to PyPI or deploy Pages is one of the gated
+    # release jobs.
+    publishing = {
         where
         for where, job, permissions in jobs()
-        if isinstance(permissions, dict)
-        and "write" in permissions.values()
-        and not where.startswith("release.yaml:release-please")
+        if permissions == "write-all"
+        or (
+            isinstance(permissions, dict)
+            and "write" in (permissions.get("id-token"), permissions.get("pages"))
+        )
     }
-    gated = {f"release.yaml:{name}" for name in ("build", "publish", "docs")}
-    assert credentialed <= gated, f"gate {credentialed - gated} on {gate}"
+    assert publishing == {"release.yaml:publish", "release.yaml:docs"}, publishing
     release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    gated = ("notify-approval", "release-commit", "build", "publish", "docs")
     ungated = [
         name
-        for name in ("build", "publish", "docs")
+        for name in gated
         if release[name].get("if") != gate
         or "release-please" not in release[name]["needs"]
     ]
     assert ungated == [], f"gate {ungated} on {gate}"
+    assert "release-commit" in release["build"]["needs"]
+    assert release["release-please"]["with"]["approval-ping"] is False
     tag = release["docs"]["with"]["tag"]
     assert tag == "${{ needs.release-please.outputs.tag_name }}", tag
+
+
+RELEASE_SHA = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("tag", "tagged", "passes"),
+    [
+        ("1.2.3", RELEASE_SHA, True),
+        ("1.2.3", "b" * 40, False),
+        ("1.2.3", "", False),
+        ("", RELEASE_SHA, False),
+    ],
+    ids=["same-commit", "other-commit", "lookup-fails", "no-tag"],
+)
+def test_release_commit_check(
+    tmp_path: pathlib.Path, tag: str, tagged: str, passes: bool
+) -> None:
+    # The build checks out the run's commit, so the release tag must point at
+    # it. A fake gh answers the tag lookup; an empty answer is a failed lookup.
+    job = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"][
+        "release-commit"
+    ]
+    [step] = job["steps"]
+    assert step["shell"] == "bash"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        '[ "$*" = "api repos/o/r/commits/tags/1.2.3 --jq .sha" ] || exit 2\n'
+        '[ -n "$FAKE_SHA" ] || exit 1\n'
+        'echo "$FAKE_SHA"\n'
+    )
+    gh.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "REPO": "o/r",
+        "TAG": tag,
+        "SHA": RELEASE_SHA,
+        "FAKE_SHA": tagged,
+    }
+    # GitHub runs `shell: bash` steps as `bash --noprofile --norc -eo pipefail`.
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
 
 
 def test_build_toolchain_keeps_the_hatchling_cap() -> None:

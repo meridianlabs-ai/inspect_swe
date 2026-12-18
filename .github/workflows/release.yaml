@@ -12,21 +12,70 @@ jobs:
       pull-requests: write
     uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@e7aaa5e159df5bc5a4841c9bbe976e448068d8d1 # main
     with:
-      # Publish runs in this same run, so the approval ping posted here
-      # deep-links to the run whose publish job waits on the pypi environment.
-      approvers: "jjallaire dragonstyle epatey"
+      # The approval ping is its own job (notify-approval), so a failed ping
+      # cannot stop the release from building and publishing.
+      approval-ping: false
       # Empty on push → default branch. On workflow_dispatch, targets the given
       # maintenance branch to cut a hotfix release from a released tag.
     # Only the secrets the reusable workflow uses, not `secrets: inherit`, so
     # the other repository and organization secrets stay out of it.
+    # SLACK_APPROVALS_WEBHOOK_URL is left out: the workflow uses it only when
+    # approval-ping is true.
     secrets:
       RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
       RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-      SLACK_APPROVALS_WEBHOOK_URL: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
 
-  # Build, publish and docs run only for a release that the release-please
-  # job created in this run and checked: its release_created and tag_name
-  # outputs are empty for any other release.
+  # The jobs below run only for a release that the release-please job created
+  # in this run and checked: its release_created and tag_name outputs are
+  # empty for any other release.
+
+  # Post the "awaiting approval" ping, deep-linking to this run, whose publish
+  # job waits on the pypi environment. Nothing depends on it.
+  notify-approval:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: meridianlabs-ai/actions/slack-approval-ping@ecd0304614b6f53087c247973a9f76422163b78c # main
+        with:
+          webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+          approvers: "jjallaire dragonstyle epatey"
+          message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag_name }} — PyPI publish is *awaiting approval*."
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  # The build checks out this run's commit, so it builds the release only if
+  # the tag points at that commit. Release Please can release a PR merged
+  # before or after this run's commit (an earlier run failed, or this run was
+  # queued behind a later merge); then hatch-vcs would build another version
+  # and the docs deploy would refuse the tag. Stop before anything is built.
+  # Re-running cannot fix this, as a re-run keeps the same commit.
+  release-commit:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check the release tag points at this run's commit
+        # An explicit bash shell adds pipefail, so a failed lookup stops here.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "::error::The release has no tag."
+            exit 1
+          fi
+          encoded="$(jq -rn --arg t "$TAG" '$t | @uri')"
+          tagged="$(gh api "repos/$REPO/commits/tags/$encoded" --jq .sha)"
+          if [ "$tagged" != "$SHA" ]; then
+            echo "::error::Release $TAG is at commit $tagged, not this run's commit $SHA. Re-running cannot publish it: ask a project owner to publish $TAG to PyPI and deploy its docs, or release a new version through Release Please."
+            exit 1
+          fi
 
   # The build runs in the shared workflow, in a job with no publishing
   # credential. It needs the release-please tag, or hatch-vcs builds a dev
@@ -36,7 +85,7 @@ jobs:
   #     --python-platform x86_64-unknown-linux-gnu --exclude-newer "7 days" \
   #     --only-binary :all: --upgrade requirements.in -o requirements.txt
   build:
-    needs: release-please
+    needs: [release-please, release-commit]
     if: ${{ needs.release-please.outputs.release_created }}
     permissions:
       contents: read
