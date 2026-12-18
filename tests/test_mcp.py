@@ -16,6 +16,7 @@ from inspect_ai.tool import MCPServerConfigStdio, ToolChoice, ToolInfo
 from inspect_swe import kimi_code
 
 from tests.conftest import (
+    assert_eval_completed,
     run_example,
     skip_if_no_anthropic,
     skip_if_no_docker,
@@ -124,8 +125,7 @@ def test_kimi_code_first_request_waits_for_slow_mcp_server() -> None:
         ),
         sandbox="docker",
     )
-    log = eval(task, model="mockllm/model", limit=1, time_limit=300)[0]
-    assert log.status == "success", log.error
+    assert_eval_completed(eval(task, model="mockllm/model", limit=1, time_limit=300)[0])
     assert "mcp__slow__ping" in first_request_tools, first_request_tools
 
 

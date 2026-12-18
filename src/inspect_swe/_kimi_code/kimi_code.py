@@ -217,8 +217,7 @@ def kimi_code(
             Each BridgedToolsSpec creates an MCP server; plain Tools are
             grouped into one MCP server named `tools`.
         mcp_ready_timeout: Seconds to wait for bridged MCP endpoints to serve
-            tools before the agent launch errors, and the most Kimi waits for
-            MCP discovery before its first turn.
+            tools before the agent launch errors.
         centaur: Run in 'centaur' mode, which makes Kimi Code available to an Inspect `human_cli()` agent rather than running it unattended.
         attempts: Configure agent to make multiple attempts
         model: Model name to use for inspect bridge (defaults to main model for task)
@@ -343,12 +342,12 @@ def kimi_code(
             # (`startup_wait_ms`), leaving out tools still connecting. The model
             # can still call such a tool by its guessable name, and Kimi runs it
             # once connected, but the bridge denies a bridged host tool the
-            # model was never offered. Wait for discovery to settle instead (each
-            # server is bounded by Kimi's own 30 s startup timeout).
+            # model was never offered. Wait for discovery to settle instead, up
+            # to Kimi's own 30 s per-server startup timeout.
             agent_env = {
                 "KIMI_CODE_HOME": kimi_home,
                 "HOME": sandbox_home,
-                "KIMI_MCP_STARTUP_WAIT_MS": str(int(mcp_ready_timeout * 1000)),
+                "KIMI_MCP_STARTUP_WAIT_MS": "30000",
             } | (env or {})
 
             # Compute bridged HTTP configs once at the outer scope so both the
