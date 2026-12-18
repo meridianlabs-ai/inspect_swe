@@ -155,8 +155,11 @@ def mini_swe_agent(
 
         if not centaur:
             prompt, has_assistant_response = build_user_prompt(state.messages)
+            requested_session_id = (
+                resume_session_id if store().get(session_key) is None else None
+            )
             session_id = owned_session_id(
-                session_key, has_assistant_response, resume_session_id
+                session_key, has_assistant_response, requested_session_id
             )
             if session_id is None and has_assistant_response:
                 raise missing_session_error("mini-swe-agent")

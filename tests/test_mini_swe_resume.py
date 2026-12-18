@@ -137,6 +137,25 @@ async def test_mini_attaches_by_uuid(mini_sandbox: FakeSandbox) -> None:
     assert output_trajectory(call["cmd"]) == trajectory
     assert call["env"]["MSWEA_RESUME"] == "true"
 
+    fresh = ChatMessageUser(content="Start fresh")
+    await agent(AgentState(messages=[fresh]))
+    independent = mini_sandbox.exec_remote_calls[-1]
+    fresh_trajectory = output_trajectory(independent["cmd"])
+    assert fresh_trajectory != trajectory
+    assert independent["env"]["MSWEA_RESUME"] == "false"
+    await agent(
+        AgentState(
+            messages=[
+                fresh,
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Follow-up"),
+            ]
+        )
+    )
+    assert (
+        output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == fresh_trajectory
+    )
+
 
 async def test_mini_failed_launch_preserves_session_ownership(
     mini_sandbox: FakeSandbox,
