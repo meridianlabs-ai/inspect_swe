@@ -31,6 +31,7 @@ from inspect_ai.tool import (
 )
 from inspect_ai.util import (
     ExecRemoteStreamingOptions,
+    SandboxEnvironment,
     StoreModel,
     checkpointer,
     store_as,
@@ -525,11 +526,19 @@ def claude_code(
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
-                    claude_cmd=_centaur_claude_cmd(
-                        claude_binary,
-                        cmd,
-                        _system_texts(state.messages, system_prompt),
-                        replace_system_prompt,
+                    claude_cmd=[claude_binary]
+                    + cmd
+                    + await _system_prompt_args(
+                        sbox,
+                        session_id,
+                        _system_prompt_files(
+                            _system_texts(state.messages, system_prompt),
+                            replace_system_prompt,
+                            is_resume=False,
+                        ),
+                        identity.user,
+                        agent_cwd,
+                        identity.home_env,
                     ),
                     agent_env=agent_env,
                     state=state,
@@ -555,27 +564,29 @@ def claude_code(
                         # resume. Appended messages are not re-sent because the bridge
                         # round-trips them into state.messages and appending them again
                         # would duplicate the effective prompt.
-                        system_args = _system_prompt_args(
-                            _system_texts(state.messages, system_prompt),
-                            replace_system_prompt,
-                            is_resume=is_resume,
+                        system_args = await _system_prompt_args(
+                            sbox,
+                            session_id,
+                            _system_prompt_files(
+                                _system_texts(state.messages, system_prompt),
+                                replace_system_prompt,
+                                is_resume=is_resume,
+                            ),
+                            identity.user,
+                            agent_cwd,
+                            identity.home_env,
                         )
 
                         # resume previous conversation
-                        if is_resume:
-                            agent_cmd = (
-                                [claude_binary, "--resume", session_id]
-                                + cmd
-                                + system_args
-                                + ["--", agent_prompt]
-                            )
-                        else:
-                            agent_cmd = (
-                                [claude_binary, "--session-id", session_id]
-                                + cmd
-                                + system_args
-                                + ["--", agent_prompt]
-                            )
+                        agent_cmd = (
+                            [
+                                claude_binary,
+                                "--resume" if is_resume else "--session-id",
+                                session_id,
+                            ]
+                            + cmd
+                            + system_args
+                        )
 
                         # Fresh consumer state per attempt — agent-tree maps
                         # don't carry across Claude Code subprocess restarts.
@@ -605,10 +616,11 @@ def claude_code(
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
+                        # The prompt goes on stdin, which `pkill -f` cannot match.
                         proc = await sbox.exec_remote(
-                            cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
-                            + agent_cmd,
+                            cmd=agent_cmd,
                             options=ExecRemoteStreamingOptions(
+                                input=agent_prompt,
                                 cwd=agent_cwd,
                                 env=agent_env,
                                 user=identity.user,
@@ -733,43 +745,62 @@ def _system_texts(
     return texts
 
 
-def _centaur_claude_cmd(
-    claude_binary: str,
-    cmd: Sequence[str],
-    system_texts: Sequence[str],
-    replace_system_prompt: str | None,
-) -> list[str]:
-    """Build the `claude` invocation aliased into the operator's Centaur shell.
-
-    The operator's `claude --resume` runs through the same alias, so the prompt
-    arguments are sent again on resume. Claude Code releases differ on whether
-    a resumed session keeps `--append-system-prompt` text that is not passed
-    again (2.1.258 drops it, 2.1.285 keeps it), and neither duplicates it when
-    it is passed again, so sending it on every invocation is correct for both.
-    """
-    return (
-        [claude_binary]
-        + list(cmd)
-        + _system_prompt_args(
-            system_texts,
-            replace_system_prompt,
-            is_resume=False,
-        )
-    )
-
-
-def _system_prompt_args(
+def _system_prompt_files(
     system_texts: Sequence[str],
     replace_system_prompt: str | None,
     *,
     is_resume: bool,
-) -> list[str]:
-    args: list[str] = []
-    if replace_system_prompt is not None:
-        args.extend(["--system-prompt", replace_system_prompt])
-    if system_texts and not is_resume:
-        args.extend(["--append-system-prompt", "\n\n".join(system_texts)])
+) -> dict[str, str]:
+    """The system prompt flags to pass, each with the text of the file it names.
 
+    The operator's `claude --resume` in a Centaur shell runs through the same
+    alias as a first launch, so it sends the appended text again. Claude Code
+    releases differ on whether a resumed session keeps appended text that is
+    not passed again (2.1.258 drops it, 2.1.285 keeps it), and neither
+    duplicates it when it is passed again.
+    """
+    files: dict[str, str] = {}
+    if replace_system_prompt is not None:
+        files["--system-prompt-file"] = replace_system_prompt
+    if system_texts and not is_resume:
+        files["--append-system-prompt-file"] = "\n\n".join(system_texts)
+    return files
+
+
+async def _system_prompt_args(
+    sbox: SandboxEnvironment,
+    session_id: str,
+    files: Mapping[str, str],
+    user: str | None,
+    cwd: str,
+    home_env: dict[str, str] | None,
+) -> list[str]:
+    """Write each system prompt under ~/.claude and return the flags naming the files.
+
+    Text passed as an argument is on Claude Code's command line, where a
+    `pkill -f` whose pattern occurs in it kills the agent.
+    """
+    args: list[str] = []
+    for flag, text in files.items():
+        result = await sbox.exec(
+            cmd=[
+                "bash",
+                "-c",
+                'mkdir -p "$HOME/.claude" && cat > "$HOME/.claude/$1"'
+                ' && echo "$HOME/.claude/$1"',
+                "bash",
+                f"{flag.removeprefix('--')}-{session_id}.md",
+            ],
+            input=text,
+            user=user,
+            cwd=cwd,
+            env=home_env,
+        )
+        if not result.success:
+            raise RuntimeError(
+                f"Error writing the {flag} file for claude code: {result.stderr}"
+            )
+        args.extend([flag, result.stdout.strip()])
     return args
 
 
