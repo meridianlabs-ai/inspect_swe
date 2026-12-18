@@ -233,6 +233,31 @@ def test_instructions_are_reused_across_owned_and_explicit_resumes(
     assert [p for p in sbox.written if Path(p).suffix == ".md"] == [path]
 
 
+def test_explicit_session_id_is_used_only_on_the_first_call(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    run_opencode(opencode_sandbox, [ChatMessageUser(content="Original")])
+    agent = opencode_module.opencode(resume_session_id="ses_fake1")
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Attach")]))
+    fresh = ChatMessageUser(content="Start fresh")
+    anyio.run(agent, AgentState(messages=[fresh]))
+    anyio.run(
+        agent,
+        AgentState(
+            messages=[
+                fresh,
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Follow-up"),
+            ]
+        ),
+    )
+
+    _, attached, independent, continued = opencode_sandbox.exec_remote_calls
+    assert attached["cmd"][-2:] == ["--session", "ses_fake1"]
+    assert "--session" not in independent["cmd"]
+    assert continued["cmd"][-2:] == ["--session", "ses_fake3"]
+
+
 @pytest.mark.parametrize("instructions", [None, "Original rules."])
 def test_headless_session_config_carries_saved_instructions(
     opencode_sandbox: FakeSandbox,

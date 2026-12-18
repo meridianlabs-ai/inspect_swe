@@ -575,8 +575,11 @@ def opencode(
             session_id: str | None = None
             if centaur is False:
                 prompt, has_assistant_response = build_user_prompt(state.messages)
+                requested_session_id = (
+                    resume_session_id if store().get(session_key) is None else None
+                )
                 session_id = owned_session_id(
-                    session_key, has_assistant_response, resume_session_id
+                    session_key, has_assistant_response, requested_session_id
                 )
                 if has_assistant_response or session_id is not None:
                     await _require_session(
