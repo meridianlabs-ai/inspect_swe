@@ -13,10 +13,12 @@ from inspect_ai.util import (
     LimitExceededError,
     SandboxEnvironment,
     Store,
+    cost_limit,
     store,
     token_limit,
+    turn_limit,
 )
-from inspect_ai.util._limit import record_model_usage
+from inspect_ai.util._limit import record_model_cost, record_model_usage, record_turn
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe._util.sandbox import check_agent_launch_limits, resolve_sandbox_home
 from inspect_swe._util.session import (
@@ -160,4 +162,16 @@ def test_agent_launch_limit_refuses_exact_exhaustion() -> None:
         check_agent_launch_limits()
         record_model_usage(ModelUsage(input_tokens=1, total_tokens=1))
         with pytest.raises(LimitExceededError, match="Token limit reached"):
+            check_agent_launch_limits()
+
+    with cost_limit(1.0):
+        check_agent_launch_limits()
+        record_model_cost(1.0)
+        with pytest.raises(LimitExceededError, match="Cost limit reached"):
+            check_agent_launch_limits()
+
+    with turn_limit(1):
+        check_agent_launch_limits()
+        record_turn()
+        with pytest.raises(LimitExceededError, match="Turn limit reached"):
             check_agent_launch_limits()
