@@ -251,10 +251,13 @@ def deepseek_harness(
         )
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        session_id = owned_session_id(
-            session_key, has_assistant_response, resume_session_id
+        requested_session_id = (
+            resume_session_id if store().get(session_key) is None else None
         )
-        resuming = has_assistant_response or resume_session_id is not None
+        session_id = owned_session_id(
+            session_key, has_assistant_response, requested_session_id
+        )
+        resuming = has_assistant_response or session_id is not None
         if resuming:
             await _require_session(sbox, dsh_home, session_id, user)
         else:

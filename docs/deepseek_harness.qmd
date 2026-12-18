@@ -63,9 +63,9 @@ The only key `dsh` is given for inference is a dummy one for the model bridge.
 
 ## Resuming Sessions
 
-Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each instance tracks its own native session, and each invocation has separate launch files. The task that starts a new session includes the caller's system instructions. Resumed turns send only the new user messages.
+Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each invocation has separate launch files. The task that starts a new session includes the caller's system instructions. Resumed turns send only the new user messages. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call, pass its native ID as `resume_session_id`. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
+To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
 
 ## Sub-Agents
 

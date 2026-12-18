@@ -489,6 +489,23 @@ def test_explicit_session_id_reattaches_in_configured_home(run: Run) -> None:
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
     assert run.sbox.written[run.prompt_path] == "Next"
 
+    run.sbox.next_session = OTHER_SESSION_ID
+    fresh = ChatMessageUser(content="Independent task")
+    anyio.run(resumed, AgentState(messages=[fresh]))
+    assert "--session-id" not in run.dsh_argv
+    assert run.sbox.written[run.prompt_path] == "Use tabs.\n\nIndependent task"
+    anyio.run(
+        resumed,
+        AgentState(
+            messages=[
+                fresh,
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Follow-up"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[-2:] == ["--session-id", OTHER_SESSION_ID]
+
 
 @pytest.mark.parametrize(
     ("configured_home", "expected_home"),
