@@ -19,6 +19,7 @@ from inspect_ai.model import (
 from inspect_ai.scorer import Score
 from inspect_ai.tool import MCPServerConfigHTTP
 from inspect_ai.util import (
+    Checkpointer,
     ExecCompleted,
     ExecOutput,
     ExecRemoteProcess,
@@ -53,6 +54,8 @@ class CodexSandbox:
         self.launches: list[tuple[list[str], str]] = []
         self.checkpoint: dict[str, Any] = {}
         self.tracked: dict[str, Callable[[], Any]] = {}
+        self.snapshots: list[dict[str, Any]] = []
+        self.bridge_checkpointer: Checkpointer
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
         self.install = AsyncMock(return_value="/bin/codex")
         self.sandbox = AsyncMock(spec=SandboxEnvironment)
@@ -107,6 +110,9 @@ class CodexSandbox:
         self.tracked[key] = getter
         return self.checkpoint.get(key, initial)
 
+    async def tick(self) -> None:
+        self.snapshots.append({key: get() for key, get in self.tracked.items()})
+
 
 @pytest.fixture
 def codex_sandbox(monkeypatch: pytest.MonkeyPatch) -> CodexSandbox:
@@ -121,13 +127,16 @@ def codex_sandbox(monkeypatch: pytest.MonkeyPatch) -> CodexSandbox:
     @asynccontextmanager
     async def fake_checkpointer() -> AsyncIterator[SimpleNamespace]:
         yield SimpleNamespace(
-            attempt="resume" if stub.checkpoint else "initial", track=stub.track
+            attempt="resume" if stub.checkpoint else "initial",
+            track=stub.track,
+            tick=stub.tick,
         )
 
     @asynccontextmanager
     async def fake_bridge(
         state: AgentState, **kwargs: Any
     ) -> AsyncIterator[SimpleNamespace]:
+        stub.bridge_checkpointer = kwargs["checkpointer"]
         yield SimpleNamespace(
             state=state, port=kwargs["port"], mcp_server_configs=stub.mcp_server_configs
         )
@@ -509,16 +518,36 @@ async def test_codex_refuses_missing_session(
         codex_sandbox.install.assert_not_awaited()
 
 
-async def test_codex_restores_home_and_session_from_checkpoint(
+async def test_codex_checkpoints_only_after_the_session_id_is_known(
     codex_sandbox: CodexSandbox,
 ) -> None:
+    async def delayed_stdout(
+        cmd: list[str], options: ExecRemoteStreamingOptions
+    ) -> AsyncIterator[ExecOutput]:
+        stream = await codex_sandbox.exec_remote(cmd, options)
+        cp = codex_sandbox.bridge_checkpointer
+        # Two generations finish before the sandbox delivers thread.started.
+        await cp.tick()
+        await cp.tick()
+        assert len(codex_sandbox.snapshots) == (2 if codex_sandbox.checkpoint else 0)
+
+        async def events() -> AsyncIterator[ExecOutput]:
+            async for event in stream:
+                if isinstance(event, ExecCompleted):
+                    await cp.tick()
+                    await cp.tick()
+                yield event
+
+        return events()
+
+    codex_sandbox.sandbox.exec_remote.side_effect = delayed_stdout
     await codex_cli(cwd=WORKSPACE)(first_turn())
     _, home = codex_sandbox.launches[-1]
     owned = next(path for path in codex_sandbox.files if "/sessions/" in path)
     session_id = PurePosixPath(owned).stem[-36:]
-    codex_sandbox.checkpoint = {
-        key: get() for key, get in codex_sandbox.tracked.items()
-    }
+    codex_sandbox.checkpoint = codex_sandbox.snapshots[0]
+    codex_sandbox.snapshots.clear()
+    init_subtask_store(Store())
     await codex_cli(cwd=WORKSPACE)(followup_turn())
 
     cmd, restored_home = codex_sandbox.launches[-1]

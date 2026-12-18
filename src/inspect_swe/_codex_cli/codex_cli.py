@@ -3,6 +3,7 @@ import mimetypes
 import re
 import shlex
 import string
+from collections.abc import Callable
 from logging import getLogger
 from pathlib import Path, PurePosixPath
 from textwrap import dedent
@@ -35,6 +36,7 @@ from inspect_ai.tool import (
     read_skills,
 )
 from inspect_ai.util import (
+    Checkpointer,
     ExecRemoteStreamingOptions,
     OutputLimitExceededError,
     SandboxEnvironment,
@@ -435,6 +437,7 @@ def codex_cli(
         # rotating checkpoint span. Reconstructs spans bridge-only (no Codex
         # --json parsing); see consumer.py.
         consumer = CodexConsumer()
+        session_id = ""
 
         async with (
             checkpointer() as cp,
@@ -456,7 +459,9 @@ def codex_cli(
                 bridged_tools=bridged_tools_specs,
                 web_search=effective_web_search != "disabled",
                 model_event_sink=consumer,
-                checkpointer=cp,
+                checkpointer=cp
+                if centaur
+                else _CodexCheckpointer(cp, lambda: session_id),
             ) as bridge,
         ):
             if cp.attempt == "resume_for_scoring":
@@ -467,16 +472,22 @@ def codex_cli(
             prompt, has_assistant_response = build_user_prompt(
                 state.messages, handled_content=("image",)
             )
-            session_id = (
-                owned_session_id(session_key, has_assistant_response, resume_session_id)
-                or ""
-            )
-            session_id = cp.track("codex_session_id", lambda: session_id, session_id)
-            resuming = centaur is False and (
-                bool(session_id) or has_assistant_response or cp.attempt == "resume"
-            )
-            if resuming and not session_id:
-                raise missing_session_error("Codex")
+            resuming = False
+            if centaur is False:
+                session_id = (
+                    owned_session_id(
+                        session_key, has_assistant_response, resume_session_id
+                    )
+                    or ""
+                )
+                session_id = cp.track(
+                    "codex_session_id", lambda: session_id, session_id
+                )
+                resuming = (
+                    bool(session_id) or has_assistant_response or cp.attempt == "resume"
+                )
+                if resuming and not session_id:
+                    raise missing_session_error("Codex")
 
             # resolve the installed codex version once (shared by the
             # provenance record of a binary found in the sandbox, the
@@ -935,6 +946,21 @@ def codex_cli(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+class _CodexCheckpointer:
+    """The bridge can finish generations before stdout delivers thread.started."""
+
+    def __init__(self, cp: Checkpointer, session_id: Callable[[], str]) -> None:
+        self._cp = cp
+        self._session_id = session_id
+
+    async def tick(self) -> None:
+        if self._session_id():
+            await self._cp.tick()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cp, name)
 
 
 # codex derives the request MIME type from the file extension
