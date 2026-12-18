@@ -10,18 +10,74 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@ecd0304614b6f53087c247973a9f76422163b78c # main
+    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@e7aaa5e159df5bc5a4841c9bbe976e448068d8d1 # main
     with:
-      # Publish + the approval gate live in publish.yml (a separate `on: release`
-      # run), so the approval ping is posted from there (deep-links to the paused
-      # run), not from this workflow.
-      approval-ping: false
+      # Publish runs in this same run, so the approval ping posted here
+      # deep-links to the run whose publish job waits on the pypi environment.
+      approvers: "jjallaire dragonstyle epatey"
       # Empty on push → default branch. On workflow_dispatch, targets the given
       # maintenance branch to cut a hotfix release from a released tag.
     # Only the secrets the reusable workflow uses, not `secrets: inherit`, so
     # the other repository and organization secrets stay out of it.
-    # SLACK_APPROVALS_WEBHOOK_URL is left out: the workflow uses it only when
-    # approval-ping is true.
     secrets:
       RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
       RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+      SLACK_APPROVALS_WEBHOOK_URL: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+
+  # Build, publish and docs run only for a release that the release-please
+  # job created in this run and checked: its release_created and tag_name
+  # outputs are empty for any other release.
+
+  # The build runs in the shared workflow, in a job with no publishing
+  # credential. It needs the release-please tag, or hatch-vcs builds a dev
+  # version. It uses the hashed scripts/build-dist/requirements.txt, which
+  # Dependabot updates. To update the file by hand, run in scripts/build-dist:
+  #   uv pip compile --no-config --generate-hashes --python-version 3.11 \
+  #     --python-platform x86_64-unknown-linux-gnu --exclude-newer "7 days" \
+  #     --only-binary :all: --upgrade requirements.in -o requirements.txt
+  build:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      contents: read
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@ecd0304614b6f53087c247973a9f76422163b78c # main
+    with:
+      python-version: "3.11"
+
+  # Publish stays in-repo: PyPI trusted publishing can't run from a cross-repo
+  # reusable workflow. The PyPI trusted publisher names this workflow file and
+  # the pypi environment.
+  publish:
+    needs: [release-please, build]
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write # Required for OIDC/trusted publishing
+    environment:
+      name: pypi
+      url: https://pypi.org/p/inspect-swe
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # Deploy the docs site for this release once the package is on PyPI. The
+  # run's ref is main, so the shared workflow renders the tag passed here.
+  docs:
+    needs: [release-please, publish]
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@ecd0304614b6f53087c247973a9f76422163b78c # main
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+      python-version: "3.14"
+      extras: doc
