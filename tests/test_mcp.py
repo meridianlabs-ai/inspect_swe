@@ -1,7 +1,19 @@
 import json
 from typing import Any, Literal
 
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
+import pytest
+from inspect_ai import Task, eval
+from inspect_ai.dataset import Sample
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    GenerateConfig,
+    Model,
+    ModelOutput,
+)
+from inspect_ai.tool import MCPServerConfigStdio, ToolChoice, ToolInfo
+from inspect_swe import kimi_code
 
 from tests.conftest import (
     run_example,
@@ -51,6 +63,70 @@ def test_deepseek_harness_mcp() -> None:
         "anthropic/claude-sonnet-5-5",
         "mcp__memory__create_entities",
     )
+
+
+# A stdio MCP server that takes 4 s to start, longer than Kimi Code's default
+# 2 s wait for MCP discovery before its first model request.
+_SLOW_MCP_SERVER = """
+import json, sys, time
+time.sleep(4)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "slow", "version": "1"},
+        }
+    elif msg["method"] == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        result = {"tools": [{"name": "ping", "description": "Ping.", "inputSchema": schema}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"""
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_kimi_code_first_request_waits_for_slow_mcp_server() -> None:
+    """Kimi Code offers a slow-starting MCP server's tools in its first request.
+
+    Otherwise a model that calls the tool anyway (its name is guessable) gets
+    it run by Kimi once the server connects, and the bridge denies a bridged
+    host tool the model was never offered.
+    """
+    first_request_tools: list[str] = []
+
+    async def answer(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput | None:
+        if not first_request_tools:
+            first_request_tools.extend(t.name for t in tools)
+        return ModelOutput.from_content(str(model), "done")
+
+    task = Task(
+        dataset=[Sample(input="Say done.")],
+        solver=kimi_code(
+            mcp_servers=[
+                MCPServerConfigStdio(
+                    name="slow", command="python3", args=["-c", _SLOW_MCP_SERVER]
+                )
+            ],
+            filter=answer,
+            max_context_size=200_000,
+        ),
+        sandbox="docker",
+    )
+    log = eval(task, model="mockllm/model", limit=1, time_limit=300)[0]
+    assert log.status == "success", log.error
+    assert "mcp__slow__ping" in first_request_tools, first_request_tools
 
 
 def check_mcp(
