@@ -527,6 +527,8 @@ def claude_code(
             # first launch, so it sends the appended text again: releases differ
             # on whether a resumed session keeps it (2.1.258 drops it, 2.1.285
             # keeps it), and neither duplicates it when it is passed again.
+            # The operator's shell is the sandbox's default user, so that user
+            # writes the files.
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
@@ -539,7 +541,7 @@ def claude_code(
                             replace_system_prompt,
                             is_resume=False,
                         ),
-                        identity.user,
+                        None,
                     ),
                     agent_env=agent_env,
                     state=state,
@@ -766,8 +768,8 @@ async def _system_prompt_args(
     """Write each system prompt to a file and return the flags naming the files.
 
     Text passed as an argument is on Claude Code's command line, where a
-    `pkill -f` whose pattern occurs in it kills the agent. The files go in the
-    temp directory, readable by `user` only: the home may not be writable.
+    `pkill -f` whose pattern occurs in it kills the agent. The files go in /tmp,
+    readable by `user` only: the home may not be writable.
     """
     args: list[str] = []
     for flag, text in files.items():
@@ -775,7 +777,7 @@ async def _system_prompt_args(
             cmd=[
                 "bash",
                 "-c",
-                'umask 077; f=$(mktemp "${TMPDIR:-/tmp}/claude$1.XXXXXX")'
+                'umask 077; f=$(mktemp "/tmp/claude$1.XXXXXX")'
                 ' && cat > "$f" && echo "$f"',
                 "bash",
                 flag.removeprefix("-"),
