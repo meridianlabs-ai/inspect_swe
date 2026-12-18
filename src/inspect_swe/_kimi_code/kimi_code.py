@@ -338,16 +338,22 @@ def kimi_code(
             if centaur is False:
                 cmd.extend(["--output-format", "text"])
 
+            # Kimi starts its first turn after at most 2 s of MCP discovery
+            # (`startup_wait_ms`), leaving out tools still connecting. The model
+            # can still call such a tool by its guessable name, and Kimi runs it
+            # once connected, but the bridge denies a bridged host tool the
+            # model was never offered. Wait for discovery to settle instead, up
+            # to Kimi's own 30 s per-server startup timeout.
             agent_env = {
                 "KIMI_CODE_HOME": kimi_home,
                 "HOME": sandbox_home,
+                "KIMI_MCP_STARTUP_WAIT_MS": "30000",
             } | (env or {})
 
             # Compute bridged HTTP configs once at the outer scope so both the
-            # centaur and non-centaur paths use the same gated set. Kimi's
-            # centaur mode is fire-and-forget on MCP connect (documented as by
-            # design) and exposes no client-side blocking knob, so a slow
-            # bridge would race the first turn without this pre-launch gate.
+            # centaur and non-centaur paths use the same gated set. The
+            # pre-launch gate fails fast, with a clear error, on a bridge that
+            # never serves its tools.
             _http_mcp_configs = [
                 c
                 for c in bridge.mcp_server_configs
@@ -395,15 +401,6 @@ def kimi_code(
                             timeout=mcp_ready_timeout,
                             required=True,
                         )
-
-                    # NOTE: endpoint readiness is the strongest guarantee
-                    # available for kimi: it connects MCP servers via an
-                    # unawaited asyncio task in every mode (documented as by
-                    # design) and exposes no config to block the first turn on
-                    # client connect, so a slow initialize can still race the
-                    # first model call. Claude Code closes this via
-                    # BLOCKING_MCP_ENV and codex via required=true; kimi has
-                    # no equivalent knob.
 
                     result = await sbox.exec_remote(
                         cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
