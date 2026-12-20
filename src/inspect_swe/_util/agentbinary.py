@@ -669,6 +669,7 @@ def write_cached_file(
             f.write(binary_data)
             f.flush()
             os.fsync(f.fileno())
+            signature = _signature(os.fstat(f.fileno()))
         os.replace(temporary, cache_path)
     except BaseException:
         try:
@@ -676,7 +677,6 @@ def write_cached_file(
         except FileNotFoundError:
             pass
         raise
-    signature = _signature(cache_path.stat())
     _forget_artifact_checksum(cache_path)
 
     _cleanup_binary_cache(source, keep_count=3)

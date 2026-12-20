@@ -695,6 +695,85 @@ def test_cached_write_publishes_atomically(tmp_path: Path) -> None:
     assert not list(cache.parent.glob(f".{cache.name}.*"))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file identity")
+@pytest.mark.parametrize("refill", [False, True], ids=["evict", "replace"])
+def test_cache_change_after_publication(tmp_path: Path, refill: bool) -> None:
+    archive = b"downloaded-tarball"
+    first, second = b"#!/bin/sh\necho A\n", b"#!/bin/sh\necho B\n"
+    assert len(first) == len(second)
+    resolved = AgentBinaryVersion(
+        version="0.132.0",
+        expected_checksum=hashlib.sha256(archive).hexdigest(),
+        download_url="https://example.invalid/codex.tar.gz",
+    )
+
+    async def resolve_version(version: str, platform: str) -> AgentBinaryVersion:
+        return resolved
+
+    source = AgentBinarySource(
+        agent="codex cli",
+        binary="codex",
+        resolve_version=resolve_version,
+        cached_binary_path=lambda v, p: tmp_path / f"codex-{v}-{p}",
+        list_cached_binaries=lambda: [],
+        post_download=lambda _data: first,
+        post_install=None,
+    )
+    cache = source.cached_binary_path("0.132.0", "linux-arm64")
+    other = tmp_path / "replacement"
+    other.write_bytes(second)
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
+    real_replace = os.replace
+
+    def replace_and_race(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        real_replace(src, dst)
+        if Path(dst) == cache:
+            if refill:
+                real_replace(other, cache)
+            else:
+                cache.unlink()
+
+    def install() -> Path:
+        return sandbox.host_path(
+            anyio.run(
+                ensure_agent_binary_installed,
+                source,
+                "0.132.0",
+                None,
+                cast(SandboxEnvironment, sandbox),
+            )
+        )
+
+    with (
+        patch.object(
+            agentbinary,
+            "detect_sandbox_platform",
+            AsyncMock(return_value="linux-arm64"),
+        ),
+        patch.object(
+            agentbinary,
+            "download_file",
+            AsyncMock(return_value=archive),
+        ),
+        patch.object(agentbinary, "trace", lambda msg: None),
+        patch.object(agentbinary, "record_agent_binary_install") as record,
+    ):
+        with patch.object(os, "replace", side_effect=replace_and_race):
+            target = install()
+        assert target.read_bytes() == first
+        assert record.call_args.kwargs["checksum"] == hashlib.sha256(first).hexdigest()
+        if not refill:
+            assert not cache.exists()
+            return
+        assert install().read_bytes() == second
+        assert (
+            record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
+        )
+        assert len(sandbox.written) == 2
+
+
 def test_invalid_cached_file_is_closed_before_removal(tmp_path: Path) -> None:
     cache = tmp_path / "bad"
     cache.write_bytes(b"bad")
