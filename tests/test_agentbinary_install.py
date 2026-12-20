@@ -768,9 +768,7 @@ def test_cache_change_after_publication(tmp_path: Path, refill: bool) -> None:
             assert not cache.exists()
             return
         assert install().read_bytes() == second
-        assert (
-            record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
-        )
+        assert record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
         assert len(sandbox.written) == 2
 
 
