@@ -1,14 +1,17 @@
+import functools
 import importlib
 import inspect
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, List, Literal, TypeVar, cast
 from unittest.mock import MagicMock
 
+import anyio
 import pytest
 from inspect_ai import eval
 from inspect_ai.log import EvalLog, EvalSample
@@ -41,9 +44,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--runapi", action="store_true", default=False, help="run API tests"
     )
-    parser.addoption(
-        "--runflaky", action="store_true", default=False, help="run flaky tests"
-    )
 
 
 _HOME_ISOLATION_ROOT: Path | None = None
@@ -65,7 +65,6 @@ def pytest_configure(config: pytest.Config) -> None:
 
     config.addinivalue_line("markers", "slow: mark test as slow to run")
     config.addinivalue_line("markers", "api: mark test as requiring API access")
-    config.addinivalue_line("markers", "flaky: mark test as flaky/unreliable")
 
 
 def pytest_collection_modifyitems(
@@ -83,11 +82,17 @@ def pytest_collection_modifyitems(
             if "api" in item.keywords:
                 item.add_marker(skip_api)
 
-    if not config.getoption("--runflaky"):
-        skip_flaky = pytest.mark.skip(reason="need --runflaky option to run")
-        for item in items:
-            if "flaky" in item.keywords:
-                item.add_marker(skip_flaky)
+    # Retry tests that hit external services (model providers or a sandbox
+    # runtime) up to 3 times: their skip_if_no_* decorator opts them in. The
+    # item is passed so expected failures (xfail) run once. Mirrors
+    # inspect_ai's tests/conftest.py.
+    for item in items:
+        if (
+            isinstance(item, pytest.Function)
+            and getattr(item.obj, "_needs_flaky_retry", False)
+            and not getattr(item.obj, "_flaky_retry", False)
+        ):
+            item.obj = flaky_retry(max_retries=3, item=item)(item.obj)
 
 
 def skip_if_env_var(var: str, exists: bool = True) -> pytest.MarkDecorator:
@@ -102,7 +107,86 @@ def skip_if_env_var(var: str, exists: bool = True) -> pytest.MarkDecorator:
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def flaky_retry(
+    max_retries: int, item: pytest.Item | None = None, deadline: float = 800
+) -> Callable[[F], F]:
+    """Retry a test that failed for a reason outside our code (copied from inspect_ai).
+
+    A copy of inspect_ai's tests/test_helpers/utils.py ``flaky_retry``, which
+    the inspect_ai wheel doesn't ship. conftest applies it to every test whose
+    skip_if_no_* decorator marks it as needing a live service.
+
+    ``pytest.skip()`` and ``pytest.xfail()`` are deliberate outcomes and are
+    raised at once, never retried.
+
+    Args:
+        max_retries: Attempts after the first.
+        item: The collected item, when known. An item with an ``xfail``
+            marker fails without retrying: the failure is expected, and a
+            flaky pass on a retry would surface as a hard ``XPASS(strict)``.
+        deadline: Seconds for all attempts together. No retry starts once it
+            is spent. An async attempt still running at the deadline is
+            cancelled and fails with ``TimeoutError``; a sync attempt runs to
+            completion. 800 s keeps the retries under the nightly's 900 s
+            pytest ``--timeout``.
+    """
+    deliberate = (pytest.skip.Exception, pytest.xfail.Exception)
+    retryable = (Exception, pytest.fail.Exception)
+
+    def expected_to_fail() -> bool:
+        return item is not None and item.get_closest_marker("xfail") is not None
+
+    def decorator(func: F) -> F:
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                end = anyio.current_time() + deadline
+
+                async def attempt() -> Any:
+                    with anyio.fail_after(end - anyio.current_time()):
+                        return await func(*args, **kwargs)
+
+                for _ in range(max_retries):
+                    try:
+                        return await attempt()
+                    except deliberate:
+                        raise
+                    except retryable:
+                        if expected_to_fail() or anyio.current_time() >= end:
+                            raise
+                return await attempt()
+
+            async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
+            return cast(F, async_wrapper)
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            end = time.monotonic() + deadline
+            for _ in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except deliberate:
+                    raise
+                except retryable:
+                    if expected_to_fail() or time.monotonic() >= end:
+                        raise
+            return func(*args, **kwargs)
+
+        wrapper._flaky_retry = True  # type: ignore[attr-defined]
+        return cast(F, wrapper)
+
+    return decorator
+
+
+def needs_flaky_retry(func: F) -> F:
+    """Mark a test that hits a live service for conftest's flaky_retry."""
+    func.__dict__["_needs_flaky_retry"] = True
+    return func
+
+
 def skip_if_no_openai(func: F) -> F:
+    needs_flaky_retry(func)
     return cast(
         F,
         pytest.mark.skipif(
@@ -114,10 +198,12 @@ def skip_if_no_openai(func: F) -> F:
 
 
 def skip_if_no_anthropic(func: F) -> F:
+    needs_flaky_retry(func)
     return cast(F, skip_if_env_var("ANTHROPIC_API_KEY", exists=False)(func))
 
 
 def skip_if_no_google(func: F) -> F:
+    needs_flaky_retry(func)
     return cast(F, skip_if_env_var("GOOGLE_API_KEY", exists=False)(func))
 
 
@@ -142,6 +228,7 @@ def is_docker_available() -> bool:
 
 
 def skip_if_no_docker(func: F) -> F:
+    needs_flaky_retry(func)
     return cast(
         F,
         pytest.mark.skipif(
@@ -174,6 +261,7 @@ def is_k8s_available() -> bool:
 
 def skip_if_no_k8s(func: F) -> F:
     """Skip test if we don't have access to a Kubernetes cluster."""
+    needs_flaky_retry(func)
     return cast(
         F,
         pytest.mark.skipif(

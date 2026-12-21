@@ -21,8 +21,9 @@ This file provides guidance to AI coding agents working in this repository.
 
 ## Test Suite Topology
 
-- Three opt-in gates skip tests by default: `--runslow` (integration tests that drive real agents end-to-end), `--runapi` (tests needing model API access), and `--runflaky`. PR CI runs only the fast suite; the slow suite runs nightly via `meridianlabs-ai/actions` ("Inspect SWE Nightly Tests").
+- Two opt-in gates skip tests by default: `--runslow` (integration tests that drive real agents end-to-end) and `--runapi` (tests needing model API access). PR CI runs only the fast suite; the slow suite runs nightly via `meridianlabs-ai/actions` ("Inspect SWE Nightly Tests").
 - Slow tests call real model APIs (skipped without the relevant `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`GOOGLE_API_KEY`) and need a sandbox: docker and/or k8s are auto-detected from your environment and sandbox-dependent tests are parametrized over whatever is available. `pytest --co` shows what would actually run.
+- A test whose `skip_if_no_<provider>`/`skip_if_no_docker`/`skip_if_no_k8s` decorator marks it as live is retried up to 3 times by `tests/conftest.py` (`flaky_retry`, as in inspect_ai); `pytest.skip()`/`xfail` outcomes are never retried.
 - The end-to-end example tests all route through the `run_example` helper in `tests/conftest.py`, which bounds each eval with `time_limit` and `token_limit` (see the comments there for the rationale before changing them). The nightly runs pytest with `--timeout=900`, so any per-eval time limit must stay comfortably under that or a timeout surfaces as an opaque pytest kill instead of a clean eval failure.
 
 ## Pull Requests
@@ -32,7 +33,7 @@ This file provides guidance to AI coding agents working in this repository.
 - In the description part of the title, state the user-facing outcome — the problem a user hit or the capability they gain — not the mechanism of the fix: `fix: agent hang when sandbox startup races container pull`, not `fix: add lock around container init`. For changes with no user-facing outcome (refactoring, CI, docs), describe the change itself.
 - Body lines starting with `<type>:` are parsed as extra changelog entries—don't begin description lines with a conventional-commit prefix unless that's intended
 - Never edit `CHANGELOG.md`, version numbers, or `.release-please-manifest.json`—Release Please owns them
-- **Tests run.** Before opening any PR, run the tests that cover your change, including those behind the opt-in gates (`--runslow`, `--runapi`, `--runflaky`) and those that need a sandbox, with the keys and sandbox described in "Test Suite Topology" above. The PR description must state that you ran them, name them, and give their results. A PR without that statement is not ready for review.
+- **Tests run.** Before opening any PR, run the tests that cover your change, including those behind the opt-in gates (`--runslow`, `--runapi`) and those that need a sandbox, with the keys and sandbox described in "Test Suite Topology" above. The PR description must state that you ran them, name them, and give their results. A PR without that statement is not ready for review.
 - Before opening a non-trivial PR, run at least one code review pass in a fresh context (e.g. `/code-review` or a subagent that hasn't seen the authoring conversation) using a frontier-class model — the authoring context is blind to its own assumptions, and in our experience reviews from small fast-tier models rarely surface real issues. Fix or explicitly dismiss each finding before opening the PR, and disclose the pass in the description (see "Agent Review Disclosure" below).
 - After opening a PR, don't stop at creation: watch its checks (`gh pr checks <number> --watch`) until they complete, report the outcome, and investigate and fix any failures. If the branch falls behind `main`, update it so CI runs against current code.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines

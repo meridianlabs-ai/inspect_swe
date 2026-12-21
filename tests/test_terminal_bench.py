@@ -51,9 +51,11 @@ def test_mini_swe_agent_terminal_bench_challenges(
     """Test mini-swe-agent on two Terminal-Bench 2.0 challenges.
 
     This test verifies the integration works. Agent success rate may vary.
-    The expected scores come from our own runs (2026-11-28): with this model and
-    mini-swe-agent, constraints-scheduling passed 5/5 and
-    break-filter-js-from-html passed 0/5, so a pass and a fail are both stable.
+    The expected scores come from our own runs: with this model and
+    mini-swe-agent, constraints-scheduling passed 5/5 (2026-11-28) and then
+    16/20 (2026-12-21; each failure booked 12:00 over a lunch block), and
+    break-filter-js-from-html passed 0/5. conftest's flaky_retry (via
+    skip_if_no_openai) absorbs the occasional miss.
     The Terminal-Bench leaderboard has no mini-swe-agent result for this model.
     """
     logs = run_terminal_bench(model=model, eval_names=[challenge])
