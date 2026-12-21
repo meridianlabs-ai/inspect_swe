@@ -87,10 +87,8 @@ def pytest_collection_modifyitems(
     # item is passed so expected failures (xfail) run once. Mirrors
     # inspect_ai's tests/conftest.py.
     for item in items:
-        if (
-            isinstance(item, pytest.Function)
-            and getattr(item.obj, "_needs_flaky_retry", False)
-            and not getattr(item.obj, "_flaky_retry", False)
+        if isinstance(item, pytest.Function) and getattr(
+            item.obj, "_needs_flaky_retry", False
         ):
             item.obj = flaky_retry(max_retries=3, item=item)(item.obj)
 
@@ -109,7 +107,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 def flaky_retry(
     max_retries: int, item: pytest.Item | None = None, deadline: float = 800
-) -> Callable[[F], F]:
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Retry a test that failed for a reason outside our code (copied from inspect_ai).
 
     A copy of inspect_ai's tests/test_helpers/utils.py ``flaky_retry``, which
@@ -136,7 +134,7 @@ def flaky_retry(
     def expected_to_fail() -> bool:
         return item is not None and item.get_closest_marker("xfail") is not None
 
-    def decorator(func: F) -> F:
+    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if inspect.iscoroutinefunction(func):
 
             @functools.wraps(func)
@@ -157,8 +155,7 @@ def flaky_retry(
                             raise
                 return await attempt()
 
-            async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
-            return cast(F, async_wrapper)
+            return async_wrapper
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -173,8 +170,7 @@ def flaky_retry(
                         raise
             return func(*args, **kwargs)
 
-        wrapper._flaky_retry = True  # type: ignore[attr-defined]
-        return cast(F, wrapper)
+        return wrapper
 
     return decorator
 

@@ -1,7 +1,6 @@
 """flaky_retry, which conftest applies to tests that hit live services."""
 
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import pytest
@@ -68,19 +67,6 @@ def test_skip_and_xfail_are_not_retried(outcome: Any, exception: Any) -> None:
     assert len(calls) == 1
 
 
-def test_xfail_item_runs_once() -> None:
-    calls, test = fail_until(passes_on=2)
-    xfail_item = cast(
-        pytest.Item,
-        SimpleNamespace(
-            get_closest_marker=lambda name: object() if name == "xfail" else None
-        ),
-    )
-    with pytest.raises(AssertionError, match="attempt 1"):
-        flaky_retry(max_retries=3, item=xfail_item)(test)()
-    assert len(calls) == 1
-
-
 async def test_async_retries_until_pass() -> None:
     calls: list[int] = []
 
@@ -110,3 +96,15 @@ _conftest_attempts: list[int] = []
 def test_conftest_retries_marked_test() -> None:
     _conftest_attempts.append(1)
     assert len(_conftest_attempts) == 3
+
+
+# An xfail test runs once: this one would pass on a retry, which strict xfail
+# reports as a hard XPASS(strict) failure.
+_xfail_attempts: list[int] = []
+
+
+@needs_flaky_retry
+@pytest.mark.xfail(strict=True)
+def test_conftest_runs_xfail_test_once() -> None:
+    _xfail_attempts.append(1)
+    assert len(_xfail_attempts) >= 2
