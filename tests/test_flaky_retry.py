@@ -1,8 +1,9 @@
 """flaky_retry, which conftest applies to tests that hit live services."""
 
+import time
+from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 
 from tests.conftest import flaky_retry, needs_flaky_retry
@@ -67,24 +68,68 @@ def test_skip_and_xfail_are_not_retried(outcome: Any, exception: Any) -> None:
     assert len(calls) == 1
 
 
-async def test_async_retries_until_pass() -> None:
+def test_rejects_async_test() -> None:
+    async def test() -> None:
+        pass
+
+    with pytest.raises(TypeError, match="only sync tests"):
+        flaky_retry(max_retries=3)(test)
+
+
+def test_no_retry_that_would_outlast_deadline() -> None:
+    # The first attempt takes 0.2 s of a 0.3 s deadline, so a second one
+    # would not fit.
     calls: list[int] = []
 
-    async def test() -> None:
+    def test() -> None:
         calls.append(1)
-        await anyio.sleep(0)
-        assert len(calls) >= 3
+        time.sleep(0.2)
+        raise AssertionError(f"attempt {len(calls)}")
 
-    await flaky_retry(max_retries=3)(test)()
-    assert len(calls) == 3
+    with pytest.raises(AssertionError, match="attempt 1"):
+        flaky_retry(max_retries=3, deadline=0.3)(test)()
+    assert len(calls) == 1
 
 
-async def test_async_attempt_is_cancelled_at_deadline() -> None:
-    async def test() -> None:
-        await anyio.sleep(60)
+def test_exit_is_not_retried() -> None:
+    calls: list[int] = []
 
-    with pytest.raises(TimeoutError):
-        await flaky_retry(max_retries=3, deadline=0.1)(test)()
+    def test() -> None:
+        calls.append(1)
+        pytest.exit("quit", returncode=3)
+
+    with pytest.raises(pytest.exit.Exception) as exited:
+        flaky_retry(max_retries=3)(test)()
+    assert exited.value.returncode == 3
+    assert len(calls) == 1
+
+
+def test_signal_timeout_is_not_retried(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first attempt hangs past a 1 s pytest-timeout; a retry would pass.
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent.parent))
+    pytester.makepyfile(
+        """
+        import time
+        from tests.conftest import flaky_retry
+
+        calls = []
+
+        @flaky_retry(max_retries=3)
+        def test_hangs_once():
+            calls.append(1)
+            print(f"attempt {len(calls)}")
+            if len(calls) == 1:
+                time.sleep(30)
+        """
+    )
+    result = pytester.runpytest_subprocess(
+        "-s", "-p", "no:cacheprovider", "--timeout=1", "--timeout-method=signal"
+    )
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*Timeout (>1.0s) from pytest-timeout*"])
+    result.stdout.no_fnmatch_line("*attempt 2*")
 
 
 # End to end: conftest wraps a test its decorator marked, so this one fails

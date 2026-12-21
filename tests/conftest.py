@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Any, Callable, List, Literal, TypeVar, cast
 from unittest.mock import MagicMock
 
-import anyio
 import pytest
 from inspect_ai import eval
 from inspect_ai.log import EvalLog, EvalSample
 from inspect_ai.model import ChatMessageAssistant
 from inspect_ai.model._model import _models
 from inspect_swe._util import appdirs
+
+pytest_plugins = ["pytester"]
 
 
 # ---------------------------------------------------------------------------
@@ -112,61 +113,57 @@ def flaky_retry(
 
     A copy of inspect_ai's tests/test_helpers/utils.py ``flaky_retry``, which
     the inspect_ai wheel doesn't ship. conftest applies it to every test whose
-    skip_if_no_* decorator marks it as needing a live service.
+    skip_if_no_* decorator marks it as needing a live service. Only sync tests
+    are supported: no async test needs it yet.
 
-    ``pytest.skip()`` and ``pytest.xfail()`` are deliberate outcomes and are
-    raised at once, never retried.
+    ``pytest.skip()``, ``pytest.xfail()`` and ``pytest.exit()`` are deliberate
+    outcomes, and a pytest-timeout timeout has spent the item's budget, so
+    these are raised at once, never retried.
 
     Args:
         max_retries: Attempts after the first.
         item: The collected item, when known. An item with an ``xfail``
             marker fails without retrying: the failure is expected, and a
             flaky pass on a retry would surface as a hard ``XPASS(strict)``.
-        deadline: Seconds for all attempts together. No retry starts once it
-            is spent. An async attempt still running at the deadline is
-            cancelled and fails with ``TimeoutError``; a sync attempt runs to
-            completion. 800 s keeps the retries under the nightly's 900 s
-            pytest ``--timeout``.
+        deadline: Seconds for all attempts together. A retry starts only if
+            it would fit in what is left, taking as long as the longest
+            attempt so far; otherwise the last failure is raised. An attempt
+            runs to completion. 800 s keeps the retries under the nightly's
+            900 s pytest ``--timeout``.
     """
-    deliberate = (pytest.skip.Exception, pytest.xfail.Exception)
+    deliberate = (pytest.skip.Exception, pytest.xfail.Exception, pytest.exit.Exception)
     retryable = (Exception, pytest.fail.Exception)
 
     def expected_to_fail() -> bool:
         return item is not None and item.get_closest_marker("xfail") is not None
 
+    def timed_out(ex: BaseException) -> bool:
+        # pytest-timeout's signal method fails the test with this message
+        # (pytest_timeout.PYTEST_FAILURE_MESSAGE); its alarm fires only once.
+        return isinstance(ex, pytest.fail.Exception) and str(ex).endswith(
+            "from pytest-timeout."
+        )
+
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if inspect.iscoroutinefunction(func):
-
-            @functools.wraps(func)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                end = anyio.current_time() + deadline
-
-                async def attempt() -> Any:
-                    with anyio.fail_after(end - anyio.current_time()):
-                        return await func(*args, **kwargs)
-
-                for _ in range(max_retries):
-                    try:
-                        return await attempt()
-                    except deliberate:
-                        raise
-                    except retryable:
-                        if expected_to_fail() or anyio.current_time() >= end:
-                            raise
-                return await attempt()
-
-            return async_wrapper
+            raise TypeError(
+                f"flaky_retry supports only sync tests, not {func.__qualname__}"
+            )
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             end = time.monotonic() + deadline
+            longest = 0.0
             for _ in range(max_retries):
+                start = time.monotonic()
                 try:
                     return func(*args, **kwargs)
                 except deliberate:
                     raise
-                except retryable:
-                    if expected_to_fail() or time.monotonic() >= end:
+                except retryable as ex:
+                    now = time.monotonic()
+                    longest = max(longest, now - start)
+                    if expected_to_fail() or timed_out(ex) or now + longest > end:
                         raise
             return func(*args, **kwargs)
 
