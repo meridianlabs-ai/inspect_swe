@@ -3,9 +3,9 @@ import importlib
 import inspect
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, List, Literal, TypeVar, cast
@@ -107,7 +107,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 def flaky_retry(
-    max_retries: int, item: pytest.Item | None = None, deadline: float = 800
+    max_retries: int, item: pytest.Item | None = None
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Retry a test that failed for a reason outside our code (copied from inspect_ai).
 
@@ -117,32 +117,28 @@ def flaky_retry(
     are supported: no async test needs it yet.
 
     ``pytest.skip()``, ``pytest.xfail()`` and ``pytest.exit()`` are deliberate
-    outcomes, and a pytest-timeout timeout has spent the item's budget, so
-    these are raised at once, never retried.
+    outcomes, so these are raised at once, never retried.
+
+    Attempts share the item's pytest-timeout budget. Its signal method (the
+    nightly's) arms a one-shot ``ITIMER_REAL`` for the whole item, so once
+    that timer reads zero the budget is spent: retrying stops, and a retry
+    the alarm cut short reports the failure before it, not the timeout. The
+    timer, not the exception, is the signal, because Inspect can catch the
+    alarm inside a solver and turn it into an ordinary failed assertion.
+    Without that timer (no ``--timeout``, or the thread method) attempts are
+    unbounded, as in inspect_ai.
 
     Args:
         max_retries: Attempts after the first.
         item: The collected item, when known. An item with an ``xfail``
             marker fails without retrying: the failure is expected, and a
             flaky pass on a retry would surface as a hard ``XPASS(strict)``.
-        deadline: Seconds for all attempts together. A retry starts only if
-            it would fit in what is left, taking as long as the longest
-            attempt so far; otherwise the last failure is raised. An attempt
-            runs to completion. 800 s keeps the retries under the nightly's
-            900 s pytest ``--timeout``.
     """
     deliberate = (pytest.skip.Exception, pytest.xfail.Exception, pytest.exit.Exception)
     retryable = (Exception, pytest.fail.Exception)
 
     def expected_to_fail() -> bool:
         return item is not None and item.get_closest_marker("xfail") is not None
-
-    def timed_out(ex: BaseException) -> bool:
-        # pytest-timeout's signal method fails the test with this message
-        # (pytest_timeout.PYTEST_FAILURE_MESSAGE); its alarm fires only once.
-        return isinstance(ex, pytest.fail.Exception) and str(ex).endswith(
-            "from pytest-timeout."
-        )
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if inspect.iscoroutinefunction(func):
@@ -152,20 +148,20 @@ def flaky_retry(
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            end = time.monotonic() + deadline
-            longest = 0.0
-            for _ in range(max_retries):
-                start = time.monotonic()
+            armed = signal.getitimer(signal.ITIMER_REAL)[0] > 0
+            previous: BaseException | None = None
+            for attempt in range(max_retries + 1):
                 try:
                     return func(*args, **kwargs)
                 except deliberate:
                     raise
                 except retryable as ex:
-                    now = time.monotonic()
-                    longest = max(longest, now - start)
-                    if expected_to_fail() or timed_out(ex) or now + longest > end:
+                    spent = armed and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+                    if spent and previous is not None:
+                        raise previous from ex
+                    if spent or attempt == max_retries or expected_to_fail():
                         raise
-            return func(*args, **kwargs)
+                    previous = ex
 
         return wrapper
 
