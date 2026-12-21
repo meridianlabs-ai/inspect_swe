@@ -522,12 +522,10 @@ def claude_code(
                 )
 
             # centaur mode uses human_cli with custom instructions and bash rc.
-            # The operator's `claude --resume` runs through the same alias as a
-            # first launch, so it sends the appended text again: releases differ
-            # on whether a resumed session keeps it (2.1.258 drops it, 2.1.285
-            # keeps it), and neither duplicates it when it is passed again.
-            # The operator's shell is the sandbox's default user, so that user
-            # writes the files.
+            # The operator's `claude` alias always passes the appended text, also
+            # on `--resume`: some releases drop it otherwise (2.1.258), and none
+            # duplicate it. The operator is the sandbox's default user, so that
+            # user writes the files.
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
@@ -617,9 +615,8 @@ def claude_code(
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
-                        # The prompt goes on stdin, which `pkill -f` cannot match;
-                        # exec_remote closes stdin after writing it, so Claude Code
-                        # sees EOF.
+                        # The prompt goes on stdin, where `pkill -f` cannot see
+                        # it. exec_remote closes stdin after writing it.
                         proc = await sbox.exec_remote(
                             cmd=agent_cmd,
                             options=ExecRemoteStreamingOptions(
@@ -752,7 +749,7 @@ def _system_prompt_files(
     *,
     is_resume: bool,
 ) -> dict[str, str]:
-    """The system prompt flags to pass, each with the text of the file it names."""
+    """Which system prompt flags to pass, and the text for each."""
     files: dict[str, str] = {}
     if replace_system_prompt is not None:
         files["--system-prompt-file"] = replace_system_prompt
@@ -764,15 +761,15 @@ def _system_prompt_files(
 async def _system_prompt_args(
     sbox: SandboxEnvironment, binary: str, files: Mapping[str, str], user: str | None
 ) -> list[str]:
-    """Write each system prompt to a file and return the flags naming the files.
+    """Write each system prompt to a file and return the flags that point to it.
 
-    Text passed as an argument is on Claude Code's command line, where a
-    `pkill -f` whose pattern occurs in it kills the agent. The files go in /tmp,
-    readable by `user` only: the home may not be writable.
+    Text on the command line can be matched by `pkill -f`, which then kills the
+    agent. The files go in /tmp because the home directory may not be writable.
     """
     if not files:
         return []
-    # Claude Code before 2.0.33 has no file form of these flags.
+    # The file flags were added in Claude Code 2.0.33; older versions get the
+    # text as arguments.
     version = re.search(
         r"(\d+)\.(\d+)\.(\d+) \(Claude Code\)",
         (await sbox.exec([binary, "--version"], user=user)).stdout,

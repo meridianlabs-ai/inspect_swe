@@ -1,9 +1,8 @@
-"""claude_code keeps the task prompt and the system prompts off Claude Code's argv.
+"""claude_code keeps prompt text off Claude Code's command line.
 
-They were arguments of the `claude` process, so `pkill -f` with a pattern that
-occurs in them killed Claude Code and the sample failed with `Error executing
-claude code agent -15`. The task prompt now goes on stdin and the system prompts
-in files. mockllm answers, so the tests need a sandbox but no model API.
+`pkill -f` matches full command lines, so a pattern taken from the prompt used
+to kill Claude Code (`Error executing claude code agent -15`). The tests use
+mockllm: they need Docker but no model API.
 """
 
 from typing import Any
@@ -24,7 +23,7 @@ from inspect_swe import claude_code
 
 from tests.conftest import assert_eval_completed, skip_if_no_docker
 
-# characters a shell or an argv parser could alter, and a leading dash
+# characters a shell could change, and a leading dash
 PROMPT = '-x "quoted" $HOME `tick` ünïcødé: restart the zebra-service worker.'
 
 DONE = ModelOutput.from_content("mockllm/model", "Done.")
@@ -37,7 +36,7 @@ def _bash(command: str) -> ModelOutput:
 @pytest.mark.slow
 @skip_if_no_docker
 def test_claude_code_survives_a_script_that_pkills_a_word_from_its_prompt() -> None:
-    # `zebra-%s` keeps the pattern out of the argv of the shell that runs this
+    # `zebra-%s` so that pkill does not match the shell running this command
     restart = (
         "printf 'pkill -f zebra-%s\\n' service > /tmp/restart.sh; sh /tmp/restart.sh"
     )
@@ -108,7 +107,7 @@ def test_claude_code_keeps_prompts_off_argv_on_first_and_resumed_launch(
         " ".join(m.text.split()[:3]) for m in last if isinstance(m, ChatMessageTool)
     ]
     replaced = "yes" if system_prompt_arg == "replace_system_prompt" else "no"
-    # the first launch's files are deleted, and appended text is not sent again
+    # on resume the first launch's files are gone and appended text is not re-sent
     files = [2, 1] if replaced == "yes" else [1, 0]
     assert counts == [f"ZEBRAS=0 REPLACED={replaced} FILES={n}" for n in files]
     for call in calls:
