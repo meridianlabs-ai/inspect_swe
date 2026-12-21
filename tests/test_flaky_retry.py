@@ -81,13 +81,21 @@ def test_exit_is_not_retried() -> None:
     assert len(calls) == 1
 
 
+# The item's pytest-timeout is generous, so the alarm can't land in pytest or
+# Inspect startup on a loaded machine; each test shortens the armed timer
+# where it wants the alarm. The parent's own timeout stops a stalled child.
 def run_under_signal_timeout(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> pytest.RunResult:
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent.parent))
     pytester.makepyfile(source)
     return pytester.runpytest_subprocess(
-        "-s", "-p", "no:cacheprovider", "--timeout=2", "--timeout-method=signal"
+        "-s",
+        "-p",
+        "no:cacheprovider",
+        "--timeout=60",
+        "--timeout-method=signal",
+        timeout=180,
     )
 
 
@@ -99,6 +107,7 @@ def test_signal_timeout_is_not_retried(
         pytester,
         monkeypatch,
         """
+        import signal
         import time
         from tests.conftest import flaky_retry
 
@@ -109,11 +118,12 @@ def test_signal_timeout_is_not_retried(
             calls.append(1)
             print(f"attempt {len(calls)}")
             if len(calls) == 1:
+                signal.setitimer(signal.ITIMER_REAL, 0.5)
                 time.sleep(30)
         """,
     )
     result.assert_outcomes(failed=1)
-    result.stdout.fnmatch_lines(["*Timeout (>2.0s) from pytest-timeout*"])
+    result.stdout.fnmatch_lines(["*Timeout (>60.0s) from pytest-timeout*"])
     result.stdout.no_fnmatch_line("*attempt 2*")
 
 
@@ -126,6 +136,7 @@ def test_no_retry_after_inspect_catches_timeout(
         pytester,
         monkeypatch,
         """
+        import signal
         import time
         from inspect_ai import Task, eval
         from inspect_ai.dataset import Sample
@@ -137,7 +148,9 @@ def test_no_retry_after_inspect_catches_timeout(
         @solver
         def sleeper():
             async def solve(state, generate):
+                print(f"solver ran on attempt {len(calls)}")
                 if len(calls) == 1:
+                    signal.setitimer(signal.ITIMER_REAL, 0.5)
                     time.sleep(30)
                 return state
             return solve
@@ -155,7 +168,7 @@ def test_no_retry_after_inspect_catches_timeout(
         """,
     )
     result.assert_outcomes(failed=1)
-    result.stdout.fnmatch_lines(["*eval errored*"])
+    result.stdout.fnmatch_lines(["solver ran on attempt 1", "*eval errored*"])
     result.stdout.no_fnmatch_line("*attempt 2*")
 
 
@@ -168,6 +181,7 @@ def test_retry_cut_short_by_timeout_reports_previous_failure(
         pytester,
         monkeypatch,
         """
+        import signal
         import time
         from tests.conftest import flaky_retry
 
@@ -178,6 +192,7 @@ def test_retry_cut_short_by_timeout_reports_previous_failure(
             calls.append(1)
             print(f"attempt {len(calls)}")
             if len(calls) == 2:
+                signal.setitimer(signal.ITIMER_REAL, 0.5)
                 time.sleep(30)
             raise AssertionError(f"failure {len(calls)}")
         """,
@@ -187,11 +202,71 @@ def test_retry_cut_short_by_timeout_reports_previous_failure(
     result.stdout.fnmatch_lines(
         [
             "attempt 2",
-            "*Timeout (>2.0s) from pytest-timeout*",
+            "*Timeout (>60.0s) from pytest-timeout*",
             "E *AssertionError: failure 1",
         ]
     )
     result.stdout.no_fnmatch_line("*attempt 3*")
+
+
+def test_retry_that_swallows_timeout_reports_previous_failure(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The retry catches the alarm and returns normally, as Inspect can when
+    # it logs the error: that is not a pass, so the first failure is reported.
+    result = run_under_signal_timeout(
+        pytester,
+        monkeypatch,
+        """
+        import signal
+        import time
+        from tests.conftest import flaky_retry
+
+        calls = []
+
+        @flaky_retry(max_retries=3)
+        def test_retry_swallows_timeout():
+            calls.append(1)
+            print(f"attempt {len(calls)}")
+            if len(calls) == 1:
+                raise AssertionError("failure 1")
+            signal.setitimer(signal.ITIMER_REAL, 0.5)
+            try:
+                time.sleep(30)
+            except BaseException:
+                print("timeout swallowed")
+        """,
+    )
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["timeout swallowed", "E *AssertionError: failure 1"])
+    result.stdout.no_fnmatch_line("*attempt 3*")
+
+
+def test_late_retry_is_declined(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first attempt fails with less than half of the item's timeout left,
+    # too little for a retry to finish: that failure is reported at once.
+    result = run_under_signal_timeout(
+        pytester,
+        monkeypatch,
+        """
+        import signal
+        from tests.conftest import flaky_retry
+
+        calls = []
+
+        @flaky_retry(max_retries=3)
+        def test_fails_late():
+            calls.append(1)
+            print(f"attempt {len(calls)}")
+            signal.setitimer(signal.ITIMER_REAL, 20)
+            raise AssertionError(f"failure {len(calls)}")
+        """,
+    )
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["E *AssertionError: failure 1"])
+    result.stdout.no_fnmatch_line("*attempt 2*")
 
 
 # End to end: conftest wraps a test its decorator marked, so this one fails

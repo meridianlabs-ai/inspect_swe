@@ -120,11 +120,12 @@ def flaky_retry(
     outcomes, so these are raised at once, never retried.
 
     Attempts share the item's pytest-timeout budget. Its signal method (the
-    nightly's) arms a one-shot ``ITIMER_REAL`` for the whole item, so once
-    that timer reads zero the budget is spent: retrying stops, and a retry
-    the alarm cut short reports the failure before it, not the timeout. The
-    timer, not the exception, is the signal, because Inspect can catch the
-    alarm inside a solver and turn it into an ordinary failed assertion.
+    nightly's) arms a one-shot ``ITIMER_REAL`` for the whole item. A retry
+    starts only while at least half of that budget is left, and a retry
+    that the alarm cut short, whether it raised or returned, reports the
+    failure before it, not the timeout or a pass. The timer, not the
+    exception, is the signal, because Inspect can catch the alarm inside a
+    solver and turn it into an ordinary failed assertion or error log.
     Without that timer (no ``--timeout``, or the thread method) attempts are
     unbounded, as in inspect_ai.
 
@@ -148,20 +149,26 @@ def flaky_retry(
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            armed = signal.getitimer(signal.ITIMER_REAL)[0] > 0
+            budget = signal.getitimer(signal.ITIMER_REAL)[0]
             previous: BaseException | None = None
             for attempt in range(max_retries + 1):
                 try:
-                    return func(*args, **kwargs)
+                    result = func(*args, **kwargs)
                 except deliberate:
                     raise
                 except retryable as ex:
-                    spent = armed and signal.getitimer(signal.ITIMER_REAL)[0] == 0
-                    if spent and previous is not None:
+                    left = signal.getitimer(signal.ITIMER_REAL)[0]
+                    if budget and not left and previous is not None:
                         raise previous from ex
-                    if spent or attempt == max_retries or expected_to_fail():
+                    late = left < budget / 2
+                    if late or attempt == max_retries or expected_to_fail():
                         raise
                     previous = ex
+                else:
+                    expired = not signal.getitimer(signal.ITIMER_REAL)[0]
+                    if budget and expired and previous is not None:
+                        raise previous
+                    return result
 
         return wrapper
 
