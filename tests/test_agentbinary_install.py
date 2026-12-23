@@ -775,13 +775,19 @@ def test_cache_change_after_publication(tmp_path: Path, refill: bool) -> None:
 def test_cache_cleanup_tolerates_concurrent_eviction(tmp_path: Path) -> None:
     source = _single_binary_source(tmp_path, "cache-cleanup")
     cache = source.cached_binary_path("5", "linux-arm64")
-    # another process evicts this file after it was listed
     evicted = tmp_path / "evicted"
     others = [tmp_path / name for name in ("oldest", "older", "recent")]
-    for atime, path in enumerate(others, start=1):
+    for atime, path in enumerate([*others, evicted], start=1):
         path.write_bytes(b"binary")
         os.utime(path, (atime, atime))
-    source.list_cached_binaries = lambda: [*others, evicted, cache]
+
+    def list_then_evict() -> list[Path]:
+        listed = [*others, evicted, cache]
+        # another process evicts this file after it was listed
+        evicted.unlink()
+        return listed
+
+    source.list_cached_binaries = list_then_evict
 
     agentbinary.write_cached_file(source, b"new", cache)
 
