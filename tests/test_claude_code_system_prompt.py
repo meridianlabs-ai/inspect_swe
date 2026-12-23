@@ -11,10 +11,10 @@ from inspect_swe._claude_code import claude_code as claude_code_module
 from inspect_swe._claude_code.claude_code import (
     _centaur_claude_cmd,
     _system_prompt_args,
-    _system_texts,
     run_claude_code_centaur,
 )
 from inspect_swe._util.centaur import CentaurOptions
+from inspect_swe._util.messages import system_texts
 
 
 def test_system_prompt_appends_to_default() -> None:
@@ -74,11 +74,11 @@ def test_system_texts_takes_task_messages_then_caller_prompt() -> None:
         ChatMessageUser(content="Do the thing"),
     ]
 
-    assert _system_texts(messages, "Agent prompt") == ["Task prompt", "Agent prompt"]
+    assert system_texts(messages, "Agent prompt") == ["Task prompt", "Agent prompt"]
 
 
 def test_system_texts_without_caller_prompt_keeps_only_task_messages() -> None:
-    assert _system_texts([ChatMessageSystem(content="Task prompt")], None) == [
+    assert system_texts([ChatMessageSystem(content="Task prompt")], None) == [
         "Task prompt"
     ]
 

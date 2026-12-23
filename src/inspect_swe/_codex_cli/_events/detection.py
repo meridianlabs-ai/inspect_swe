@@ -273,10 +273,15 @@ def _agent_message_items(input_messages: list[ChatMessage]) -> list[dict[str, An
     return items
 
 
+# What ``json.loads`` raises on text a tool or the model wrote. Besides bad
+# JSON: an integer longer than Python reads, and nesting past its stack.
+JSON_READ_ERRORS = (ValueError, RecursionError)
+
+
 def _loads(text: str) -> Any:
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
+    except (*JSON_READ_ERRORS, TypeError):
         return None
 
 

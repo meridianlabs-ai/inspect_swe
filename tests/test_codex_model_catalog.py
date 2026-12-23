@@ -7,6 +7,7 @@ in `inspect_swe._codex_cli.model_catalog`.
 from typing import Any
 
 import pytest
+from inspect_swe._codex_cli.agentbinary import codex_alignment_catalog
 from inspect_swe._codex_cli.model_catalog import (
     _GENERIC_FALLBACK_SLUG,
     codex_catalog_tool_mode,
@@ -79,6 +80,13 @@ def _slug(
         override=override,
         is_latest=is_latest,
     ).slug
+
+
+def test_offline_catalog_preserves_astra_snapshot_name() -> None:
+    # Without the matching release catalog, this must still be recognized
+    # by prefix so that a snapshot is not remapped to another model.
+    name = "gpt-6.3-astra-preview"
+    assert _slug(name, catalog=codex_alignment_catalog(None)) == name
 
 
 def test_latest_openai_slug_prefers_highest_priority_non_mini() -> None:

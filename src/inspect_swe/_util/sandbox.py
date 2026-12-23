@@ -4,6 +4,7 @@ from typing import Final, Literal, TypeAlias, cast
 from weakref import WeakKeyDictionary
 
 from inspect_ai.util import SandboxEnvironment, store
+from inspect_ai.util._limit import check_limits
 
 logger = getLogger(__name__)
 
@@ -82,6 +83,19 @@ async def detect_sandbox_platform(sandbox: SandboxEnvironment) -> SandboxPlatfor
 
 def bash_command(cmd: str) -> list[str]:
     return ["bash", "-c", cmd]
+
+
+def check_agent_launch_limits() -> None:
+    """Refuse a native launch before the agent can dispatch another model call."""
+    check_limits(raise_for_equal=True)
+
+
+async def resolve_sandbox_home(
+    sandbox: SandboxEnvironment, user: str | None, home: str | None = None
+) -> str:
+    if home:
+        return home
+    return await sandbox_exec(sandbox, 'echo "$HOME"', user=user) or "/root"
 
 
 async def resolve_agent_cwd(

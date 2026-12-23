@@ -570,9 +570,8 @@ def test_every_self_launching_agent_gates_before_the_centaur_branch() -> None:
 
     Before this round of review, each agent that dispatches through
     ``if centaur: ... else: ...`` gated only inside the ``else`` retry loop, so
-    invoking the CLI alias in centaur mode raced the bridge every time. Kimi is
-    especially affected because it has no client-side blocking mechanism, but
-    Claude Code, Codex, Gemini CLI, and OpenCode share the shape.
+    invoking the CLI alias in centaur mode raced the bridge every time. Kimi,
+    Claude Code, Codex, Gemini CLI, and OpenCode all share the shape.
 
     Assert structurally that every agent with a top-level ``if centaur:`` branch
     that consumes bridged configs awaits ``wait_for_mcp_endpoints`` at a
