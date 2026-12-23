@@ -4,9 +4,12 @@ These models define the expected structure of Claude Code session events.
 Using Pydantic validation ensures we fail loudly if the format changes.
 """
 
+from logging import getLogger
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+
+logger = getLogger(__name__)
 
 # =============================================================================
 # Content Block Models
@@ -244,13 +247,53 @@ def parse_event(raw: dict[str, Any]) -> BaseEvent | None:
         return AssistantEvent.model_validate(raw)
     elif event_type == "system":
         return SystemEvent.model_validate(raw)
+    elif event_type == "attachment":
+        return _parse_queued_message(raw)
     else:
+        return None
+
+
+def _parse_queued_message(raw: dict[str, Any]) -> UserEvent | None:
+    """Parse a message Claude Code queued while the model was working.
+
+    A message that arrives mid-turn (typed by the user, or a background task's
+    notification) is stored as a ``queued_command`` attachment, not as a user
+    line, and is sent to the model with the next request. It becomes the user
+    event it would have been had Claude Code been idle.
+
+    Args:
+        raw: Raw attachment line from JSONL
+
+    Returns:
+        UserEvent, or None for other attachments and ones that can't be read.
+    """
+    attachment = raw.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return None
+    prompt = attachment.get("prompt")
+    uuid = raw.get("uuid")
+    if not prompt or not uuid:
+        return None
+    try:
+        # Give the message an ID of its own. Later lines name the attachment as
+        # their parent, and it can hang off one of several parallel tool results:
+        # following it would order the rest of the turn before the other results.
+        return UserEvent.model_validate(
+            {
+                **raw,
+                "type": "user",
+                "uuid": f"{uuid}-queued",
+                "message": {"role": "user", "content": prompt},
+            }
+        )
+    except ValidationError as ex:
+        logger.warning("Skipping a queued message that can't be read: %s", ex)
         return None
 
 
 # Event types we know how to parse. Unknown types are silently skipped
 # since the Claude Code JSONL format may add new event types over time.
-_SUPPORTED_EVENT_TYPES = {"user", "assistant", "system"}
+_SUPPORTED_EVENT_TYPES = {"user", "assistant", "system", "attachment"}
 
 
 def parse_events(raw_events: list[dict[str, Any]]) -> list[BaseEvent]:
@@ -266,11 +309,20 @@ def parse_events(raw_events: list[dict[str, Any]]) -> list[BaseEvent]:
         List of typed event models
     """
     result: list[BaseEvent] = []
+    latest = ""
     for e in raw_events:
         if e.get("type") in _SUPPORTED_EVENT_TYPES:
             parsed = parse_event(e)
-            if parsed is not None:
-                result.append(parsed)
+            if parsed is None:
+                continue
+            # An attachment is stamped with when the message was typed. It was
+            # delivered where its line is, so date it no earlier than the lines
+            # before it, or it sorts into a request that never contained it.
+            if e["type"] == "attachment":
+                parsed.timestamp = max(latest, parsed.timestamp or "") or None
+            else:
+                latest = max(latest, parsed.timestamp or "")
+            result.append(parsed)
     return result
 
 
