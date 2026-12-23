@@ -590,9 +590,8 @@ async def download_agent_binary_async(
         # served later and doesn't hold an eviction slot
         if resolved.package:
             stale = source.cached_binary_path(version, platform)
-            if stale.exists():
-                stale.unlink()
-                _forget_artifact_checksum(stale)
+            stale.unlink(missing_ok=True)
+            _forget_artifact_checksum(stale)
 
         # trace
         logger(f"Downloaded {source.agent} binary: {version} ({platform})")
@@ -683,6 +682,14 @@ def write_cached_file(
     return signature
 
 
+def _access_time(path: Path) -> float:
+    # another process can evict a listed file; sort it with the oldest
+    try:
+        return path.stat().st_atime
+    except FileNotFoundError:
+        return 0.0
+
+
 def _cleanup_binary_cache(source: AgentBinarySource, keep_count: int = 5) -> None:
     # get all cached binaries
     cache_files = source.list_cached_binaries()
@@ -690,8 +697,8 @@ def _cleanup_binary_cache(source: AgentBinarySource, keep_count: int = 5) -> Non
         return
 
     # remove oldest
-    cache_files.sort(key=lambda f: f.stat().st_atime)
+    cache_files.sort(key=_access_time)
     files_to_remove = cache_files[:-keep_count]
     for file_path in files_to_remove:
-        file_path.unlink()
+        file_path.unlink(missing_ok=True)
         _forget_artifact_checksum(file_path)

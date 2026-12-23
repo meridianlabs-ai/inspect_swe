@@ -772,6 +772,23 @@ def test_cache_change_after_publication(tmp_path: Path, refill: bool) -> None:
         assert len(sandbox.written) == 2
 
 
+def test_cache_cleanup_tolerates_concurrent_eviction(tmp_path: Path) -> None:
+    source = _single_binary_source(tmp_path, "cache-cleanup")
+    cache = source.cached_binary_path("5", "linux-arm64")
+    # another process evicts this file after it was listed
+    evicted = tmp_path / "evicted"
+    others = [tmp_path / name for name in ("oldest", "older", "recent")]
+    for atime, path in enumerate(others, start=1):
+        path.write_bytes(b"binary")
+        os.utime(path, (atime, atime))
+    source.list_cached_binaries = lambda: [*others, evicted, cache]
+
+    agentbinary.write_cached_file(source, b"new", cache)
+
+    assert cache.read_bytes() == b"new"
+    assert [path.exists() for path in others] == [False, True, True]
+
+
 def test_invalid_cached_file_is_closed_before_removal(tmp_path: Path) -> None:
     cache = tmp_path / "bad"
     cache.write_bytes(b"bad")
