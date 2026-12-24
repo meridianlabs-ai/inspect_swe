@@ -1,6 +1,7 @@
 """Codex CLI agent via the ``codex-acp`` ACP adapter."""
 
 import logging
+import shlex
 import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -175,7 +176,9 @@ class CodexCli(ACPAgent):
                     user=self.user,
                     cwd=self.cwd,
                 )
-            await sandbox_exec(sbox, cmd=f"mkdir -p {codex_home}", user=self.user)
+            await sandbox_exec(
+                sbox, cmd=f"mkdir -p -- {shlex.quote(codex_home)}", user=self.user
+            )
 
             # Write system prompt to AGENTS.md (Codex convention).
             resolved_prompt = self._resolve_system_prompt(state)
@@ -263,7 +266,9 @@ class CodexCli(ACPAgent):
         if self._home_dir is not None:
             return join_path(codex_home, "config.toml")
         directory = ".codex" if self.cwd is None else join_path(self.cwd, ".codex")
-        await sandbox_exec(sbox, cmd=f"mkdir -p {directory}", user=self.user)
+        await sandbox_exec(
+            sbox, cmd=f"mkdir -p -- {shlex.quote(directory)}", user=self.user
+        )
         return join_path(directory, "config.toml")
 
 
