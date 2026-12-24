@@ -189,9 +189,9 @@ Wrap it unconditionally, even when the caller passed no filter. Choose
 | The CLI... | Use | Example |
 |---|---|---|
 | has no delegation and no internal calls | `static_root_classifier` | `mini_swe_agent`, `antigravity` |
-| uses distinct model names for internal or sub-agent calls | `slug_map_classifier(root_slugs, kind_by_slug)` (reads `current_bridge_request().model`) | `gemini_cli`, `opencode`, ACP variants |
+| uses distinct model names for internal or sub-agent calls | `slug_map_classifier(root_slugs, kind_by_slug)` (reads `current_bridge_request().model`) | `gemini_cli`, `opencode`, `interactive_claude_code` |
 | marks internal calls in the request content | a custom classifier (see `kimi_classifier`) | `kimi_code` compaction |
-| has delegation with state to track | the consumer's `classify` method (section C) | `claude_code`, `codex_cli` |
+| has delegation with state to track | the consumer's `classify` method (section C) | `claude_code`, `codex_cli`, `interactive_codex_cli` |
 
 If the agent has a consumer, also pass `on_filter_output=consumer.on_filter_output`
 and `sink=consumer`. A filter that returns its own `ModelOutput` produces no
@@ -464,7 +464,7 @@ error and say so in the docs and the PR.
 | D7 `filter` | MUST. Wrapped by `classify_filter` (B1). Legacy `str`-first filters still work. | `_util/agentcontext.py` |
 | D8 `centaur` | SHOULD. `CentaurOptions` and `run_centaur`; the sink still runs, and spans are closed afterwards (C3; the reference centaur path doesn't call `reset()` yet). | `run_claude_code_centaur` |
 | D9 `cwd`, `env`, `user`, `sandbox`, `model_aliases`, `debug`, `retry_refusals` | MUST. Same names and meanings as the other agents. | all agents |
-| D10 interactive (ACP) variant | IF the CLI speaks ACP. Use `model_resolver` (#182) and a slug-only classifier, and add a docs table row. | `acp/_agents/*` |
+| D10 interactive (ACP) variant | IF the CLI speaks ACP. Use `model_resolver` (#182), and add a docs table row. If the CLI delegates and its consumer can work from bridge traffic alone, classify with the consumer and install it as the sink (B1, C1; `interactive_codex_cli`); otherwise use a slug-only classifier. | `acp/_agents/*` |
 | D11 sandbox identity scope | MUST. Either call `refuse_sandbox_identity` before any setup, or install through the shared installer (`install_shared_artifact`) and run as the member (`resolve_agent_identity`). | `gemini_cli`; `claude_code`, `codex_cli` |
 
 ## E. Public API and docs
