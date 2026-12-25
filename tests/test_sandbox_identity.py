@@ -193,7 +193,7 @@ def bridge(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     @asynccontextmanager
     async def fake_checkpointer() -> AsyncIterator[SimpleNamespace]:
         yield SimpleNamespace(
-            attempt="first", track=lambda name, getter, default: default
+            attempt="first", track=lambda name, getter, default, **kwargs: default
         )
 
     @asynccontextmanager
@@ -250,7 +250,7 @@ async def test_claude_code_runs_as_the_scope_user(
 
     assert (options.user, options.cwd) == (MEMBER, MEMBER_HOME)
     assert options.env["HOME"] == MEMBER_HOME
-    [seed] = [e for e in stub.execs if ".claude/settings.json" in e.cmd[-1]]
+    [seed] = [e for e in stub.execs if "$config_dir/settings.json" in e.cmd[-1]]
     assert (seed.user, seed.cwd, seed.env) == (
         MEMBER,
         MEMBER_HOME,
