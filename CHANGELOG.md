@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.7](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.6...0.3.7) (2026-12-25)
+
+
+### Features
+
+* Resume Codex sessions by ID and isolate fresh sessions ([#350](https://github.com/meridianlabs-ai/inspect_swe/issues/350)) ([bffe78f](https://github.com/meridianlabs-ai/inspect_swe/commit/bffe78fb2edfe14431ff18e02d5adb4e3f3b4050))
+
+
+### Bug Fixes
+
+* imported Codex sessions miss the tokens of responses cut off mid-turn ([#344](https://github.com/meridianlabs-ai/inspect_swe/issues/344)) ([145bc09](https://github.com/meridianlabs-ai/inspect_swe/commit/145bc093b33c882ea439cb1d16050bde7d94555d))
+* imported Codex sessions with web search have tool calls with no answer ([#341](https://github.com/meridianlabs-ai/inspect_swe/issues/341)) ([ed4ce15](https://github.com/meridianlabs-ai/inspect_swe/commit/ed4ce1543cf3ffea0ad451c02821b1b9bdafe631))
+* Kimi Code bridged tool calls denied when MCP servers take over 2 s to start ([#354](https://github.com/meridianlabs-ai/inspect_swe/issues/354)) ([04ea73e](https://github.com/meridianlabs-ai/inspect_swe/commit/04ea73e21e1cef58fac5fc8da6d98e4cea149a9f))
+* model calls from Codex sessions before 0.165 have no system prompt ([#345](https://github.com/meridianlabs-ai/inspect_swe/issues/345)) ([077658b](https://github.com/meridianlabs-ai/inspect_swe/commit/077658b71603cd852139f80beb702446f8f49743))
+* one odd tool output stops the conversion of a Codex session ([#343](https://github.com/meridianlabs-ai/inspect_swe/issues/343)) ([7660e62](https://github.com/meridianlabs-ai/inspect_swe/commit/7660e620267be89ae32657286207d00d38e56bd4))
+* OpenCode fails to install when GitHub's latest release is not an OpenCode CLI release ([#348](https://github.com/meridianlabs-ai/inspect_swe/issues/348)) ([5b58e2d](https://github.com/meridianlabs-ai/inspect_swe/commit/5b58e2df64af76aa5c40630b496ec573aba2fc30))
+
 ## [0.3.6](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.5...0.3.6) (2026-12-15)
 
 
