@@ -518,6 +518,24 @@ async def test_codex_refuses_missing_session(
         codex_sandbox.install.assert_not_awaited()
 
 
+async def test_codex_tool_attaches_only_on_the_first_call(
+    codex_sandbox: CodexSandbox,
+) -> None:
+    codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID)] = "Existing session"
+    agent = codex_cli(cwd=WORKSPACE, home_dir=CALLER_HOME, resume_session_id=SESSION_ID)
+    tool = as_tool(agent)
+    await tool("Attach")
+    await tool("Start fresh")
+    await agent(followup_turn())
+
+    [(attached, _), (fresh, _), (continued, _)] = codex_sandbox.launches
+    assert attached[-3:] == ["resume", SESSION_ID, "Attach"]
+    assert "resume" not in fresh
+    assert continued[-3] == "resume"
+    assert continued[-2] != SESSION_ID
+    assert rollout(CALLER_HOME, continued[-2]) in codex_sandbox.files
+
+
 async def test_codex_checkpoints_only_after_the_session_id_is_known(
     codex_sandbox: CodexSandbox,
 ) -> None:
