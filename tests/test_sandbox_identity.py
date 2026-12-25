@@ -244,11 +244,11 @@ async def test_claude_code_runs_as_the_scope_user(
 ) -> None:
     # without a scope cwd, the sandbox's '/' working directory falls back to
     # the member's passwd home, not the image's HOME
-    agent = claude_code(model="mockllm/model")
+    agent = claude_code(model="mockllm/model", system_prompt="be brief")
     with sample() as stub, sandbox_identity(MEMBER, cwd=scope_cwd):
         options = await _launch(agent)
 
-    assert (options.user, options.cwd) == (MEMBER, MEMBER_HOME)
+    assert (options.user, options.cwd, options.input) == (MEMBER, MEMBER_HOME, "go")
     assert options.env["HOME"] == MEMBER_HOME
     [seed] = [e for e in stub.execs if ".claude/settings.json" in e.cmd[-1]]
     assert (seed.user, seed.cwd, seed.env) == (
@@ -587,3 +587,22 @@ async def test_setup_runs_in_the_scope_cwd_on_a_private_workdir(
     chmods = [e for e in stub.execs if "chmod" in e.cmd and "+x" in e.cmd]
     assert chmods and {e.user for e in chmods} == {MEMBER}
     assert {e.user for e in stub.member_execs()} == {MEMBER}
+
+
+async def test_centaur_alias_names_the_system_prompt_file(
+    bridge: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bashrcs: list[str] = []
+
+    async def fake_run_centaur(
+        options: Any, instructions: str, bashrc: str, state: Any
+    ) -> None:
+        bashrcs.append(bashrc)
+
+    monkeypatch.setattr(claude_code_module, "run_centaur", fake_run_centaur)
+    agent = claude_code(model="mockllm/model", centaur=True, system_prompt="be brief")
+    with sample():
+        await agent(_state())
+
+    assert "--append-system-prompt-file" in bashrcs[0]
+    assert "be brief" not in bashrcs[0]

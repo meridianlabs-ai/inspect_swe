@@ -1,3 +1,4 @@
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from inspect_ai.tool import (
 )
 from inspect_ai.util import (
     ExecRemoteStreamingOptions,
+    SandboxEnvironment,
     StoreModel,
     checkpointer,
     store_as,
@@ -519,15 +521,25 @@ def claude_code(
                     required=True,
                 )
 
-            # centaur mode uses human_cli with custom instructions and bash rc
+            # centaur mode uses human_cli with custom instructions and bash rc.
+            # The operator's `claude` alias always passes the appended text, also
+            # on `--resume`: some releases drop it otherwise (2.1.258), and none
+            # duplicate it. The operator is the sandbox's default user, so that
+            # user writes the files.
             if centaur:
                 await run_claude_code_centaur(
                     options=centaur,
-                    claude_cmd=_centaur_claude_cmd(
+                    claude_cmd=[claude_binary]
+                    + cmd
+                    + await _system_prompt_args(
+                        sbox,
                         claude_binary,
-                        cmd,
-                        system_texts(state.messages, system_prompt),
-                        replace_system_prompt,
+                        _system_prompt_files(
+                            system_texts(state.messages, system_prompt),
+                            replace_system_prompt,
+                            is_resume=False,
+                        ),
+                        None,
                     ),
                     agent_env=agent_env,
                     state=state,
@@ -553,27 +565,27 @@ def claude_code(
                         # resume. Appended messages are not re-sent because the bridge
                         # round-trips them into state.messages and appending them again
                         # would duplicate the effective prompt.
-                        system_args = _system_prompt_args(
-                            system_texts(state.messages, system_prompt),
-                            replace_system_prompt,
-                            is_resume=is_resume,
+                        system_args = await _system_prompt_args(
+                            sbox,
+                            claude_binary,
+                            _system_prompt_files(
+                                system_texts(state.messages, system_prompt),
+                                replace_system_prompt,
+                                is_resume=is_resume,
+                            ),
+                            identity.user,
                         )
 
                         # resume previous conversation
-                        if is_resume:
-                            agent_cmd = (
-                                [claude_binary, "--resume", session_id]
-                                + cmd
-                                + system_args
-                                + ["--", agent_prompt]
-                            )
-                        else:
-                            agent_cmd = (
-                                [claude_binary, "--session-id", session_id]
-                                + cmd
-                                + system_args
-                                + ["--", agent_prompt]
-                            )
+                        agent_cmd = (
+                            [
+                                claude_binary,
+                                "--resume" if is_resume else "--session-id",
+                                session_id,
+                            ]
+                            + cmd
+                            + system_args
+                        )
 
                         # Fresh consumer state per attempt — agent-tree maps
                         # don't carry across Claude Code subprocess restarts.
@@ -603,10 +615,12 @@ def claude_code(
                         # launch Claude Code in streaming mode; drain stdout in
                         # real time so the consumer emits agent spans and the
                         # bridge resolver sees Task prompts as they appear.
+                        # The prompt goes on stdin, where `pkill -f` cannot see
+                        # it. exec_remote closes stdin after writing it.
                         proc = await sbox.exec_remote(
-                            cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
-                            + agent_cmd,
+                            cmd=agent_cmd,
                             options=ExecRemoteStreamingOptions(
+                                input=agent_prompt,
                                 cwd=agent_cwd,
                                 env=agent_env,
                                 user=identity.user,
@@ -635,6 +649,18 @@ def claude_code(
                                     cc_debug.stderr.append(cc_event.data)
                             elif isinstance(cc_event, ExitEvent):
                                 exit_code = cc_event.code
+
+                        prompt_files = [
+                            path
+                            for flag, path in zip(
+                                system_args[::2], system_args[1::2], strict=True
+                            )
+                            if flag.endswith("-file")
+                        ]
+                        if prompt_files:
+                            await sbox.exec(
+                                ["rm", "-f", *prompt_files], user=identity.user
+                            )
 
                         if debug:
                             debug_output.append(stderr_data)
@@ -717,43 +743,62 @@ def claude_code(
     return agent_with(execute, name=name, description=description)
 
 
-def _centaur_claude_cmd(
-    claude_binary: str,
-    cmd: Sequence[str],
-    system_texts: Sequence[str],
-    replace_system_prompt: str | None,
-) -> list[str]:
-    """Build the `claude` invocation aliased into the operator's Centaur shell.
-
-    The operator's `claude --resume` runs through the same alias, so the prompt
-    arguments are sent again on resume. Claude Code releases differ on whether
-    a resumed session keeps `--append-system-prompt` text that is not passed
-    again (2.1.258 drops it, 2.1.285 keeps it), and neither duplicates it when
-    it is passed again, so sending it on every invocation is correct for both.
-    """
-    return (
-        [claude_binary]
-        + list(cmd)
-        + _system_prompt_args(
-            system_texts,
-            replace_system_prompt,
-            is_resume=False,
-        )
-    )
-
-
-def _system_prompt_args(
+def _system_prompt_files(
     system_texts: Sequence[str],
     replace_system_prompt: str | None,
     *,
     is_resume: bool,
-) -> list[str]:
-    args: list[str] = []
+) -> dict[str, str]:
+    """Which system prompt flags to pass, and the text for each."""
+    files: dict[str, str] = {}
     if replace_system_prompt is not None:
-        args.extend(["--system-prompt", replace_system_prompt])
+        files["--system-prompt-file"] = replace_system_prompt
     if system_texts and not is_resume:
-        args.extend(["--append-system-prompt", "\n\n".join(system_texts)])
+        files["--append-system-prompt-file"] = "\n\n".join(system_texts)
+    return files
 
+
+async def _system_prompt_args(
+    sbox: SandboxEnvironment, binary: str, files: Mapping[str, str], user: str | None
+) -> list[str]:
+    """Write each system prompt to a file and return the flags that point to it.
+
+    Text on the command line can be matched by `pkill -f`, which then kills the
+    agent. The files go in /tmp because the home directory may not be writable.
+    """
+    if not files:
+        return []
+    # The file flags were added in Claude Code 2.0.33; older versions get the
+    # text as arguments.
+    version = re.search(
+        r"(\d+)\.(\d+)\.(\d+) \(Claude Code\)",
+        (await sbox.exec([binary, "--version"], user=user)).stdout,
+    )
+    if version and tuple(map(int, version.groups())) < (2, 0, 33):
+        return [
+            arg
+            for flag, text in files.items()
+            for arg in (flag.removesuffix("-file"), text)
+        ]
+    args: list[str] = []
+    for flag, text in files.items():
+        result = await sbox.exec(
+            cmd=[
+                "bash",
+                "-c",
+                'umask 077; f=$(mktemp "/tmp/claude$1.XXXXXX")'
+                ' && cat > "$f" && echo "$f"',
+                "bash",
+                flag.removeprefix("-"),
+            ],
+            input=text,
+            user=user,
+        )
+        if not result.success:
+            raise RuntimeError(
+                f"Error writing the {flag} file for claude code: {result.stderr}"
+            )
+        args.extend([flag, result.stdout.strip()])
     return args
 
 
