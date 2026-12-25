@@ -383,6 +383,8 @@ def test_dedupe_tool_call_ids_makes_ids_unique_preserving_pairing() -> None:
     ]
     result_ids = [m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)]
     assert len(set(call_ids)) == 2
+    # the first use of an id keeps it; only the repeat is renamed
+    assert call_ids[0] == "functions_Bash_0"
     # each tool result still threads to its originating call (FIFO)
     assert result_ids == call_ids
 
@@ -397,6 +399,55 @@ def test_dedupe_tool_call_ids_makes_ids_unique_preserving_pairing() -> None:
     assert [
         m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)
     ] == result_ids
+
+
+def test_dedupe_tool_call_ids_leaves_unique_ids_unchanged() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_a", function="Bash", arguments={})],
+        ),
+        ChatMessageTool(content="a", tool_call_id="call_a"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_b", function="Bash", arguments={})],
+        ),
+        ChatMessageTool(content="b", tool_call_id="call_b"),
+    ]
+    _dedupe_tool_call_ids(messages)
+    assert [
+        tc.id
+        for m in messages
+        if isinstance(m, ChatMessageAssistant) and m.tool_calls
+        for tc in m.tool_calls
+    ] == ["call_a", "call_b"]
+    assert [m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)] == [
+        "call_a",
+        "call_b",
+    ]
+
+
+def test_dedupe_tool_call_ids_avoids_ids_already_in_the_request() -> None:
+    # an id that already looks like a generated one must not be handed out twice
+    messages: list[ChatMessage] = [
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(id="call_a", function="Bash", arguments={}),
+                ToolCall(id="call_a__u0", function="Bash", arguments={}),
+                ToolCall(id="call_a", function="Bash", arguments={}),
+            ],
+        ),
+        ChatMessageTool(content="1", tool_call_id="call_a"),
+        ChatMessageTool(content="2", tool_call_id="call_a__u0"),
+        ChatMessageTool(content="3", tool_call_id="call_a"),
+    ]
+    _dedupe_tool_call_ids(messages)
+    assert [m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)] == [
+        "call_a",
+        "call_a__u0",
+        "call_a__u1",
+    ]
 
 
 def test_is_legacy_str_filter_dispatch() -> None:

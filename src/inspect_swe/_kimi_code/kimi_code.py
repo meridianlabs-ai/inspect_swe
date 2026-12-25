@@ -501,20 +501,26 @@ def _dedupe_tool_call_ids(messages: list[ChatMessage]) -> None:
     # provider can reject or mispair. Transcript viewers that thread
     # assistant-call<->tool-result on tool_call_id alone also collapse every
     # reuse of an id into one node, rendering the linear chain as a spurious
-    # tree. Rewrite ids in place to be unique within the request while
+    # tree. Rewrite repeated ids in place to be unique within the request while
     # preserving pairing: the k-th tool result for an original id maps (FIFO)
-    # to the k-th assistant call bearing that id. Kimi resends the full history
-    # each request, so the rewrite is deterministic across requests; stripping
-    # any prior `__u<n>` suffix keeps it idempotent across bridge retries.
+    # to the k-th assistant call bearing that id. The first use of an id keeps
+    # it, so ids that are already unique still match the ones the model
+    # generated. Kimi resends the full history each request, so the rewrite is
+    # deterministic across requests; ids that are already unique pass through
+    # untouched, which also keeps it idempotent across bridge retries.
     pending: dict[str, list[str]] = {}
+    used: set[str] = set()
     counter = 0
     for message in messages:
         if isinstance(message, ChatMessageAssistant) and message.tool_calls:
             for tool_call in message.tool_calls:
                 original = tool_call.id
                 base = _DEDUPE_SUFFIX_RE.sub("", original)
-                unique_id = f"{base}__u{counter}"
-                counter += 1
+                unique_id = original
+                while unique_id in used:
+                    unique_id = f"{base}__u{counter}"
+                    counter += 1
+                used.add(unique_id)
                 tool_call.id = unique_id
                 pending.setdefault(original, []).append(unique_id)
         elif isinstance(message, ChatMessageTool) and message.tool_call_id is not None:
