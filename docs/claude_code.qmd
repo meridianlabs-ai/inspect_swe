@@ -70,7 +70,7 @@ Headless resumes reapply the original caller instructions so they remain availab
 
 To attach to an existing session in headless mode, pass its journal UUID as `resume_session_id`. Claude Code uses this ID only if the active Inspect store has no session ID for this agent instance. On attachment, Claude Code applies the current task's system messages and the new agent's `system_prompt`. The agent raises before launch if it cannot find the session under `projects/` in the configured directory.
 
-Settings and session journals use the directory set by `CLAUDE_CONFIG_DIR` in `env`, or `$HOME/.claude` by default. To keep each session's user configuration separate, pass `isolate_config_dir=True`. This uses `$HOME/.claude-inspect/<session-id>` unless `CLAUDE_CONFIG_DIR` is set. Claude Code can still load project and managed settings.
+Settings and session journals use the directory set by `CLAUDE_CONFIG_DIR` in `env`, or `$HOME/.claude` by default. Relative paths are resolved from the agent's working directory, even if you change directories in the Centaur shell. To keep each session's user configuration separate, pass `isolate_config_dir=True`. This uses `$HOME/.claude-inspect/<session-id>` unless `CLAUDE_CONFIG_DIR` is set. Claude Code can still load project and managed settings.
 
 ## Installation
 

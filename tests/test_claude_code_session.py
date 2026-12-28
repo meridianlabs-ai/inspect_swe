@@ -259,6 +259,21 @@ async def test_claude_code_preserves_settings_on_launch_and_resume(
             assert claude_sandbox.cwd / launch["CLAUDE_CONFIG_DIR"] == profile
 
 
+async def test_claude_code_centaur_resolves_relative_config_dir(
+    claude_sandbox: ClaudeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    centaur = AsyncMock()
+    monkeypatch.setattr(adapter, "run_claude_code_centaur", centaur)
+    await claude_sandbox.agent(centaur=True)(first_turn())
+
+    [call] = centaur.await_args_list
+    assert call.kwargs["agent_env"]["CLAUDE_CONFIG_DIR"] == str(
+        claude_sandbox.cwd / "claude data"
+    )
+    command = call.kwargs["claude_cmd"]
+    assert "apiKeyHelper" in command[command.index("--settings") + 1]
+
+
 @pytest.mark.parametrize("blocked", [True, False], ids=["limit", "exec"])
 async def test_claude_code_failed_fresh_launch_preserves_owner(
     claude_sandbox: ClaudeSandbox, monkeypatch: pytest.MonkeyPatch, blocked: bool

@@ -540,6 +540,9 @@ def claude_code(
             )
             if identity.home_env is not None:
                 agent_env = identity.home_env | agent_env
+            if centaur and (config_dir := agent_env.get("CLAUDE_CONFIG_DIR")):
+                # The operator can change directories before running the alias.
+                agent_env["CLAUDE_CONFIG_DIR"] = join_path(agent_cwd, config_dir)
             config_env: dict[str, str] = {
                 key: agent_env[key]
                 for key in ("HOME", "CLAUDE_CONFIG_DIR")
