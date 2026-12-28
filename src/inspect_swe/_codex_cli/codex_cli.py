@@ -633,9 +633,6 @@ def codex_cli(
 
             if resuming:
                 await _require_session(sbox, home_path, session_id, identity.user)
-                store().set(session_key, session_id)
-                if default_home:
-                    store().set(home_key, codex_home)
 
             await sandbox_exec(
                 sbox, cmd=f"mkdir -p -- {shlex.quote(home_path)}", user=identity.user
@@ -869,6 +866,12 @@ def codex_cli(
                             concurrency=False,
                         ),
                     )
+                    # An interrupted setup must leave the requested session
+                    # available to the next tool call.
+                    if session_id:
+                        store().set(session_key, session_id)
+                        if default_home:
+                            store().set(home_key, codex_home)
                     reported_session_id = None
 
                     def capture_session(event: dict[str, Any]) -> None:
