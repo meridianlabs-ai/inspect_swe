@@ -69,6 +69,7 @@ from .._util.sandbox import (
     next_bridge_port,
     resolve_agent_cwd,
     resolve_sandbox_home,
+    sandbox_exec,
 )
 from .._util.session import (
     FIND_SESSION_FILES,
@@ -615,6 +616,19 @@ def claude_code(
                 system_args = _system_prompt_args(
                     appended_system, replace_system_prompt
                 )
+                if session_id == resume_session_id and system_args:
+                    # Newer CLIs replay the journal's first system prompt even
+                    # when --resume passes new instructions. Older CLIs reject
+                    # the snapshot flag and already honor the new prompt.
+                    help_text = await sandbox_exec(
+                        sbox,
+                        shlex.join([claude_binary, "--help"]),
+                        user=identity.user,
+                        cwd=agent_cwd,
+                        env=config_env,
+                    )
+                    if "--system-prompt-snapshot" in help_text:
+                        system_args.extend(["--system-prompt-snapshot", "off"])
 
                 # execute the agent (track debug output)
                 debug_output: list[str] = []

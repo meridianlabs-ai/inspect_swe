@@ -39,6 +39,7 @@ class ClaudeSandbox:
         self.sandbox.exec_remote.side_effect = self.exec_remote
         self.launches: list[list[str]] = []
         self.launch_envs: list[dict[str, str]] = []
+        self.claude_help = ""
         self.on_launch = AsyncMock(return_value=0)
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
 
@@ -53,6 +54,8 @@ class ClaudeSandbox:
         user: str | None,
         env: dict[str, str] | None,
     ) -> ExecResult[str]:
+        if cmd[-1] == "claude --help":
+            return ExecResult(True, 0, self.claude_help, "")
         sandbox_env = {"HOME": str(self.cwd / "default home")} | (env or {})
         result = subprocess.run(
             cmd, cwd=cwd, env=sandbox_env, capture_output=True, text=True
@@ -390,9 +393,12 @@ async def test_claude_code_attaches_to_the_selected_session(
         assert command[index + 1] == "Caller rules\n\nAgent rules"
 
 
+@pytest.mark.parametrize("snapshot", [False, True])
 async def test_claude_code_attachment_uses_the_new_callers_instructions(
-    claude_sandbox: ClaudeSandbox,
+    claude_sandbox: ClaudeSandbox, snapshot: bool
 ) -> None:
+    if snapshot:
+        claude_sandbox.claude_help = "--system-prompt-snapshot <on|off>"
     original = claude_sandbox.agent(system_prompt="Original rules")
     await original(first_turn())
     session_id = claude_sandbox.launches[0][1]
@@ -404,6 +410,11 @@ async def test_claude_code_attachment_uses_the_new_callers_instructions(
     _, attach, original_turn, attached_turn = claude_sandbox.launches
     for command in (attach, attached_turn):
         assert command[command.index("--append-system-prompt") + 1] == "Caller rules"
+        if snapshot:
+            assert command[command.index("--system-prompt-snapshot") + 1] == "off"
+        else:
+            assert "--system-prompt-snapshot" not in command
+    assert "--system-prompt-snapshot" not in original_turn
     index = original_turn.index("--append-system-prompt")
     assert original_turn[index + 1] == "Caller rules\n\nOriginal rules"
 
@@ -439,10 +450,12 @@ async def test_claude_code_refuses_missing_owner_before_installing(
 async def test_claude_code_reports_session_lookup_failure(
     claude_sandbox: ClaudeSandbox,
 ) -> None:
-    claude_sandbox.sandbox.exec.side_effect = None
-    claude_sandbox.sandbox.exec.return_value = ExecResult(
-        False, 1, "", "Permission denied"
-    )
+    async def deny_lookup(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        if "find_session_files" in cmd[2]:
+            return ExecResult(False, 1, "", "Permission denied")
+        return await claude_sandbox.exec(cmd, **kwargs)
+
+    claude_sandbox.sandbox.exec.side_effect = deny_lookup
     with pytest.raises(
         RuntimeError, match="failed to inspect sessions.*Permission denied"
     ):
