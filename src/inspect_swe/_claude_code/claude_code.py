@@ -620,14 +620,24 @@ def claude_code(
                     # Newer CLIs replay the journal's first system prompt even
                     # when --resume passes new instructions. Older CLIs reject
                     # the snapshot flag and already honor the new prompt.
-                    help_text = await sandbox_exec(
-                        sbox,
-                        shlex.join([claude_binary, "--help"]),
-                        user=identity.user,
-                        cwd=agent_cwd,
-                        env=config_env,
-                    )
-                    if "--system-prompt-snapshot" in help_text:
+                    probe_key = f"claude_code_prompt_snapshot:{sandbox}:{claude_binary}"
+                    supports_snapshot = store().get(probe_key)
+                    if supports_snapshot is None:
+                        # Report journal errors before probing the CLI. The
+                        # launch check still catches removal during the probe.
+                        await _require_session(
+                            sbox, session_id, identity.user, agent_cwd, config_env
+                        )
+                        help_text = await sandbox_exec(
+                            sbox,
+                            shlex.join([claude_binary, "--help"]),
+                            user=identity.user,
+                            cwd=agent_cwd,
+                            env=config_env,
+                        )
+                        supports_snapshot = "--system-prompt-snapshot" in help_text
+                        store().set(probe_key, supports_snapshot)
+                    if supports_snapshot:
                         system_args.extend(["--system-prompt-snapshot", "off"])
 
                 # execute the agent (track debug output)

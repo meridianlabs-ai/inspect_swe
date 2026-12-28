@@ -64,7 +64,7 @@ class ClaudeSandbox:
         user: str | None,
         env: dict[str, str] | None,
     ) -> ExecResult[str]:
-        if cmd[-1] == "claude --help":
+        if cmd[-1].endswith(" --help"):
             return ExecResult(True, 0, self.claude_help, "")
         sandbox_env = {"HOME": str(self.cwd / "default home")} | (env or {})
         result = subprocess.run(
@@ -430,6 +430,46 @@ async def test_claude_code_attachment_uses_the_new_callers_instructions(
     assert original_turn[index + 1] == "Caller rules\n\nOriginal rules"
 
 
+async def test_claude_code_probes_snapshot_support_once_per_binary(
+    claude_sandbox: ClaudeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude_sandbox.journal(SAVED_ID).touch()
+    for binary, supported in [("claude", False), ("/opt/claude", True)]:
+        monkeypatch.setattr(
+            adapter, "ensure_agent_binary_installed", AsyncMock(return_value=binary)
+        )
+        claude_sandbox.claude_help = "--system-prompt-snapshot" if supported else ""
+        for _ in range(2):
+            agent = claude_sandbox.agent(resume_session_id=SAVED_ID)
+            await agent(first_turn())
+            await agent(followup_turn())
+            for command in claude_sandbox.launches[-2:]:
+                assert ("--system-prompt-snapshot" in command) == supported
+
+    probes = [
+        call.args[0][-1]
+        for call in claude_sandbox.sandbox.exec.await_args_list
+        if call.args[0][-1].endswith(" --help")
+    ]
+    assert probes == ["claude --help", "/opt/claude --help"]
+
+
+async def test_claude_code_refuses_session_removed_during_probe(
+    claude_sandbox: ClaudeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = claude_sandbox.journal(SAVED_ID)
+    journal.touch()
+
+    async def probe(*args: Any, **kwargs: Any) -> str:
+        journal.unlink()
+        return ""
+
+    monkeypatch.setattr(adapter, "sandbox_exec", probe)
+    with pytest.raises(RuntimeError, match=f"session {SAVED_ID} is missing"):
+        await claude_sandbox.agent(resume_session_id=SAVED_ID)(first_turn())
+    assert not claude_sandbox.launches
+
+
 async def test_claude_code_attachment_pins_its_own_system_prompt(
     claude_sandbox: ClaudeSandbox,
 ) -> None:
@@ -484,12 +524,10 @@ async def test_claude_code_refuses_missing_owner_before_installing(
 async def test_claude_code_reports_session_lookup_failure(
     claude_sandbox: ClaudeSandbox,
 ) -> None:
-    async def deny_lookup(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
-        if "find_session_files" in cmd[2]:
-            return ExecResult(False, 1, "", "Permission denied")
-        return await claude_sandbox.exec(cmd, **kwargs)
-
-    claude_sandbox.sandbox.exec.side_effect = deny_lookup
+    claude_sandbox.sandbox.exec.side_effect = None
+    claude_sandbox.sandbox.exec.return_value = ExecResult(
+        False, 1, "", "Permission denied"
+    )
     with pytest.raises(
         RuntimeError, match="failed to inspect sessions.*Permission denied"
     ):
