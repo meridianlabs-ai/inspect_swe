@@ -71,7 +71,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   # Deploy the docs site for this release once the package is on PyPI. The
-  # run's ref is main, so the shared workflow renders the tag passed here.
+  # run uses the selected branch, so pass the release tag for rendering.
   docs:
     needs: [release-please, publish]
     if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
