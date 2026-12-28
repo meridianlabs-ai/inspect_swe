@@ -250,13 +250,7 @@ async def test_claude_code_runs_as_the_scope_user(
 
     assert (options.user, options.cwd) == (MEMBER, MEMBER_HOME)
     assert options.env["HOME"] == MEMBER_HOME
-    [seed] = [e for e in stub.execs if "$config_dir/settings.json" in e.cmd[-1]]
-    assert (seed.user, seed.cwd, seed.env) == (
-        MEMBER,
-        MEMBER_HOME,
-        {"HOME": MEMBER_HOME},
-    )
-    assert {e.user for e in stub.member_execs()} == {MEMBER}
+    assert all(e.user == MEMBER for e in stub.member_execs())
 
 
 @pytest.mark.parametrize("scope_cwd", [MEMBER_HOME, None])

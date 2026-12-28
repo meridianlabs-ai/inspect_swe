@@ -87,8 +87,6 @@ ClaudeCodePermissionMode = Literal[
     "acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"
 ]
 
-_RESOLVE_CONFIG_DIR = "config_dir=${CLAUDE_CONFIG_DIR:-${HOME:-~}/.claude}; "
-
 
 class ClaudeCodeDeprecatedArgs(TypedDict, total=False):
     auto_mode: bool
@@ -459,6 +457,10 @@ def claude_code(
                 *resolve_tool_set_args(tools, strict_mcp_config),
                 "--model",
                 models.presented,
+                # Claude Code 2.1.37 needs an apiKeyHelper even with the bridge
+                # token set. Pass it per launch to preserve the user's settings.
+                "--settings",
+                '{"apiKeyHelper":"printenv ANTHROPIC_AUTH_TOKEN"}',
             ]
 
             # add interactive options if not running as centaur
@@ -538,16 +540,6 @@ def claude_code(
                 config_dir = join_path(home, f".claude-inspect/{session_id}")
                 config_env["CLAUDE_CONFIG_DIR"] = config_dir
                 agent_env["CLAUDE_CONFIG_DIR"] = config_dir
-
-            # Claude Code 2.1.37 reports "has Authorization header: false"
-            # despite ANTHROPIC_AUTH_TOKEN being set in the environment,
-            # then enters an OAuth flow that silently fails (rc=0, no
-            # output).  Providing an apiKeyHelper in settings.json
-            # supplies a key through a path that does work.
-            api_key = agent_env.get("ANTHROPIC_AUTH_TOKEN", "dummy-key-for-bridge")
-            await _seed_claude_config(
-                sbox, api_key, identity.user, agent_cwd, config_env or None
-            )
 
             # Pre-launch MCP readiness gate. Both centaur (interactive) and
             # non-centaur retry-loop launches read the MCP config at startup,
@@ -798,7 +790,7 @@ async def _require_session(
             "bash",
             "-c",
             FIND_SESSION_FILES
-            + _RESOLVE_CONFIG_DIR
+            + "config_dir=${CLAUDE_CONFIG_DIR:-${HOME:-~}/.claude}; "
             + 'find_session_files "$config_dir/projects/" -mindepth 2 -maxdepth 2 '
             + '-type f -name "$1.jsonl" -print -quit',
             "bash",
@@ -844,36 +836,6 @@ def _system_prompt_args(
         args.extend(["--append-system-prompt", "\n\n".join(system_texts)])
 
     return args
-
-
-async def _seed_claude_config(
-    sbox: SandboxEnvironment,
-    api_key: str,
-    user: str | None,
-    cwd: str,
-    config_env: dict[str, str] | None = None,
-) -> None:
-    """Write settings.json in the CLI's config directory with an apiKeyHelper.
-
-    Claude Code 2.1.37 does not use ANTHROPIC_AUTH_TOKEN from the
-    environment for API requests.  Providing an apiKeyHelper in
-    settings.json supplies the key through a path it does use.
-    """
-    settings = to_json({"apiKeyHelper": f"echo {shlex.quote(api_key)}"}).decode()
-    result = await sbox.exec(
-        cmd=[
-            "bash",
-            "-c",
-            _RESOLVE_CONFIG_DIR
-            + 'mkdir -p -- "$config_dir" && cat > "$config_dir/settings.json"',
-        ],
-        input=settings,
-        user=user,
-        cwd=cwd,
-        env=config_env,
-    )
-    if not result.success:
-        raise RuntimeError("Cannot seed Claude Code settings in its config directory.")
 
 
 def resolve_mcp_servers(

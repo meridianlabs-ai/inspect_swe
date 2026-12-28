@@ -159,7 +159,7 @@ contain "inspect" as the model name.
 
 **A6. MUST: keep credentials out of the sandbox.**
 Follow the AGENTS.md credential boundary. Only the bridge's dummy key enters the
-sandbox (claude_code writes an `apiKeyHelper` for it). Real provider keys
+sandbox (claude_code passes an `apiKeyHelper` via `--settings`). Real provider keys
 never do. Real MCP credentials may cross the boundary for transport but must
 stay out of every path the model or its tools can read: no config file in the
 workspace, and no env var a `bash` tool can print. *Verify:* `grep` the

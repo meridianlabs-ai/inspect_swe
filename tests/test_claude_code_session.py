@@ -25,7 +25,6 @@ from inspect_ai.util import (
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import claude_code
 from inspect_swe._claude_code import claude_code as adapter
-from inspect_swe._claude_code.claude_code import _seed_claude_config
 
 SAVED_ID = "18e430c0-c8b0-4370-bc9b-dc088173df61"
 
@@ -53,11 +52,10 @@ class ClaudeSandbox:
         cwd: str,
         user: str | None,
         env: dict[str, str] | None,
-        input: str | None = None,
     ) -> ExecResult[str]:
         sandbox_env = {"HOME": str(self.cwd / "default home")} | (env or {})
         result = subprocess.run(
-            cmd, cwd=cwd, env=sandbox_env, input=input, capture_output=True, text=True
+            cmd, cwd=cwd, env=sandbox_env, capture_output=True, text=True
         )
         return ExecResult(
             result.returncode == 0, result.returncode, result.stdout, result.stderr
@@ -131,7 +129,6 @@ def claude_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ClaudeSan
     monkeypatch.setattr(
         adapter, "ensure_agent_binary_installed", AsyncMock(return_value="claude")
     )
-    monkeypatch.setattr(adapter, "_seed_claude_config", AsyncMock())
     return stub
 
 
@@ -227,32 +224,39 @@ async def test_claude_code_restores_original_system_prompt_from_checkpoint(
 @pytest.mark.parametrize(
     ("config", "isolate"), [("explicit", True), ("home", False), ("isolated", True)]
 )
-async def test_claude_code_seeds_settings_where_it_launches(
+async def test_claude_code_preserves_settings_on_launch_and_resume(
     claude_sandbox: ClaudeSandbox,
-    monkeypatch: pytest.MonkeyPatch,
     config: str,
     isolate: bool,
 ) -> None:
-    monkeypatch.setattr(adapter, "_seed_claude_config", _seed_claude_config)
     home = claude_sandbox.cwd / "sandbox home"
     env = {"HOME": str(home)}
+    profile = home / ".claude"
     if config == "explicit":
         env["CLAUDE_CONFIG_DIR"] = "config override"
+        profile = claude_sandbox.cwd / "config override"
+    profile.mkdir(parents=True)
+    settings = profile / "settings.json"
+    original = '{"permissions":{"deny":["Read(.env)"]},"hooks":{}}\n'
+    settings.write_text(original)
     run = claude_sandbox.agent(env=env, isolate_config_dir=isolate)
     await run(first_turn())
     await run(followup_turn())
 
     first, resumed = claude_sandbox.launches
-    if config == "isolated":
-        config_dir = home / ".claude-inspect" / first[1]
-    elif config == "explicit":
-        config_dir = claude_sandbox.cwd / "config override"
-    else:
-        config_dir = home / ".claude"
     assert resumed[:2] == ["--resume", first[1]]
-    assert (config_dir / "settings.json").is_file()
-    if config != "home":
-        assert not (home / ".claude" / "settings.json").exists()
+    assert settings.read_text() == original
+    for command in claude_sandbox.launches:
+        assert "apiKeyHelper" in command[command.index("--settings") + 1]
+    if config == "isolated":
+        profile = home / ".claude-inspect" / first[1]
+        assert not (profile / "settings.json").exists()
+    for launch in claude_sandbox.launch_envs:
+        assert launch["HOME"] == str(home)
+        if config == "home":
+            assert "CLAUDE_CONFIG_DIR" not in launch
+        else:
+            assert claude_sandbox.cwd / launch["CLAUDE_CONFIG_DIR"] == profile
 
 
 @pytest.mark.parametrize("blocked", [True, False], ids=["limit", "exec"])
