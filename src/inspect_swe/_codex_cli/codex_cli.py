@@ -312,8 +312,9 @@ def codex_cli(
             `auto_review=True`: that macro's effective policy is `"on-request"`,
             never `"never"`, so the override this option applies would be
             silently unreachable.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For Codex, use the UUID in the rollout filename.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For Codex, use the UUID in the rollout filename.
         **deprecated_args: Deprecated compatibility arguments.
     """
     # resolve centaur
