@@ -356,7 +356,9 @@ async def test_claude_code_attaches_to_the_selected_session(
         target = projects.with_name("external projects")
         projects.rename(target)
         projects.symlink_to(target, target_is_directory=True)
-    agent = claude_sandbox.agent(resume_session_id=SAVED_ID)
+    agent = claude_sandbox.agent(
+        resume_session_id=SAVED_ID, system_prompt="Agent rules"
+    )
     await agent(first_turn())
     await agent(first_turn())
     await agent(followup_turn())
@@ -364,11 +366,31 @@ async def test_claude_code_attaches_to_the_selected_session(
     launch, fresh, followup = claude_sandbox.launches
     assert launch[:2] == ["--resume", SAVED_ID]
     assert launch[-2:] == ["--", "First task"]
-    assert "--append-system-prompt" not in launch
     assert fresh[0] == "--session-id"
     assert fresh[1] != SAVED_ID
-    assert fresh[fresh.index("--append-system-prompt") + 1] == "Caller rules"
     assert followup[:2] == ["--resume", fresh[1]]
+    for command in claude_sandbox.launches:
+        assert command.count("--append-system-prompt") == 1
+        index = command.index("--append-system-prompt")
+        assert command[index + 1] == "Caller rules\n\nAgent rules"
+
+
+async def test_claude_code_attachment_uses_the_new_callers_instructions(
+    claude_sandbox: ClaudeSandbox,
+) -> None:
+    original = claude_sandbox.agent(system_prompt="Original rules")
+    await original(first_turn())
+    session_id = claude_sandbox.launches[0][1]
+    attached = claude_sandbox.agent(resume_session_id=session_id)
+    await attached(first_turn())
+    await original(followup_turn())
+    await attached(followup_turn())
+
+    _, attach, original_turn, attached_turn = claude_sandbox.launches
+    for command in (attach, attached_turn):
+        assert command[command.index("--append-system-prompt") + 1] == "Caller rules"
+    index = original_turn.index("--append-system-prompt")
+    assert original_turn[index + 1] == "Caller rules\n\nOriginal rules"
 
 
 @pytest.mark.parametrize("absent_root", [False, True], ids=["empty", "absent"])

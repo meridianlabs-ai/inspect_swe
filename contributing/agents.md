@@ -366,6 +366,8 @@ through the bridge (d4ae16b), and:
   carrier. Set them up on a fresh launch and reuse the saved instructions on
   resume. If a CLI needs a per-launch flag to preserve those instructions
   across compaction, pass the original text captured for that session (#203).
+  When Claude Code attaches by `resume_session_id` with fresh input, apply the
+  current task's system messages and the attaching agent's `system_prompt`.
   The bridge's system messages can already include the CLI's own prompt (#64);
 - if the CLI rebuilds environment-dependent parts of its system prompt on
   resume, pin the root system prompt to its first value (#142,

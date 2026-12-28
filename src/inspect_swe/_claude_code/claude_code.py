@@ -302,8 +302,9 @@ def claude_code(
         strict_mcp_config: Only use the MCP servers passed via `mcp_servers`
             and `bridged_tools` (Claude Code `--strict-mcp-config`), ignoring
             any other MCP configuration present in the sandbox.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For Claude Code, use the journal's UUID.
+        resume_session_id: Journal UUID to resume in headless mode only if the
+            active Inspect store has no session ID for this agent instance.
+            Task system messages and `system_prompt` apply on attachment.
         isolate_config_dir: Put settings and session journals in a separate
             directory for this session under the sandbox user's home. An
             explicit `CLAUDE_CONFIG_DIR` in `env` takes precedence.
@@ -340,7 +341,16 @@ def claude_code(
             "Code's classifier, so the eval would complete toolless."
         )
 
-    session_key = f"claude_code_session_id_{uuid.uuid4().hex}"
+    instance_id = uuid.uuid4().hex
+    session_key = f"claude_code_session_id_{instance_id}"
+    attachment_key = f"claude_code_attachment_id_{instance_id}"
+
+    def prompt_id(session_id: str) -> str:
+        # Two agents can share a journal without sharing caller instructions
+        # or the system prompt pinned by the bridge.
+        if session_id == resume_session_id:
+            return store().get(attachment_key, instance_id)
+        return session_id
 
     # each --resume rebuilds the system prompt from the current environment
     # (such as regenerated git status), busting
@@ -349,7 +359,9 @@ def claude_code(
     # its first-seen value (see systemprompt.py). Built once per agent
     # instance: the bridge caches filter dispatch by id(fn), and the lambda
     # reads the current sample's session ID, including after checkpoint restore.
-    pinned_filter = pin_system_prompt_filter(lambda: store().get(session_key), filter)
+    pinned_filter = pin_system_prompt_filter(
+        lambda: prompt_id(store().get(session_key)), filter
+    )
 
     # resolve plain Tools into specs once, so bad input fails at construction
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
@@ -572,11 +584,22 @@ def claude_code(
             else:
                 # The bridge replaces state.messages with Claude Code's prompt.
                 # Read the caller's original text before the first native turn.
-                appended_key = f"claude_code_appended_system_prompt:{session_id}"
-                appended_system: list[str] | None = store().get(appended_key)
+                if session_id == resume_session_id:
+                    attachment_id = cp.track(
+                        "claude_code_attachment_id",
+                        lambda: attachment_id,
+                        prompt_id(session_id),
+                    )
+                    store().set(attachment_key, attachment_id)
+                appended_key = (
+                    f"claude_code_appended_system_prompt:{prompt_id(session_id)}"
+                )
+                appended_system: list[str] | None = (
+                    store().get(appended_key) if continuing else None
+                )
                 if appended_system is None:
                     appended_system = system_texts(
-                        [] if resuming else state.messages,
+                        [] if continuing else state.messages,
                         system_prompt,
                     )
                 appended_system = cp.track(
