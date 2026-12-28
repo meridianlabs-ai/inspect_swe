@@ -9,8 +9,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from inspect_ai.agent import Agent, AgentAttempts, AgentState
+from inspect_ai.agent._bridge.context import bridged_request_scope
 from inspect_ai.log._transcript import Transcript, init_transcript
-from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageUser,
+    GenerateConfig,
+    GenerateInput,
+    get_model,
+)
 from inspect_ai.scorer import Score
 from inspect_ai.tool import MCPServerConfigHTTP
 from inspect_ai.util import (
@@ -25,6 +33,7 @@ from inspect_ai.util import (
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import claude_code
 from inspect_swe._claude_code import claude_code as adapter
+from inspect_swe._util.agentcontext import ModelFilter
 
 SAVED_ID = "18e430c0-c8b0-4370-bc9b-dc088173df61"
 
@@ -39,6 +48,7 @@ class ClaudeSandbox:
         self.sandbox.exec_remote.side_effect = self.exec_remote
         self.launches: list[list[str]] = []
         self.launch_envs: list[dict[str, str]] = []
+        self.bridge_filter: ModelFilter
         self.claude_help = ""
         self.on_launch = AsyncMock(return_value=0)
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
@@ -122,6 +132,7 @@ def claude_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ClaudeSan
     async def fake_bridge(
         state: AgentState, **kwargs: Any
     ) -> AsyncIterator[SimpleNamespace]:
+        stub.bridge_filter = kwargs["filter"]
         yield SimpleNamespace(
             state=state, port=kwargs["port"], mcp_server_configs=stub.mcp_server_configs
         )
@@ -417,6 +428,29 @@ async def test_claude_code_attachment_uses_the_new_callers_instructions(
     assert "--system-prompt-snapshot" not in original_turn
     index = original_turn.index("--append-system-prompt")
     assert original_turn[index + 1] == "Caller rules\n\nOriginal rules"
+
+
+async def test_claude_code_attachment_pins_its_own_system_prompt(
+    claude_sandbox: ClaudeSandbox,
+) -> None:
+    async def filtered_prompt(prompt: str) -> str:
+        # The journal replays the same first user message for both agents.
+        messages = first_turn().messages
+        messages[0] = ChatMessageSystem(content=prompt)
+        with bridged_request_scope("model"):
+            result = await claude_sandbox.bridge_filter(
+                get_model("mockllm/model"), messages, [], None, GenerateConfig()
+            )
+        if isinstance(result, GenerateInput):
+            messages = result.input
+        return messages[0].text
+
+    await claude_sandbox.agent()(first_turn())
+    assert await filtered_prompt("Original rules") == "Original rules"
+    session_id = claude_sandbox.launches[0][1]
+    await claude_sandbox.agent(resume_session_id=session_id)(first_turn())
+    assert await filtered_prompt("Attached rules") == "Attached rules"
+    assert await filtered_prompt("Changed environment") == "Attached rules"
 
 
 @pytest.mark.parametrize("absent_root", [False, True], ids=["empty", "absent"])
