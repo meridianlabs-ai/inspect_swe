@@ -1,6 +1,6 @@
-"""Async generator for consuming Claude Code's JSONL output stream.
+"""Async generator for consuming a subprocess's JSONL output stream.
 
-`claude_code_event_stream` wraps the raw `ExecRemoteProcess` event stream
+`jsonl_event_stream` wraps the raw `ExecRemoteProcess` event stream
 (which mixes `ExecStdout` / `ExecStderr` / `ExecCompleted`) and yields a
 tagged sequence with stdout already parsed into JSONL dicts. The caller
 gets a single `async for` loop and doesn't have to manage line-buffering
@@ -12,20 +12,24 @@ process was killed, so there is no exit status) raises `RuntimeError`.
 """
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 from inspect_ai.util import (
     ExecCompleted,
     ExecRemoteProcess,
+    ExecResult,
     ExecStderr,
     ExecStdout,
+    SandboxEnvironmentLimits,
 )
+from inspect_ai.util._subprocess import CircularByteBuffer
 
 
 @dataclass
 class JsonlEvent:
-    """A single parsed JSONL line from Claude Code's stdout."""
+    """A single parsed JSONL line from stdout."""
 
     raw: dict[str, Any]
     line: str
@@ -52,13 +56,13 @@ class ExitEvent:
     code: int
 
 
-ClaudeCodeStreamEvent = JsonlEvent | JsonlParseError | StderrEvent | ExitEvent
+JsonlStreamEvent = JsonlEvent | JsonlParseError | StderrEvent | ExitEvent
 
 
-async def claude_code_event_stream(
+async def jsonl_event_stream(
     proc: ExecRemoteProcess,
-) -> AsyncIterator[ClaudeCodeStreamEvent]:
-    """Yield parsed JSONL events + stderr + exit from a Claude Code subprocess.
+) -> AsyncIterator[JsonlStreamEvent]:
+    """Yield parsed JSONL events, stderr, and the subprocess exit event.
 
     Owns line-buffering across `ExecStdout` chunks and JSON parsing.
     Malformed lines surface as `JsonlParseError`; the caller decides how to
@@ -98,6 +102,36 @@ async def claude_code_event_stream(
 
     if not exited:
         raise RuntimeError(
-            "Claude Code process ended without reporting an exit status "
+            "Process ended without reporting an exit status "
             "(the process was killed before it completed)."
         )
+
+
+async def collect_jsonl_output(
+    proc: ExecRemoteProcess, on_event: Callable[[dict[str, Any]], None]
+) -> ExecResult[str]:
+    """Collect bounded diagnostics and deliver JSON objects as they arrive."""
+    output_limit = SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE
+    stdout = CircularByteBuffer(output_limit)
+    stderr = CircularByteBuffer(output_limit)
+    exit_code = 0
+    try:
+        async for event in jsonl_event_stream(proc):
+            if isinstance(event, (JsonlEvent, JsonlParseError)):
+                stdout.write((event.line + "\n").encode())
+                if isinstance(event, JsonlEvent) and isinstance(event.raw, dict):
+                    on_event(event.raw)
+            elif isinstance(event, StderrEvent):
+                stderr.write(event.data.encode())
+            elif isinstance(event, ExitEvent):
+                exit_code = event.code
+    except TimeoutError:
+        # A poll timeout can escape the iterator while the CLI is still running.
+        await proc.kill()
+        raise
+    return ExecResult(
+        success=exit_code == 0,
+        returncode=exit_code,
+        stdout=stdout.getvalue().decode(errors="replace"),
+        stderr=stderr.getvalue().decode(errors="replace"),
+    )

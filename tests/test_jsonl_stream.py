@@ -1,8 +1,8 @@
-"""Tests for `claude_code_event_stream`'s exit-status contract.
+"""Tests for `jsonl_event_stream`'s exit-status contract.
 
-`claude_code()` initialises its exit code to 0 and only an `ExitEvent`
-overwrites it, so the stream's promise of exactly one `ExitEvent` is what
-stands between a killed Claude Code process and a scored sample. inspect_ai's
+`claude_code()` and `codex_cli()` initialise their exit codes to 0. An
+`ExitEvent` overwrites the code, so requiring that event prevents a killed
+agent process from being treated as a scored sample. inspect_ai's
 `ExecRemoteProcess` stops iterating without an `ExecCompleted` when the
 process was killed (`kill()` discards output), so the stream has to treat a
 missing `ExecCompleted` as an error rather than fall through silently.
@@ -18,12 +18,12 @@ from inspect_ai.util import (
     ExecStderr,
     ExecStdout,
 )
-from inspect_swe._claude_code._events.stream import (
-    ClaudeCodeStreamEvent,
+from inspect_swe._util.jsonl_stream import (
     ExitEvent,
     JsonlEvent,
+    JsonlStreamEvent,
     StderrEvent,
-    claude_code_event_stream,
+    jsonl_event_stream,
 )
 
 
@@ -46,9 +46,9 @@ class _FakeProcess:
         raise StopAsyncIteration
 
 
-async def _drain(events: list[ExecOutput]) -> list[ClaudeCodeStreamEvent]:
+async def _drain(events: list[ExecOutput]) -> list[JsonlStreamEvent]:
     proc = cast(ExecRemoteProcess, _FakeProcess(events))
-    return [event async for event in claude_code_event_stream(proc)]
+    return [event async for event in jsonl_event_stream(proc)]
 
 
 _INIT_LINE = '{"type": "system", "subtype": "init"}\n'
@@ -102,9 +102,9 @@ async def test_events_before_the_missing_exit_status_are_still_delivered() -> No
         ExecRemoteProcess,
         _FakeProcess([ExecStdout(data=_INIT_LINE), ExecStderr(data="killed\n")]),
     )
-    seen: list[ClaudeCodeStreamEvent] = []
+    seen: list[JsonlStreamEvent] = []
     with pytest.raises(RuntimeError):
-        async for event in claude_code_event_stream(proc):
+        async for event in jsonl_event_stream(proc):
             seen.append(event)
 
     assert seen == [

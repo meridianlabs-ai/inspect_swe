@@ -593,7 +593,9 @@ def test_codex_cli_probes_its_version_once(tmp_path: Path, version: str) -> None
 
     @asynccontextmanager
     async def fake_checkpointer() -> AsyncIterator[SimpleNamespace]:
-        yield SimpleNamespace(attempt="first")
+        yield SimpleNamespace(
+            attempt="first", track=lambda _key, _getter, initial: initial
+        )
 
     @asynccontextmanager
     async def fake_bridge(

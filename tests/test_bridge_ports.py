@@ -90,6 +90,8 @@ class _StubSandbox(SandboxEnvironment):
             return ExecResult(True, 0, "/tmp/pi-test\n", "")
         if cmd == ["bash", "-c", "pwd"]:
             return ExecResult(True, 0, "/workspace\n", "")
+        if cmd == ["bash", "-c", 'echo "$HOME"']:
+            return ExecResult(True, 0, "/home/agent\n", "")
         raise AssertionError(f"Unexpected pre-bridge sandbox exec: {cmd!r}")
 
     async def write_file(

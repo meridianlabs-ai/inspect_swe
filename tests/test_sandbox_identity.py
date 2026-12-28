@@ -10,6 +10,7 @@ it ran as.
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from re import escape
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple, overload
 from unittest.mock import AsyncMock
@@ -266,13 +267,13 @@ async def test_codex_cli_runs_as_the_scope_user(
     with sample() as stub, sandbox_identity(MEMBER, cwd=scope_cwd):
         options = await _launch(agent)
 
-    codex_home = f"{MEMBER_HOME}/.codex"
+    codex_home = options.env["CODEX_HOME"]
     assert (options.user, options.cwd) == (MEMBER, MEMBER_HOME)
     assert options.env["HOME"] == MEMBER_HOME
-    assert options.env["CODEX_HOME"] == codex_home
+    assert codex_home.startswith(f"{MEMBER_HOME}/.codex/inspect-")
     # config files written without a user take the scope's user at the proxy
     assert stub.writes == [
-        (f"{MEMBER_HOME}/AGENTS.md", MEMBER),
+        (f"{codex_home}/AGENTS.md", MEMBER),
         (f"{codex_home}/config.toml", MEMBER),
     ]
     assert {e.user for e in stub.member_execs()} == {MEMBER}
@@ -306,6 +307,34 @@ async def test_a_relative_home_dir_is_refused_in_a_scope(
     with sample():
         options = await _launch(agent)
     assert options.env["CODEX_HOME"] == ".codex"
+
+
+async def test_a_relative_codex_home_in_env_identifies_the_invalid_option(
+    bridge: list[dict[str, Any]],
+) -> None:
+    agent = codex_cli(model="mockllm/model", env={"CODEX_HOME": ".codex"})
+    with sample() as stub, sandbox_identity(MEMBER, cwd=MEMBER_HOME):
+        with pytest.raises(
+            SandboxIdentityError, match=escape("env={'CODEX_HOME': '.codex'}")
+        ):
+            await agent(_state())
+
+    assert stub.writes == []
+
+
+async def test_env_codex_home_takes_precedence_without_expanding_home_dir(
+    bridge: list[dict[str, Any]],
+) -> None:
+    codex_home = f"{MEMBER_HOME}/codex"
+    agent = codex_cli(
+        model="mockllm/model", home_dir="~/.codex", env={"CODEX_HOME": codex_home}
+    )
+    with sample() as stub, sandbox_identity(MEMBER, cwd=MEMBER_HOME):
+        options = await _launch(agent)
+
+    assert options.env["CODEX_HOME"] == codex_home
+    assert stub.writes == [(f"{codex_home}/config.toml", MEMBER)]
+    assert not any(e.cmd[-1].startswith("eval echo") for e in stub.execs)
 
 
 @pytest.mark.parametrize("make_agent", [claude_code, codex_cli])
