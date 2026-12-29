@@ -381,6 +381,23 @@ async def test_gemini_drains_stream_after_an_invalid_session_id(
     assert not any(key.startswith("gemini_cli_session_id_") for key in store().keys())
 
 
+async def test_gemini_retries_attachment_after_interrupted_setup(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    await gemini_cli(cwd=WORKSPACE)(first_turn())
+    [(_, home, sid)] = gemini_sandbox.launches
+    agent = gemini_cli(cwd=WORKSPACE, resume_session_id=sid)
+    gemini_sandbox.sandbox.write_file.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await agent(first_turn())
+    gemini_sandbox.sandbox.write_file.side_effect = gemini_sandbox.write_file
+    await agent(first_turn())
+    assert len(gemini_sandbox.launches) == 2
+    cmd, retry_home, retry_id = gemini_sandbox.launches[-1]
+    assert cmd[-3:] == ["--resume", sid, "First task"]
+    assert (retry_home, retry_id) == (home, sid)
+
+
 @pytest.mark.parametrize("managed_home", [False, True], ids=["caller-home", "managed"])
 async def test_gemini_attaches_to_an_existing_native_session(
     gemini_sandbox: GeminiSandbox, managed_home: bool

@@ -172,8 +172,9 @@ def gemini_cli(
               at least 7 days old
             - "x.x.x": Download and use a specific version
         debug: Trace all debug output.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For Gemini CLI, use the UUID stored in the session journal.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For Gemini CLI, use the UUID stored in the session journal.
     """
     # resolve centaur
     if centaur is True:
@@ -204,11 +205,8 @@ def gemini_cli(
             check_agent_launch_limits()
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        requested_session_id = (
-            resume_session_id if store().get(session_key) is None else None
-        )
         session_id = owned_session_id(
-            session_key, has_assistant_response, requested_session_id
+            session_key, has_assistant_response, resume_session_id
         )
         if centaur is False and has_assistant_response and session_id is None:
             raise missing_session_error("Gemini")
@@ -272,8 +270,6 @@ def gemini_cli(
                     user,
                     discover=gemini_home is None,
                 )
-                store().set(session_key, session_id)
-                store().set(home_key, gemini_home)
             elif gemini_home is None:
                 gemini_home = (
                     join_path(managed_homes, uuid4().hex)
@@ -412,6 +408,11 @@ def gemini_cli(
                             concurrency=False,
                         ),
                     )
+
+                    # A tool deadline during setup must leave attachment eligible.
+                    if session_id is not None:
+                        store().set(session_key, session_id)
+                        store().set(home_key, gemini_home)
 
                     reported_session_id = None
 
