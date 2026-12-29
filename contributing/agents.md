@@ -159,7 +159,7 @@ contain "inspect" as the model name.
 
 **A6. MUST: keep credentials out of the sandbox.**
 Follow the AGENTS.md credential boundary. Only the bridge's dummy key enters the
-sandbox (claude_code writes an `apiKeyHelper` for it). Real provider keys
+sandbox (claude_code passes an `apiKeyHelper` via `--settings`). Real provider keys
 never do. Real MCP credentials may cross the boundary for transport but must
 stay out of every path the model or its tools can read: no config file in the
 workspace, and no env var a `bash` tool can print. *Verify:* `grep` the
@@ -366,6 +366,8 @@ through the bridge (d4ae16b), and:
   carrier. Set them up on a fresh launch and reuse the saved instructions on
   resume. If a CLI needs a per-launch flag to preserve those instructions
   across compaction, pass the original text captured for that session (#203).
+  When Claude Code attaches by `resume_session_id` with fresh input, apply the
+  current task's system messages and the attaching agent's `system_prompt`.
   The bridge's system messages can already include the CLI's own prompt (#64);
 - if the CLI rebuilds environment-dependent parts of its system prompt on
   resume, pin the root system prompt to its first value (#142,
