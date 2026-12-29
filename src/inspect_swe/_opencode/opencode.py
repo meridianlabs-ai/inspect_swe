@@ -38,6 +38,7 @@ from inspect_swe._util.mcp_ready import (
     wait_for_mcp_endpoints,
 )
 from inspect_swe._util.messages import build_user_prompt, system_texts
+from inspect_swe._util.path import join_path
 from inspect_swe._util.sandbox import (
     check_agent_launch_limits,
     next_bridge_port,
@@ -484,8 +485,9 @@ def opencode(
             opencode's title generation. An empty string makes opencode use
             the first 50 characters of the prompt as the title (also without
             a model call).
-        resume_session_id: Native session ID to resume on the first headless
-            call. For OpenCode, use the `ses_` ID.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For OpenCode, use the `ses_` ID.
     """
     resume_session_id = validate_resume_session_id(
         resume_session_id,
@@ -560,14 +562,17 @@ def opencode(
             # resolve working directory (home dir if sandbox default is '/')
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
 
-            sandbox_home = await resolve_sandbox_home(
-                sbox, user, (env or {}).get("HOME")
+            sandbox_home = join_path(
+                agent_cwd,
+                await resolve_sandbox_home(sbox, user, (env or {}).get("HOME")),
             )
             storage_env = {"HOME": sandbox_home} | {
                 key: value
                 for key, value in (env or {}).items()
                 if key in ("XDG_DATA_HOME", "OPENCODE_DB")
             }
+            if data_home := storage_env.get("XDG_DATA_HOME"):
+                storage_env["XDG_DATA_HOME"] = join_path(agent_cwd, data_home)
             opencode_config_dir = f"{sandbox_home}/.config/opencode"
             instructions_dir = f"{opencode_config_dir}/inspect-instructions"
 
@@ -575,11 +580,8 @@ def opencode(
             session_id: str | None = None
             if centaur is False:
                 prompt, has_assistant_response = build_user_prompt(state.messages)
-                requested_session_id = (
-                    resume_session_id if store().get(session_key) is None else None
-                )
                 session_id = owned_session_id(
-                    session_key, has_assistant_response, requested_session_id
+                    session_key, has_assistant_response, resume_session_id
                 )
                 if has_assistant_response or session_id is not None:
                     await _require_session(
@@ -698,13 +700,21 @@ def opencode(
             if centaur is False:
                 cmd.append("--dangerously-skip-permissions")
                 # A running OpenCode service keeps its own bridge environment.
-                help_result = await sbox.exec(
-                    [opencode_binary, "run", "--help"],
-                    cwd=agent_cwd,
-                    env=agent_env,
-                    user=user,
-                )
-                if help_result.success and "--standalone" in help_result.stdout:
+                probe_key = f"opencode_standalone:{sandbox}:{opencode_binary}"
+                standalone = store().get(probe_key)
+                if standalone is None:
+                    help_result = await sbox.exec(
+                        [opencode_binary, "run", "--help"],
+                        cwd=agent_cwd,
+                        env=agent_env,
+                        user=user,
+                    )
+                    standalone = (
+                        help_result.success and "--standalone" in help_result.stdout
+                    )
+                    if help_result.success:
+                        store().set(probe_key, standalone)
+                if standalone:
                     cmd.append("--standalone")
 
             # Compute bridged HTTP configs once at the outer scope so both the

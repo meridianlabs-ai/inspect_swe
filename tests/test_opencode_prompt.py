@@ -177,24 +177,56 @@ def test_prompt_is_delivered_on_stdin_not_argv(opencode_sandbox: FakeSandbox) ->
     assert list(sbox.written) == [sbox.config_path(0)]
 
 
+@pytest.mark.parametrize("supported", [True, False])
 def test_headless_launch_uses_private_server_when_supported(
-    opencode_sandbox: FakeSandbox,
+    opencode_sandbox: FakeSandbox, supported: bool
 ) -> None:
     sbox = opencode_sandbox
     messages = [ChatMessageUser(content=PROMPT)]
-    run_opencode(sbox, messages)
-    sbox.run_help = "  --standalone    Run with a private server"
+    if supported:
+        sbox.run_help = "  --standalone    Run with a private server"
     run_opencode(sbox, messages, user="worker", env={"HOME": "/home/worker"})
-    assert "--standalone" not in sbox.exec_remote_calls[0]["cmd"]
-    assert "--standalone" in sbox.exec_remote_calls[1]["cmd"]
-    probe = sbox.help_options[1]
-    launch = sbox.exec_remote_calls[1]["options"]
+    assert ("--standalone" in sbox.exec_remote_calls[0]["cmd"]) == supported
+    [probe] = sbox.help_options
+    launch = sbox.exec_remote_calls[0]["options"]
     assert (probe["cwd"], probe["env"], probe["user"]) == (
         launch.cwd,
         launch.env,
         launch.user,
     )
     assert probe["env"]["PATH"].startswith("/opt/node/bin:")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_standalone_probe_runs_once_per_binary(
+    opencode_sandbox: FakeSandbox, supported: bool
+) -> None:
+    sbox = opencode_sandbox
+    sbox.run_help = "--standalone" if supported else ""
+    with pytest.raises(RuntimeError, match="session .* is missing"):
+        run_opencode(
+            sbox, [ChatMessageUser(content=PROMPT)], resume_session_id="ses_missing"
+        )
+    assert not sbox.help_options
+    for _ in range(2):
+        run_opencode(sbox, [ChatMessageUser(content=PROMPT)])
+        assert ("--standalone" in sbox.exec_remote_calls[-1]["cmd"]) == supported
+    assert len(sbox.help_options) == 1
+
+
+def test_relative_profile_is_resolved_before_launch(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    sbox = opencode_sandbox
+    run_opencode(
+        sbox,
+        [ChatMessageUser(content=PROMPT)],
+        env={"HOME": "profile", "XDG_DATA_HOME": "data"},
+    )
+    env = sbox.exec_remote_calls[0]["options"].env
+    assert env["HOME"] == "/root/profile"
+    assert env["XDG_DATA_HOME"] == "/root/data"
+    assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
 
 
 def test_instructions_are_reused_across_owned_and_explicit_resumes(
@@ -233,11 +265,20 @@ def test_instructions_are_reused_across_owned_and_explicit_resumes(
     assert [p for p in sbox.written if Path(p).suffix == ".md"] == [path]
 
 
-def test_explicit_session_id_is_used_only_on_the_first_call(
+def test_explicit_session_id_is_eligible_until_launch(
     opencode_sandbox: FakeSandbox,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     run_opencode(opencode_sandbox, [ChatMessageUser(content="Original")])
     agent = opencode_module.opencode(resume_session_id="ses_fake1")
+
+    async def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(opencode_sandbox, "write_file", interrupt)
+        with pytest.raises(TimeoutError):
+            anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Attach")]))
     anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Attach")]))
     fresh = ChatMessageUser(content="Start fresh")
     anyio.run(agent, AgentState(messages=[fresh]))
@@ -512,14 +553,13 @@ def test_resume_rechecks_state_immediately_before_launch(
     if stage == "setup":
         agent = opencode_module.opencode(system_prompt="Keep these rules.")
         anyio.run(agent, initial)
-        exec_original = sbox.exec
+        write_original = sbox.write_file
 
-        async def exec_during_setup(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
-            if cmd[1:] == ["run", "--help"]:
-                remove_state()
-            return await exec_original(cmd, **kwargs)
+        async def write_during_setup(path: str, contents: str, **kwargs: Any) -> None:
+            await write_original(path, contents, **kwargs)
+            remove_state()
 
-        monkeypatch.setattr(sbox, "exec", exec_during_setup)
+        monkeypatch.setattr(sbox, "write_file", write_during_setup)
         state = AgentState(
             messages=[first, ChatMessageAssistant(content="Done"), first]
         )
