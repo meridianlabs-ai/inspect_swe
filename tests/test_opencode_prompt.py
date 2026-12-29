@@ -21,6 +21,7 @@ import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -42,22 +43,30 @@ PROMPT = 'Write the opposite of the word "left".\n\nAnswer with one word'
 class FakeSandbox:
     def __init__(self) -> None:
         self.exec_remote_calls: list[dict[str, Any]] = []
+        self.user: str | None = None
         self.written: dict[str, str] = {}
         self.links: dict[str, str] = {}
         self.sessions: set[str] = set()
         self.sqlite_cwd: Path | None = None
         self.run_help = ""
+        self.help_success = True
+        self.link_success = True
         self.help_options: list[dict[str, Any]] = []
         self.omit_session = False
         self.reported_session: str | None = None
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        assert kwargs.get("user") == self.user
         if cmd[:2] == ["bash", "-c"] and "HOME" in cmd[2]:
             return ExecResult(True, 0, "/root\n", "")
         if cmd[1:] == ["run", "--help"]:
             self.help_options.append(kwargs)
-            return ExecResult(True, 0, self.run_help, "")
+            return ExecResult(
+                self.help_success, 0 if self.help_success else 1, self.run_help, ""
+            )
         if cmd[0] == "python3":
+            assert cmd[1:3] == ["-I", "-c"]
+            assert "?mode=ro" in cmd[3]
             if self.sqlite_cwd is not None:
                 probe = subprocess.run(
                     cmd,
@@ -76,6 +85,8 @@ class FakeSandbox:
             exists = cmd[-1] in self.sessions
             return ExecResult(exists, 0 if exists else 3, "", "")
         if cmd[0] == "ln":
+            if not self.link_success:
+                return ExecResult(False, 1, "", "File exists")
             self.links[cmd[-1]] = cmd[-2]
         if cmd[0] == "readlink":
             target = self.links.get(cmd[1])
@@ -90,11 +101,13 @@ class FakeSandbox:
     async def write_file(
         self, path: str, contents: str, *, user: str | None = None
     ) -> None:
+        assert user == self.user
         self.written[path] = contents
 
     async def exec_remote(
         self, cmd: list[str], options: ExecRemoteAwaitableOptions, stream: bool
     ) -> ExecResult[str]:
+        assert options.user == self.user
         assert options.env is not None
         config = json.loads(self.written[options.env["OPENCODE_CONFIG"]])
         self.exec_remote_calls.append(
@@ -160,6 +173,56 @@ def run_opencode(sbox: FakeSandbox, messages: list[Any], **kwargs: Any) -> FakeS
     return sbox
 
 
+def test_rejects_invalid_or_interactive_attachment() -> None:
+    with pytest.raises(ValueError, match="valid native session ID"):
+        opencode_module.opencode(resume_session_id="ses_../other")
+    with pytest.raises(ValueError, match="headless"):
+        opencode_module.opencode(centaur=True, resume_session_id="ses_existing")
+
+
+@pytest.mark.parametrize("after_setup", [False, True])
+def test_checks_limits_before_setup_and_dispatch(
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch, after_setup: bool
+) -> None:
+    stop = RuntimeError("launch blocked")
+    check = Mock(side_effect=[None, stop] if after_setup else [stop])
+    monkeypatch.setattr(opencode_module, "check_agent_launch_limits", check)
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)])
+    assert bool(opencode_sandbox.written) == after_setup
+    assert not opencode_sandbox.exec_remote_calls
+
+
+def test_failed_standalone_probe_is_retried(opencode_sandbox: FakeSandbox) -> None:
+    sbox = opencode_sandbox
+    sbox.help_success = False
+    messages = [ChatMessageUser(content=PROMPT)]
+    run_opencode(sbox, messages)
+    sbox.help_success = True
+    sbox.run_help = "  --standalone    Run with a private server"
+    run_opencode(sbox, messages)
+    assert "--standalone" not in sbox.exec_remote_calls[0]["cmd"]
+    assert "--standalone" in sbox.exec_remote_calls[1]["cmd"]
+
+
+@pytest.mark.parametrize("reported", [None, "invalid"])
+def test_fresh_launch_requires_native_id(
+    opencode_sandbox: FakeSandbox, reported: str | None
+) -> None:
+    opencode_sandbox.omit_session = reported is None
+    opencode_sandbox.reported_session = reported
+    with pytest.raises(RuntimeError, match="did not report its native session ID"):
+        run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)])
+
+
+def test_instruction_link_failure_is_reported(opencode_sandbox: FakeSandbox) -> None:
+    opencode_sandbox.link_success = False
+    with pytest.raises(RuntimeError, match="Cannot save instructions"):
+        run_opencode(
+            opencode_sandbox, [ChatMessageUser(content=PROMPT)], system_prompt="Rules"
+        )
+
+
 def test_prompt_is_delivered_on_stdin_not_argv(opencode_sandbox: FakeSandbox) -> None:
     sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)])
 
@@ -185,6 +248,7 @@ def test_headless_launch_uses_private_server_when_supported(
     messages = [ChatMessageUser(content=PROMPT)]
     if supported:
         sbox.run_help = "  --standalone    Run with a private server"
+    sbox.user = "worker"
     run_opencode(sbox, messages, user="worker", env={"HOME": "/home/worker"})
     assert ("--standalone" in sbox.exec_remote_calls[0]["cmd"]) == supported
     [probe] = sbox.help_options
@@ -304,6 +368,7 @@ def test_headless_session_keeps_caller_config_and_saved_instructions(
     opencode_sandbox: FakeSandbox, config_dir: str | None
 ) -> None:
     sbox = opencode_sandbox
+    sbox.user = "worker"
     custom_config = "/workspace/profile.json"
     settings = '{"permission": {"bash": "deny"}}'
     sbox.written[custom_config] = settings
@@ -314,12 +379,14 @@ def test_headless_session_keeps_caller_config_and_saved_instructions(
         sbox,
         [ChatMessageUser(content=PROMPT)],
         system_prompt="Original rules.",
+        user="worker",
         env=env,
     )
     run_opencode(
         sbox,
         [ChatMessageUser(content="Continue.")],
         resume_session_id="ses_fake1",
+        user="worker",
         env=env,
     )
     instructions = []
@@ -361,7 +428,7 @@ def test_headless_config_preserves_caller_inline_settings(
         )
 
 
-@pytest.mark.parametrize("removed", ["link", "file"])
+@pytest.mark.parametrize("removed", ["link", "file", "invalid-target"])
 def test_owned_resume_requires_original_instruction_carrier(
     opencode_sandbox: FakeSandbox, removed: str
 ) -> None:
@@ -372,6 +439,9 @@ def test_owned_resume_requires_original_instruction_carrier(
     (link,) = sbox.links
     if removed == "link":
         del sbox.links[link]
+    elif removed == "invalid-target":
+        sbox.links[link] = "../other.md"
+        sbox.written[f"{Path(link).parent}/../other.md"] = "Other rules"
     else:
         del sbox.written[str(Path(link).with_name(sbox.links[link]))]
     with pytest.raises(
@@ -565,6 +635,26 @@ def test_retry_resumes_the_first_attempt(
     assert sbox.config(0)["instructions"] == sbox.config(1)["instructions"]
 
 
+def test_resume_rejects_instruction_link_replaced_during_setup(
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sbox = opencode_sandbox
+    first = ChatMessageUser(content=PROMPT)
+    run_opencode(sbox, [first], system_prompt="Original")
+    run_opencode(sbox, [first], system_prompt="Other")
+    original, other = sbox.links
+    write = sbox.write_file
+
+    async def replace_link(path: str, contents: str, **kwargs: Any) -> None:
+        await write(path, contents, **kwargs)
+        sbox.links[original] = sbox.links[other]
+
+    monkeypatch.setattr(sbox, "write_file", replace_link)
+    with pytest.raises(RuntimeError, match="changed during setup"):
+        run_opencode(sbox, [first], resume_session_id="ses_fake1")
+    assert len(sbox.exec_remote_calls) == 2
+
+
 @pytest.mark.parametrize("removed", ["journal", "carrier"])
 @pytest.mark.parametrize("stage", ["setup", "retry-readiness"])
 def test_resume_rechecks_state_immediately_before_launch(
@@ -659,6 +749,19 @@ def test_explicit_session_checks_the_configured_sqlite_store(
         )
     assert len(sbox.exec_remote_calls) == 1
     assert not missing_db.exists()
+
+    database.rename(database.with_name(":memory:"))
+    with pytest.raises(RuntimeError, match="session ses_existing is missing"):
+        run_opencode(
+            sbox,
+            messages,
+            resume_session_id="ses_existing",
+            env=env | {"OPENCODE_DB": ":memory:"},
+        )
+    database.write_bytes(b"corrupt database")
+    with pytest.raises(RuntimeError, match="unable to check session ses_existing"):
+        run_opencode(sbox, messages, resume_session_id="ses_existing", env=env)
+    assert len(sbox.exec_remote_calls) == 1
 
 
 async def test_overlapping_launches_keep_their_own_bridge_configs(
