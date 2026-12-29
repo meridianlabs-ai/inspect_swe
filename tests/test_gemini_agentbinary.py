@@ -9,6 +9,7 @@ import anyio
 import pytest
 from inspect_ai.util import ExecResult, SandboxEnvironment
 from inspect_swe._gemini_cli import agentbinary
+from inspect_swe._util.sandbox import SANDBOX_INSTALL_DIR
 
 SANDBOX_GEMINI = "/usr/local/bin/gemini"
 
@@ -22,7 +23,7 @@ async def test_version_probe_keeps_registry_files_out_of_the_user_profile() -> N
     binary = await agentbinary.ensure_gemini_cli_installed(
         sandbox, "/bin/node", "0.74.1", "linux-x64", "agent"
     )
-    install_dir = f"{agentbinary.SANDBOX_INSTALL_DIR}/gemini-cli"
+    install_dir = f"{SANDBOX_INSTALL_DIR}/gemini-cli"
     sandbox.exec.assert_awaited_with(
         cmd=["/bin/node", binary, "--version"],
         user="agent",
