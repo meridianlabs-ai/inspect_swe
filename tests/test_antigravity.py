@@ -4,26 +4,40 @@ from __future__ import annotations
 
 import importlib
 import json
+import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TypedDict, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, create_autospec
 from uuid import UUID, uuid4
 
 import anyio
 import pytest
 from inspect_ai.agent import AgentState
-from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageUser,
+    ModelUsage,
+)
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP, MCPServerConfigStdio
-from inspect_ai.util import ExecResult, SandboxEnvironment, Store
+from inspect_ai.util import (
+    ExecResult,
+    LimitExceededError,
+    SandboxEnvironment,
+    Store,
+    token_limit,
+)
+from inspect_ai.util._limit import record_model_usage
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import antigravity
 from inspect_swe._antigravity import agentbinary
 from inspect_swe._antigravity.antigravity import (
     _SANDBOX_DUMMY_API_KEY,
     RunnerPayload,
+    _find_session_directory,
     _mcp_server_entries,
     _reported_conversation_id,
     _reported_view_file_arg_drift,
@@ -46,6 +60,7 @@ class AntigravitySandbox:
     async def exec(
         self, cmd: list[str], *, user: str | None, cwd: str | None = None
     ) -> ExecResult[str]:
+        assert user == self.private_user
         if cmd == ["bash", "-c", 'echo "$HOME"']:
             return ExecResult(True, 0, "/home/model\n", "")
         if cmd[:2] == ["test", "-f"]:
@@ -193,6 +208,34 @@ async def test_private_state_io_uses_sandbox_user(
     [(_, first_id), (continued, _)] = antigravity_sandbox.launches
     assert continued["conversation_id"] == first_id
     assert continued["system_instructions"] == "Caller rules"
+
+
+async def test_private_directories_keep_owner_only_permissions(
+    antigravity_sandbox: AntigravitySandbox,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = importlib.import_module("inspect_swe._antigravity.antigravity")
+    monkeypatch.setattr(
+        adapter, "resolve_sandbox_home", AsyncMock(return_value=str(tmp_path))
+    )
+    original = antigravity_sandbox.exec
+
+    async def execute(cmd: list[str], *, user: str | None) -> ExecResult[str]:
+        if cmd[0] == "mkdir":
+            subprocess.run(cmd, check=True, umask=0o022)
+        return await original(cmd, user=user)
+
+    monkeypatch.setattr(antigravity_sandbox, "exec", execute)
+    await antigravity(cwd="/workspace")(_first_turn("First"))
+    [(payload, _)] = antigravity_sandbox.launches
+    for path in (
+        tmp_path / ".antigravity",
+        tmp_path / ".antigravity-state",
+        Path(payload["app_data_dir"]),
+        Path(payload["save_dir"]).parent,
+    ):
+        assert path.stat().st_mode & 0o777 == 0o700
 
 
 async def test_session_lookup_surfaces_inspection_error(
@@ -374,6 +417,57 @@ async def test_refuses_invalid_explicit_session_location(
     with pytest.raises(RuntimeError, match="ambiguous" if duplicate else "missing"):
         await attached(_first_turn("New task"))
     assert not antigravity_sandbox.launches
+
+
+async def test_antigravity_skips_setup_at_reached_token_limit(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    with token_limit(1):
+        record_model_usage(ModelUsage(input_tokens=1, total_tokens=1))
+        with pytest.raises(LimitExceededError, match="Token limit reached"):
+            await antigravity(cwd="/workspace")(_first_turn("First task"))
+    assert not antigravity_sandbox.files
+    assert not antigravity_sandbox.launches
+
+
+async def test_antigravity_checks_limits_again_before_dispatch(
+    antigravity_sandbox: AntigravitySandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = importlib.import_module("inspect_swe._antigravity.antigravity")
+    monkeypatch.setattr(
+        adapter,
+        "check_agent_launch_limits",
+        Mock(side_effect=[None, RuntimeError("launch blocked")]),
+    )
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        await antigravity(cwd="/workspace")(_first_turn("First task"))
+    assert not antigravity_sandbox.launches
+
+
+async def test_session_lookup_matches_only_the_conversation_database(
+    tmp_path: Path,
+) -> None:
+    session_id = uuid4().hex
+    root = tmp_path / "session"
+    for directory in ("owner/session", "owner/other", "session", "other/extra/session"):
+        (root / directory).mkdir(parents=True, exist_ok=True)
+        (root / directory / f"{session_id}.db").write_text("")
+
+    (root / "other/session").mkdir()
+    (root / "other/session" / f"{session_id}.db").mkdir()
+    (root / "other/session" / "unrelated.db").touch()
+
+    async def exec_local(cmd: list[str], *, user: str | None) -> ExecResult[str]:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return ExecResult(
+            result.returncode == 0, result.returncode, result.stdout, result.stderr
+        )
+
+    sandbox = create_autospec(SandboxEnvironment, instance=True)
+    sandbox.exec.side_effect = exec_local
+    assert (
+        await _find_session_directory(sandbox, str(root), session_id, None) == "owner"
+    )
 
 
 @pytest.mark.parametrize(

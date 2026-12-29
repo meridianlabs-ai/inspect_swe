@@ -368,7 +368,9 @@ def antigravity(
         # and writing .antigravity/ there (or presenting it as HOME) would
         # leak agent state into the repository under evaluation.
         sandbox_home = await resolve_sandbox_home(sbox, user)
-        state_root = join_path(sandbox_home, f"{_STATE_DIRECTORY_NAME}/session")
+        data_root = join_path(sandbox_home, _DATA_DIRECTORY_NAME)
+        state_home = join_path(sandbox_home, _STATE_DIRECTORY_NAME)
+        state_root = join_path(state_home, "session")
         if conversation_id is not None:
             directory_id = await _find_session_directory(
                 sbox, state_root, conversation_id, user
@@ -376,7 +378,7 @@ def antigravity(
         else:
             directory_id = uuid4().hex
 
-        data_dir = join_path(sandbox_home, f"{_DATA_DIRECTORY_NAME}/{directory_id}")
+        data_dir = join_path(data_root, directory_id)
         state_dir = join_path(state_root, directory_id)
         save_dir = join_path(state_dir, "session")
         runner_path = join_path(state_dir, _RUNNER_FILE)
@@ -460,9 +462,13 @@ def antigravity(
             # directory) and the agent process is model-controlled anyway; none
             # is attempted. What matters is the split: view_file is confined to
             # data_dir, and everything we write goes to state_dir.
-            for directory, label in ((data_dir, "data"), (state_dir, "state")):
+            # mkdir -p applies the mode only to explicit operands.
+            for root, directory, label in (
+                (data_root, data_dir, "data"),
+                (state_home, state_dir, "state"),
+            ):
                 mkdir = await sbox.exec(
-                    ["mkdir", "-p", "-m", "0700", directory], user=user
+                    ["mkdir", "-p", "-m", "0700", root, directory], user=user
                 )
                 if not mkdir.success:
                     raise RuntimeError(
