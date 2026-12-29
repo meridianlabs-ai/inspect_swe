@@ -59,12 +59,6 @@ class GeminiSandbox:
         if cmd[:2] == ["test", "-f"]:
             exists = cmd[2] in self.files
             return ExecResult(exists, int(not exists), "", "")
-        if cmd[0] == "readlink":
-            target = self.session_roots.get(cmd[1])
-            return ExecResult(target is not None, int(target is None), target or "", "")
-        if cmd[0] == "cp":
-            self.files[f"{cmd[2]}/GEMINI.md"] = self.files[cmd[1]]
-            return ExecResult(True, 0, "", "")
         if cmd[0] == "ln":
             self.session_roots[cmd[-1]] = cmd[-2]
             return ExecResult(True, 0, "", "")
@@ -82,6 +76,11 @@ class GeminiSandbox:
             }
             return ExecResult(True, 0, json.dumps(sorted(homes)), "")
         return ExecResult(True, 0, "/home/user", "")
+
+    async def read_file(self, file: str, **kwargs: Any) -> str:
+        if file not in self.files:
+            raise FileNotFoundError(file)
+        return self.files[file]
 
     async def write_file(self, file: str, contents: str, **kwargs: Any) -> None:
         self.files[file] = contents
@@ -114,6 +113,7 @@ def gemini_sandbox(monkeypatch: pytest.MonkeyPatch) -> GeminiSandbox:
     stub = GeminiSandbox()
     sandbox = stub.sandbox
     sandbox.exec.side_effect = stub.exec
+    sandbox.read_file.side_effect = stub.read_file
     sandbox.write_file.side_effect = stub.write_file
     sandbox.exec_remote.side_effect = stub.exec_remote
 
@@ -181,36 +181,113 @@ async def test_gemini_preserves_existing_profile(
     monkeypatch.setattr(adapter, "_run_gemini_cli_centaur", run_centaur)
     home = f"{WORKSPACE}/existing profile"
     settings = f"{home}/.gemini/settings.json"
-    original = '{"hooks":{},"ui":{"theme":"Default"}}'
+    original = json.dumps(
+        {
+            "tools": {"exclude": ["run_shell_command"]},
+            "privacy": {"usageStatisticsEnabled": True, "other": True},
+            "security": {"auth": {"selectedType": "oauth-personal"}, "other": True},
+            "hooks": {"BeforeAgent": []},
+            "mcpServers": {"profile": {"command": "serve"}},
+        }
+    )
     gemini_sandbox.files[settings] = original
+    memory = f"{home}/.gemini/GEMINI.md"
+    gemini_sandbox.files[memory] = "Profile instructions"
     agent = gemini_cli(
-        cwd=WORKSPACE, env={"GEMINI_CLI_HOME": "existing profile"}, centaur=centaur
+        cwd=WORKSPACE,
+        env={"GEMINI_CLI_HOME": "existing profile"},
+        centaur=centaur,
+        mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
     )
     await agent(first_turn())
+    await agent(followup_turn())
     assert gemini_sandbox.files[settings] == original
+    assert gemini_sandbox.files[memory] == "Profile instructions"
     if centaur:
-        launch = run_centaur.call_args.kwargs["agent_env"]["GEMINI_CLI_HOME"]
+        first_call, second_call = run_centaur.await_args_list
+        launch = first_call.kwargs["agent_env"]["GEMINI_CLI_HOME"]
+        assert second_call.kwargs["agent_env"]["GEMINI_CLI_HOME"] == launch
     else:
-        await agent(followup_turn())
-        assert gemini_sandbox.files[settings] == original
-        (first, second) = gemini_sandbox.launches
-        assert first[2] == second[2]
-        launch = second[1]
+        first, second = gemini_sandbox.launches
+        assert first[1:] == second[1:]
+        launch = first[1]
     assert (
         gemini_sandbox.session_roots[f"{launch}/.gemini/tmp"] == f"{home}/.gemini/tmp"
     )
     generated = json.loads(gemini_sandbox.files[f"{launch}/.gemini/settings.json"])
-    assert generated["privacy"]["usageStatisticsEnabled"] is False
+    assert generated["tools"]["exclude"] == ["run_shell_command"]
+    assert generated["hooks"] == {"BeforeAgent": []}
+    assert generated["privacy"] == {"usageStatisticsEnabled": False, "other": True}
+    assert generated["security"] == {
+        "auth": {"selectedType": "gemini-api-key"},
+        "other": True,
+    }
+    assert set(generated["mcpServers"]) == {"bridge", "profile"}
+    assert (
+        gemini_sandbox.files[f"{launch}/.gemini/GEMINI.md"]
+        == "Profile instructions\n\nCaller rules"
+    )
+
+
+async def test_gemini_empty_profile_stays_in_one_launch_home(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    env = {"GEMINI_CLI_HOME": CALLER_HOME}
+    agent = gemini_cli(cwd=WORKSPACE, env=env, user="agent")
+    await agent(first_turn())
+    await agent(followup_turn())
+    [(cmd, home, sid), (_, resumed, _)] = gemini_sandbox.launches
+    await gemini_cli(cwd=WORKSPACE, env=env, user="agent", resume_session_id=sid)(
+        first_turn()
+    )
+    assert home == resumed == gemini_sandbox.launches[-1][1]
+    assert home != CALLER_HOME
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json"
+    assert f"{CALLER_HOME}/.gemini/settings.json" not in gemini_sandbox.writes
+    sb = gemini_sandbox.sandbox
+    for write in sb.write_file.await_args_list:
+        assert write.kwargs["user"] == "agent"
+    commands = [
+        call
+        for call in sb.exec.await_args_list
+        if call.args and call.args[0][0] in ("ln", "/bin/node")
+    ]
+    assert {call.args[0][0] for call in commands} == {"ln", "/bin/node"}
+    for call in commands:
+        assert call.kwargs["user"] == "agent"
+        if call.args[0][0] == "ln":
+            assert "-sfnT" in call.args[0]
+
+
+async def test_gemini_centaur_quotes_home_and_uses_text(
+    gemini_sandbox: GeminiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_centaur = AsyncMock()
+    monkeypatch.setattr(adapter, "run_centaur", run_centaur)
+    await gemini_cli(cwd=WORKSPACE, centaur=True, env={"GEMINI_CLI_HOME": "a $home"})(
+        first_turn()
+    )
+    [call] = run_centaur.await_args_list
+    bashrc = call.args[2]
+    assert "export GEMINI_CLI_HOME='/workspace/a $home/.gemini/inspect'" in bashrc
+    assert "--output-format text" in bashrc
 
 
 async def test_gemini_relative_home_is_anchored_to_the_workspace(
     gemini_sandbox: GeminiSandbox,
 ) -> None:
+    gemini_sandbox.files[f"{WORKSPACE}/relative/.gemini/settings.json"] = (
+        '{"tools":{"exclude":["run_shell_command"]}}'
+    )
     await gemini_cli(cwd=WORKSPACE, env={"HOME": "relative"})(first_turn())
     [launch] = gemini_sandbox.sandbox.exec_remote.await_args_list
     env = launch.kwargs["options"].env
     assert env["HOME"] == f"{WORKSPACE}/relative"
     assert env["GEMINI_CLI_HOME"].startswith(f"{WORKSPACE}/relative/.inspect-gemini/")
+    settings = json.loads(
+        gemini_sandbox.files[env["GEMINI_CLI_HOME"] + "/.gemini/settings.json"]
+    )
+    assert settings["tools"]["exclude"] == ["run_shell_command"]
 
 
 async def test_gemini_empty_home_preserves_the_detected_home(
@@ -346,10 +423,11 @@ async def test_gemini_centaur_reuses_its_home_on_followup(
     first, followup = run_centaur.await_args_list
     home = first.kwargs["agent_env"]["GEMINI_CLI_HOME"]
     launch = followup.kwargs["agent_env"]["GEMINI_CLI_HOME"]
+    assert home == launch == "/home/user/.gemini/inspect"
     assert (
-        gemini_sandbox.session_roots[f"{launch}/.gemini/tmp"] == f"{home}/.gemini/tmp"
+        gemini_sandbox.session_roots[f"{launch}/.gemini/tmp"]
+        == "/home/user/.gemini/tmp"
     )
-    assert gemini_sandbox.files[f"{launch}/.gemini/GEMINI.md"] == "Caller rules"
     carrier = f"{home}/.gemini/GEMINI.md"
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Caller rules"
@@ -369,15 +447,7 @@ async def test_gemini_centaur_stages_rules_with_existing_transcript(
     first, second = run_centaur.await_args_list
     first_home = first.kwargs["agent_env"]["GEMINI_CLI_HOME"]
     second_home = second.kwargs["agent_env"]["GEMINI_CLI_HOME"]
-    assert (
-        gemini_sandbox.session_roots[f"{second_home}/.gemini/tmp"]
-        == f"{first_home}/.gemini/tmp"
-    )
-    assert (
-        gemini_sandbox.files[f"{second_home}/.gemini/GEMINI.md"]
-        == "Instructions observed by the bridge"
-    )
-    assert first_home == (home or "/home/user")
+    assert first_home == second_home == f"{home or '/home/user'}/.gemini/inspect"
     carrier = f"{first_home}/.gemini/GEMINI.md"
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Instructions observed by the bridge"
@@ -479,12 +549,7 @@ async def test_gemini_attaches_to_an_existing_native_session(
 
     cmd, attached_home, attached_sid = gemini_sandbox.launches[-1]
     assert attached_sid == sid
-    assert (
-        gemini_sandbox.session_roots.get(
-            f"{attached_home}/.gemini/tmp", f"{attached_home}/.gemini/tmp"
-        )
-        == f"{home}/.gemini/tmp"
-    )
+    assert attached_home == home
     assert gemini_sandbox.files[f"{attached_home}/.gemini/GEMINI.md"] == "Caller rules"
     assert cmd[-3:] == ["--resume", sid, "First task"]
     assert gemini_sandbox.writes.count(f"{home}/.gemini/GEMINI.md") == 1
@@ -556,11 +621,11 @@ async def test_gemini_refuses_subagent_journals_before_launch(
     journal.write_text(json.dumps({"sessionId": sid, "kind": "subagent"}) + "\n")
 
     async def inspect_journal(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
-        if cmd[0] != "/bin/node":
+        if cmd[0] == "/bin/node":
+            cmd = [node, *cmd[1:]]
+        elif cmd[0] not in ("mkdir", "ln"):
             return await gemini_sandbox.exec(cmd, **kwargs)
-        result = await anyio.run_process(
-            [node, *cmd[1:]], cwd=kwargs["cwd"], check=False
-        )
+        result = await anyio.run_process(cmd, cwd=workspace, check=False)
         return ExecResult(
             result.returncode == 0,
             result.returncode,
@@ -579,7 +644,14 @@ async def test_gemini_refuses_subagent_journals_before_launch(
     assert not gemini_sandbox.launches
 
     journal.write_text(json.dumps({"sessionId": sid} | metadata) + "\n")
+    target = home / ".gemini/inspect/.gemini/tmp"
+    target.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Cannot link Gemini sessions"):
+        await agent(first_turn())
+    assert not gemini_sandbox.launches
+    target.rmdir()
     await agent(first_turn())
+    assert target.resolve() == project.parent
     assert gemini_sandbox.launches[-1][0][-3:] == ["--resume", sid, "First task"]
 
 

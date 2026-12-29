@@ -280,29 +280,55 @@ def gemini_cli(
                     else sandbox_home
                 )
 
+            # A selected profile supplies settings and instructions even when
+            # the session itself lives in a private, per-conversation home.
+            profile = None
             launch_home = gemini_home
             if configured_home or centaur:
-                launch_home = await _launch_home(sbox, gemini_home, user)
+                profile = join_path(gemini_home, ".gemini")
+                launch_home = join_path(profile, "inspect")
+            elif env.get("HOME"):
+                profile = join_path(sandbox_home, ".gemini")
 
-            # write settings.json: disable Clearcut usage-statistics telemetry
-            # (on by default; only disable is via this settings key — env
-            # vars / DO_NOT_TRACK are not honoured) and register MCP servers
-            settings_json = build_gemini_settings(all_mcp_servers)
-            gemini_settings_dir = join_path(launch_home, ".gemini")
+            settings_dir = join_path(launch_home, ".gemini")
+            settings = {}
+            if profile:
+                await _link_profile(
+                    sbox,
+                    profile,
+                    settings_dir,
+                    user,
+                    link_sessions=launch_home != gemini_home,
+                )
+                original = await _profile_file(
+                    sbox, join_path(profile, "settings.json"), user
+                )
+                if original is not None:
+                    settings = json.loads(original)
             await sbox.write_file(
-                join_path(gemini_settings_dir, "settings.json"),
-                settings_json,
+                join_path(settings_dir, "settings.json"),
+                build_gemini_settings(all_mcp_servers, settings),
                 user=user,
             )
 
             # The bridge can put Gemini's own instructions back into state.messages.
-            if not resuming:
-                system_messages = system_texts(state.messages, system_prompt)
-                if system_messages:
+            # An external journal may predate Inspect's copy of the profile.
+            instructions = join_path(settings_dir, "GEMINI.md")
+            if not resuming or (
+                profile and await _profile_file(sbox, instructions, user) is None
+            ):
+                messages = (
+                    [] if resuming else system_texts(state.messages, system_prompt)
+                )
+                if profile:
+                    memory = await _profile_file(
+                        sbox, join_path(profile, "GEMINI.md"), user
+                    )
+                    if memory:
+                        messages.insert(0, memory.rstrip("\n"))
+                if messages or profile:
                     await sbox.write_file(
-                        join_path(gemini_settings_dir, "GEMINI.md"),
-                        "\n\n".join(system_messages),
-                        user=user,
+                        instructions, "\n\n".join(messages), user=user
                     )
 
             # build base command
@@ -490,42 +516,54 @@ def gemini_cli(
     return agent_with(execute, name=name, description=description)
 
 
-async def _launch_home(sandbox: SandboxEnvironment, home: str, user: str | None) -> str:
-    # Gemini reads settings and instructions relative to GEMINI_CLI_HOME.
-    # Keep bridge files separate from a populated profile, but point the
-    # CLI at the same project journals that we inspect before dispatch.
-    profile = join_path(home, ".gemini")
-    for name in ("settings.json", "GEMINI.md"):
-        if (await sandbox.exec(["test", "-f", f"{profile}/{name}"], user=user)).success:
-            break
-    else:
-        return home
+async def _profile_file(
+    sandbox: SandboxEnvironment, path: str, user: str | None
+) -> str | None:
+    try:
+        return await sandbox.read_file(path, user=user)
+    except FileNotFoundError:
+        return None
 
-    launch = join_path(profile, "inspect")
-    settings = join_path(launch, ".gemini")
-    sessions = join_path(profile, "tmp")
-    target = join_path(settings, "tmp")
-    existing = await sandbox.exec(["readlink", target], user=user)
-    if existing.success:
-        if existing.stdout.rstrip("\n") != sessions:
-            raise RuntimeError(
-                "Gemini launch home points to another session directory."
-            )
-        return launch
 
-    await sandbox.exec(["mkdir", "-p", sessions, settings], user=user)
-    # A pre-existing journal can have instructions in the original home.
-    original = join_path(profile, "GEMINI.md")
-    if (await sandbox.exec(["test", "-f", original], user=user)).success:
-        copied = await sandbox.exec(["cp", original, settings], user=user)
-        if not copied.success:
-            raise RuntimeError(
-                f"Cannot copy Gemini instructions: {copied.stderr.strip()}"
-            )
-    link = await sandbox.exec(["ln", "-s", sessions, target], user=user)
-    if not link.success:
-        raise RuntimeError(f"Cannot link Gemini sessions: {link.stderr.strip()}")
-    return launch
+async def _link_profile(
+    sandbox: SandboxEnvironment,
+    profile: str,
+    settings: str,
+    user: str | None,
+    *,
+    link_sessions: bool,
+) -> None:
+    # The CLI resolves these paths relative to the generated settings. Never
+    # write bridge configuration or instructions into the caller's profile.
+    await sandbox.exec(["mkdir", "-p", settings], user=user)
+    if link_sessions:
+        sessions = join_path(profile, "tmp")
+        await sandbox.exec(["mkdir", "-p", sessions], user=user)
+        link = await sandbox.exec(
+            ["ln", "-sfnT", sessions, join_path(settings, "tmp")], user=user
+        )
+        if not link.success:
+            raise RuntimeError(f"Cannot link Gemini sessions: {link.stderr.strip()}")
+
+    result = await sandbox.exec(
+        [
+            "sh",
+            "-ec",
+            """
+        for name in skills policies extensions hooks commands agents; do
+            if [ -d "$1/$name" ]; then
+                ln -sfnT "$1/$name" "$2/$name"
+            fi
+        done
+        """,
+            "sh",
+            profile,
+            settings,
+        ],
+        user=user,
+    )
+    if not result.success:
+        raise RuntimeError(f"Cannot link Gemini profile: {result.stderr.strip()}")
 
 
 async def _require_session(
@@ -617,21 +655,25 @@ async def _require_session(
     return matches[0]
 
 
-def build_gemini_settings(mcp_servers: Sequence[MCPServerConfig]) -> str:
-    """Build Gemini CLI settings.json content (privacy + MCP server configs)."""
-    settings: dict[str, Any] = {
-        "privacy": {"usageStatisticsEnabled": False},
-        # Pin the auth type to the Gemini API key. As of recent gemini-cli
-        # releases, getAuthTypeFromEnv() resolves auth to the new
-        # AuthType.GATEWAY whenever GOOGLE_GEMINI_BASE_URL is set (which we set
-        # to point at the Inspect bridge) — and it checks that *before*
-        # GEMINI_API_KEY. But validateAuthMethod() has no case for GATEWAY, so
-        # non-interactive runs fail with "Invalid auth method selected." Forcing
-        # selectedType="gemini-api-key" uses the USE_GEMINI path (which passes
-        # validation since GEMINI_API_KEY is set) while still honoring
-        # GOOGLE_GEMINI_BASE_URL for the base URL, keeping traffic on the bridge.
-        "security": {"auth": {"selectedType": "gemini-api-key"}},
-    }
+def build_gemini_settings(
+    mcp_servers: Sequence[MCPServerConfig], settings: dict[str, Any] | None = None
+) -> str:
+    """Apply the bridge settings to a copy of the selected profile."""
+    if settings is None:
+        settings = {}
+    settings.setdefault("privacy", {})["usageStatisticsEnabled"] = False
+    # Pin the auth type to the Gemini API key. As of recent gemini-cli
+    # releases, getAuthTypeFromEnv() resolves auth to the new
+    # AuthType.GATEWAY whenever GOOGLE_GEMINI_BASE_URL is set (which we set
+    # to point at the Inspect bridge) — and it checks that *before*
+    # GEMINI_API_KEY. But validateAuthMethod() has no case for GATEWAY, so
+    # non-interactive runs fail with "Invalid auth method selected." Forcing
+    # selectedType="gemini-api-key" uses the USE_GEMINI path (which passes
+    # validation since GEMINI_API_KEY is set) while still honoring
+    # GOOGLE_GEMINI_BASE_URL for the base URL, keeping traffic on the bridge.
+    settings.setdefault("security", {}).setdefault("auth", {})["selectedType"] = (
+        "gemini-api-key"
+    )
     if mcp_servers:
         mcp_servers_config: dict[str, Any] = {}
         for server in mcp_servers:
@@ -651,7 +693,7 @@ def build_gemini_settings(mcp_servers: Sequence[MCPServerConfig]) -> str:
             if "cwd" in config and not isinstance(config["cwd"], str):
                 config["cwd"] = str(config["cwd"])
             mcp_servers_config[server.name] = config
-        settings["mcpServers"] = mcp_servers_config
+        settings.setdefault("mcpServers", {}).update(mcp_servers_config)
     return json.dumps(settings, indent=2)
 
 
