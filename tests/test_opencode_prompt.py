@@ -299,33 +299,66 @@ def test_explicit_session_id_is_eligible_until_launch(
     assert continued["cmd"][-2:] == ["--session", "ses_fake3"]
 
 
-@pytest.mark.parametrize("instructions", [None, "Original rules."])
-def test_headless_session_config_carries_saved_instructions(
-    opencode_sandbox: FakeSandbox,
-    instructions: str | None,
+@pytest.mark.parametrize("config_dir", [None, "/workspace/profile"])
+def test_headless_session_keeps_caller_config_and_saved_instructions(
+    opencode_sandbox: FakeSandbox, config_dir: str | None
 ) -> None:
     sbox = opencode_sandbox
-    custom_config = "/workspace/opencode.json"
-    sbox.written[custom_config] = "{}"
-    sbox = run_opencode(
+    custom_config = "/workspace/profile.json"
+    settings = '{"permission": {"bash": "deny"}}'
+    sbox.written[custom_config] = settings
+    env = {"OPENCODE_CONFIG": custom_config}
+    if config_dir:
+        env["OPENCODE_CONFIG_DIR"] = config_dir
+    run_opencode(
         sbox,
         [ChatMessageUser(content=PROMPT)],
-        system_prompt=instructions,
-        env={"OPENCODE_CONFIG": custom_config},
+        system_prompt="Original rules.",
+        env=env,
     )
-    if instructions is None:
-        assert sbox.config_path(0) == custom_config
-    else:
-        (instructions_file,) = sbox.config(0)["instructions"]
-        assert sbox.written[instructions_file] == instructions
+    run_opencode(
+        sbox,
+        [ChatMessageUser(content="Continue.")],
+        resume_session_id="ses_fake1",
+        env=env,
+    )
+    instructions = []
+    for call in sbox.exec_remote_calls:
+        launch_env = call["options"].env
+        assert launch_env["OPENCODE_CONFIG"] == custom_config
+        if config_dir:
+            assert launch_env["OPENCODE_CONFIG_DIR"] == config_dir
+            config = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
+        else:
+            directory = launch_env["OPENCODE_CONFIG_DIR"]
+            config = json.loads(sbox.written[f"{directory}/opencode.json"])
+        assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
+            "http://localhost:"
+        )
+        (path,) = config["instructions"]
+        assert sbox.written[path] == "Original rules."
+        instructions.append(path)
+    assert instructions[0] == instructions[1]
+    assert sbox.written[custom_config] == settings
+
+
+def test_headless_config_preserves_caller_inline_settings(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    env = {
+        "OPENCODE_CONFIG": "/workspace/profile.json",
+        "OPENCODE_CONFIG_CONTENT": '{"permission":{"bash":"deny"}}',
+    }
+    opencode_sandbox.written[env["OPENCODE_CONFIG"]] = "{}"
+    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)], env=env)
+    launch_env = sbox.exec_remote_calls[0]["options"].env
+    assert launch_env.items() >= env.items()
+    with pytest.raises(ValueError, match="OPENCODE_CONFIG_DIR"):
         run_opencode(
             sbox,
-            [ChatMessageUser(content="Continue.")],
-            resume_session_id="ses_fake1",
-            env={"OPENCODE_CONFIG": custom_config},
+            [ChatMessageUser(content=PROMPT)],
+            env=env | {"OPENCODE_CONFIG_DIR": "/workspace/config"},
         )
-        assert sbox.config(1)["instructions"] == [instructions_file]
-    assert sbox.written[custom_config] == "{}"
 
 
 @pytest.mark.parametrize("removed", ["link", "file"])

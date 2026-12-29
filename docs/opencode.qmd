@@ -27,7 +27,7 @@ The following options are supported for customizing the behavior of the agent:
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
-| `env` | Environment variables to set for {{< meta agent_name >}}. Inspect's generated `OPENCODE_CONFIG` takes precedence when a headless run uses Inspect session instructions. Other runs honor the caller's `OPENCODE_CONFIG`. |
+| `env` | Environment variables to set for {{< meta agent_name >}}. Headless runs keep your `OPENCODE_CONFIG` file. OpenCode merges it with Inspect's bridge settings and saved instructions via `OPENCODE_CONFIG_DIR`, or `OPENCODE_CONFIG_CONTENT` if you set both paths. Leave at least one of these three variables unset. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
 | `session_title` | Fixed title for the {{< meta agent_name >}} session (default `"Inspect eval"`). A fixed title makes {{< meta agent_name >}} skip its automatic title-generation model call; pass `None` to restore it. |
 | `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |

@@ -618,9 +618,7 @@ def opencode(
             )
 
             launch_id = uuid4().hex
-            opencode_config_path = (
-                f"{opencode_config_dir}/inspect-bridge-{launch_id}.json"
-            )
+            launch_config = f"{opencode_config_dir}/inspect-bridge-{launch_id}"
             if resolved_skills is not None:
                 await install_skills(
                     resolved_skills, sbox, user, f"{opencode_config_dir}/skills"
@@ -645,9 +643,26 @@ def opencode(
                     )
             if instruction_file is not None:
                 opencode_config["instructions"] = [instruction_file]
-            await sbox.write_file(
-                opencode_config_path, json.dumps(opencode_config), user=user
-            )
+            # Let OpenCode merge the caller's file (which can contain JSONC)
+            # with the bridge settings and the saved session instructions.
+            config_json = json.dumps(opencode_config)
+            if centaur is False and env and env.get("OPENCODE_CONFIG"):
+                if not env.get("OPENCODE_CONFIG_DIR"):
+                    await sbox.write_file(
+                        f"{launch_config}/opencode.json", config_json, user=user
+                    )
+                    config_env = {"OPENCODE_CONFIG_DIR": launch_config}
+                elif not env.get("OPENCODE_CONFIG_CONTENT"):
+                    config_env = {"OPENCODE_CONFIG_CONTENT": config_json}
+                else:
+                    raise ValueError(
+                        "OpenCode needs one of OPENCODE_CONFIG, OPENCODE_CONFIG_DIR "
+                        "or OPENCODE_CONFIG_CONTENT unset for the bridge configuration."
+                    )
+            else:
+                path = f"{launch_config}.json"
+                await sbox.write_file(path, config_json, user=user)
+                config_env = {"OPENCODE_CONFIG": path}
 
             # base command
             cmd = [
@@ -687,15 +702,12 @@ def opencode(
                     "OPENAI_BASE_URL": f"{bridge_url}/v1",
                     "ANTHROPIC_API_KEY": "sk-none",
                     "OPENAI_API_KEY": "sk-none",
-                    "OPENCODE_CONFIG": opencode_config_path,
                     "PATH": path,
                 }
+                | config_env
                 | (env or {})
                 | storage_env
             )
-
-            if instruction_file is not None:
-                agent_env["OPENCODE_CONFIG"] = opencode_config_path
 
             if centaur is False:
                 cmd.append("--dangerously-skip-permissions")
