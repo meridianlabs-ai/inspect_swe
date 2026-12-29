@@ -2,10 +2,13 @@ import importlib
 import json
 import re
 import shlex
+import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
+from unittest.mock import create_autospec
+from uuid import uuid4
 
 import pytest
 from inspect_ai.agent import AgentState
@@ -39,6 +42,7 @@ class Result:
 
 class RecordingSandbox(SandboxEnvironment):
     def __init__(self) -> None:
+        self.user: str | None = None
         self.files: dict[str, str | bytes] = {}
         self.writes: list[tuple[str, str | bytes]] = []
         self.commands: list[tuple[list[str], dict[str, Any]]] = []
@@ -52,6 +56,8 @@ class RecordingSandbox(SandboxEnvironment):
         return next(path for path in self.files if path.endswith("/session.jsonl"))
 
     async def exec(self, cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if self.user is not None:
+            assert kwargs.get("user") == self.user
         self.commands.append((cmd, kwargs))
         if cmd == ["bash", "-c", "mktemp -d /tmp/inspect-pi-XXXXXXXX"]:
             return Result(f"/tmp/inspect-pi-{len(self.commands)}\n")
@@ -78,12 +84,16 @@ class RecordingSandbox(SandboxEnvironment):
         return Result()
 
     async def write_file(self, file: str, contents: str | bytes, **kwargs: Any) -> None:
+        if self.user is not None:
+            assert kwargs.get("user") == self.user
         self.files[file] = contents
         self.writes.append((file, contents))
         if self.delete_session_on_prompt and file.endswith("/prompt.txt"):
             self.files.pop(f"{PurePosixPath(file).parent}/session.jsonl", None)
 
     async def read_file(self, file: str, *args: Any, **kwargs: Any) -> Any:
+        if self.user is not None:
+            assert kwargs.get("user") == self.user
         if file not in self.files:
             raise FileNotFoundError(file)
         return self.files[file]
@@ -92,6 +102,8 @@ class RecordingSandbox(SandboxEnvironment):
         self, cmd: list[str], options: Any = None, **kwargs: Any
     ) -> Any:
         assert isinstance(options, ExecRemoteAwaitableOptions)
+        if self.user is not None:
+            assert options.user == self.user
         assert kwargs == {"stream": False}
         directory = str(PurePosixPath(cmd[cmd.index("--session") + 1]).parent)
         assert all(
@@ -340,6 +352,7 @@ async def test_pi_refuses_missing_session(
     pi_execution: PiExecution, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     sbox = pi_execution.sbox
+    sbox.user = "worker"
     session_file = ""
     state = AgentState(
         messages=[ChatMessageSystem(content="Rules"), ChatMessageUser(content=PROMPT)]
@@ -387,6 +400,77 @@ def pi_state(instructions: str = "Original rules.") -> AgentState:
             ChatMessageUser(content=PROMPT),
         ]
     )
+
+
+@pytest.mark.parametrize("owned", [False, True])
+async def test_pi_requires_an_owned_native_id_for_follow_up(
+    pi_execution: PiExecution, owned: bool
+) -> None:
+    agent = pi_module.pi()
+    state = pi_state()
+    if owned:
+        await agent(state)
+        key = next(key for key in store().keys() if key.startswith("pi_session_"))
+        session = store().get(key)
+        del session["id"]
+        store().set(key, session)
+    state.messages.extend(
+        [ChatMessageAssistant(content="First answer"), ChatMessageUser(content="Next")]
+    )
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        await agent(state)
+    assert len(pi_execution.sbox.remote) == int(owned)
+
+
+async def test_pi_rejects_invalid_native_header_on_first_turn(
+    pi_execution: PiExecution,
+) -> None:
+    pi_execution.sbox.first_native_id = "invalid"
+    with pytest.raises(RuntimeError, match="Cannot resume Pi:.*missing"):
+        await pi_module.pi()(pi_state())
+    assert len(pi_execution.sbox.remote) == 1
+
+
+async def test_pi_finds_only_the_requested_native_journal(tmp_path: Path) -> None:
+    session_id = str(uuid4())
+    target = tmp_path / "inspect-pi-target with spaces"
+    for directory, kind, native_id in [
+        (target, "session", session_id.upper()),
+        (tmp_path / "unrelated", "session", session_id),
+        (target / "inspect-pi-nested", "session", session_id),
+        (tmp_path / "inspect-pi-event", "message", session_id),
+        (tmp_path / "inspect-pi-other", "session", str(uuid4())),
+    ]:
+        directory.mkdir()
+        header = json.dumps({"type": kind, "id": native_id})
+        (directory / "session.jsonl").write_text(header + "\n{}\n")
+    (tmp_path / "inspect-pi-empty").mkdir()
+    (tmp_path / "inspect-pi-file").touch()
+
+    async def exec_local(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        assert kwargs["user"] == "worker"
+        if cmd[-1].startswith("find "):
+            assert cmd[-1].startswith("find /tmp -mindepth 1 ")
+            assert '-uid "$(id -u)"' in cmd[-1]
+            cmd[-1] = cmd[-1].replace(
+                "find /tmp ", f"find {shlex.quote(str(tmp_path))} "
+            )
+        if cmd[:2] == ["test", "-f"]:
+            assert Path(cmd[2]).parent.is_dir()
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return ExecResult(
+            result.returncode == 0, result.returncode, result.stdout, result.stderr
+        )
+
+    sandbox = create_autospec(SandboxEnvironment, instance=True)
+    sandbox.exec.side_effect = exec_local
+    sandbox.read_file.return_value = "Saved instructions."
+    attached = await pi_module._attach_session(sandbox, session_id, "worker")
+    assert attached == {
+        "directory": str(target),
+        "system_prompt": "Saved instructions.",
+    }
+    sandbox.read_file.assert_awaited_once_with(f"{target}/system.txt", user="worker")
 
 
 async def test_pi_retries_attachment_after_interrupted_setup(
@@ -605,8 +689,9 @@ async def test_pi_legacy_directory_can_attach_and_resume_through_its_sample_stor
     pi_execution: PiExecution,
 ) -> None:
     sbox = pi_execution.sbox
+    sbox.user = "worker"
     state = pi_state()
-    agent = pi_module.pi()
+    agent = pi_module.pi(user="worker", agents_md="Rules")
     await agent(state)
     journal = sbox.journal_path()
     native_id = json.loads(sbox.files[journal])["id"]
@@ -619,7 +704,7 @@ async def test_pi_legacy_directory_can_attach_and_resume_through_its_sample_stor
     session = store().get(session_key)
     store().set(session_key, session | {"directory": legacy})
 
-    await pi_module.pi(resume_session_id=native_id)(pi_state())
+    await pi_module.pi(resume_session_id=native_id, user="worker")(pi_state())
     cmd, _, _ = sbox.remote[-1]
     assert cmd[cmd.index("--session") + 1] == f"{legacy}/session.jsonl"
     state.messages.extend(
@@ -654,7 +739,8 @@ async def test_pi_explicit_attachment_reuses_installed_skills(
     pi_execution: PiExecution, replacement: bool
 ) -> None:
     sbox = pi_execution.sbox
-    await pi_module.pi()(pi_state())
+    sbox.user = "worker"
+    await pi_module.pi(user="worker")(pi_state())
     journal = sbox.journal_path()
     native_id = json.loads(sbox.files[journal])["id"]
     skills_dir = f"{PurePosixPath(journal).parent}/skills"
@@ -662,6 +748,7 @@ async def test_pi_explicit_attachment_reuses_installed_skills(
     sbox.files[skill_file] = "Saved skill"
     await pi_module.pi(
         resume_session_id=native_id,
+        user="worker",
         skills=["unused-on-attachment"] if replacement else None,
     )(pi_state())
     cmd, _, _ = sbox.remote[-1]
