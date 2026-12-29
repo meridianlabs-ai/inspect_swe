@@ -48,6 +48,7 @@ class FakeSandbox:
         self.links: dict[str, str] = {}
         self.sessions: set[str] = set()
         self.sqlite_cwd: Path | None = None
+        self.session_queries: list[str] = []
         self.run_help = ""
         self.help_success = True
         self.link_success = True
@@ -65,6 +66,7 @@ class FakeSandbox:
                 self.help_success, 0 if self.help_success else 1, self.run_help, ""
             )
         if cmd[0] == "python3":
+            self.session_queries.append(cmd[-1])
             assert cmd[1:3] == ["-I", "-c"]
             assert "?mode=ro" in cmd[3]
             if self.sqlite_cwd is not None:
@@ -612,6 +614,7 @@ def test_missing_owned_session_fails_before_launch(
     error = "session ses_fake1 is missing" if deleted else "no owned session ID"
     with pytest.raises(RuntimeError, match=error):
         anyio.run(agent, state)
+    assert sbox.session_queries == (["ses_fake1"] if deleted else [])
     assert sbox.exec_remote_calls == []
 
 
