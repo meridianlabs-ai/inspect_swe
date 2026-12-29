@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 from pathlib import Path
 from textwrap import dedent
@@ -300,11 +301,10 @@ def gemini_cli(
                     user,
                     link_sessions=launch_home != gemini_home,
                 )
-                original = await _profile_file(
-                    sbox, join_path(profile, "settings.json"), user
-                )
+                settings_path = join_path(profile, "settings.json")
+                original = await _profile_file(sbox, settings_path, user)
                 if original is not None:
-                    settings = json.loads(original)
+                    settings = _parse_settings(original, settings_path)
             await sbox.write_file(
                 join_path(settings_dir, "settings.json"),
                 build_gemini_settings(all_mcp_servers, settings),
@@ -318,7 +318,12 @@ def gemini_cli(
                 profile and await _profile_file(sbox, instructions, user) is None
             ):
                 messages = (
-                    [] if resuming else system_texts(state.messages, system_prompt)
+                    []
+                    if resuming
+                    else [
+                        _literal_instructions(text)
+                        for text in system_texts(state.messages, system_prompt)
+                    ]
                 )
                 if profile:
                     memory = await _profile_file(
@@ -516,6 +521,37 @@ def gemini_cli(
     return agent_with(execute, name=name, description=description)
 
 
+def _literal_instructions(text: str) -> str:
+    # Gemini imports @paths in GEMINI.md. Preserve existing Markdown code spans
+    # and quote only import-like tokens from the task or agent.
+    return re.sub(
+        r"(`+).*?\1|(?<!\S)@[A-Za-z./][^\s`]*",
+        lambda match: f"`{match[0]}`" if match[0].startswith("@") else match[0],
+        text,
+        flags=re.DOTALL,
+    )
+
+
+def _parse_settings(text: str, path: str) -> dict[str, Any]:
+    # Gemini strips comments before parsing JSON. Match strings first so that
+    # URLs, escaped quotes and comment markers inside values survive.
+    stripped = re.sub(
+        r'"(?:[^"\\]|\\.)*"|//[^\r\n]*|/\*.*?\*/',
+        lambda match: (
+            match[0] if match[0].startswith('"') else re.sub(r"[^\r\n]", " ", match[0])
+        ),
+        text,
+        flags=re.DOTALL,
+    )
+    try:
+        settings = json.loads(stripped)
+    except json.JSONDecodeError as ex:
+        raise RuntimeError(f"Cannot parse Gemini settings at {path}: {ex}") from ex
+    if not isinstance(settings, dict):
+        raise RuntimeError(f"Expected a JSON object in Gemini settings at {path}.")
+    return settings
+
+
 async def _profile_file(
     sandbox: SandboxEnvironment, path: str, user: str | None
 ) -> str | None:
@@ -555,6 +591,9 @@ async def _link_profile(
                 ln -sfnT "$1/$name" "$2/$name"
             fi
         done
+        if [ -d "$1/../.agents" ]; then
+            ln -sfnT "$1/../.agents" "$2/../.agents"
+        fi
         """,
             "sh",
             profile,
@@ -661,6 +700,8 @@ def build_gemini_settings(
     """Apply the bridge settings to a copy of the selected profile."""
     if settings is None:
         settings = {}
+    # Clearcut usage statistics default to on. Gemini ignores DO_NOT_TRACK
+    # and other environment variables, so disable them in the settings file.
     settings.setdefault("privacy", {})["usageStatisticsEnabled"] = False
     # Pin the auth type to the Gemini API key. As of recent gemini-cli
     # releases, getAuthTypeFromEnv() resolves auth to the new
