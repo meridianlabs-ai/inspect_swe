@@ -127,8 +127,9 @@ def mini_swe_agent(
             - "latest": Download and install latest version from PyPI.
             - "x.x.x": Install and use a specific version.
         debug: Trace all debug output.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For mini-swe-agent, use the trajectory UUID.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For mini-swe-agent, use the trajectory UUID.
     """
     # validate version before anything else
     validate_version(version)
@@ -155,11 +156,8 @@ def mini_swe_agent(
 
         if not centaur:
             prompt, has_assistant_response = build_user_prompt(state.messages)
-            requested_session_id = (
-                resume_session_id if store().get(session_key) is None else None
-            )
             session_id = owned_session_id(
-                session_key, has_assistant_response, requested_session_id
+                session_key, has_assistant_response, resume_session_id
             )
             if session_id is None and has_assistant_response:
                 raise missing_session_error("mini-swe-agent")

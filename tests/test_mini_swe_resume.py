@@ -124,6 +124,29 @@ async def test_mini_refuses_trajectory_removed_during_setup(
     assert len(mini_sandbox.exec_remote_calls) == 1
 
 
+async def test_mini_retries_attachment_after_interrupted_setup(
+    mini_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = str(uuid4())
+    trajectory = f"/var/tmp/.mini-swe-trajectory-{session_id}.json"
+    mini_sandbox.trajectories.add(trajectory)
+    agent = mini_module.mini_swe_agent(
+        model="mockllm/model", resume_session_id=session_id
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            mini_module,
+            "ensure_agent_wheel_installed",
+            AsyncMock(side_effect=TimeoutError),
+        )
+        with pytest.raises(TimeoutError):
+            await agent(AgentState(messages=[ChatMessageUser(content="Continue")]))
+    await agent(AgentState(messages=[ChatMessageUser(content="Continue")]))
+    (call,) = mini_sandbox.exec_remote_calls
+    assert output_trajectory(call["cmd"]) == trajectory
+    assert call["env"]["MSWEA_RESUME"] == "true"
+
+
 async def test_mini_attaches_by_uuid(mini_sandbox: FakeSandbox) -> None:
     session_id = str(uuid4())
     trajectory = f"/var/tmp/.mini-swe-trajectory-{session_id}.json"

@@ -26,7 +26,7 @@ The following options are supported for customizing the behavior of the agent:
 | `user` | User to execute {{< meta agent_name >}} as in the sandbox. |
 | `sandbox` | Sandbox environment name. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
-| `resume_session_id` | Native session ID to resume on the first headless call. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -42,7 +42,7 @@ For example, here we specify a custom system prompt:
 
 Pass the previous turn's state back to the same `mini_swe_agent()` instance to resume its session. When starting a new headless session, {{< meta agent_name >}} renders the task's system messages and `system_prompt` through its system template. Resumed turns replay the saved conversation and append the new task with the exit reminder. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the UUID in `/var/tmp/.mini-swe-trajectory-<uuid>.json` and supply the new task. The agent raises before launch if it cannot find the session.
+mini-swe-agent uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. Use the UUID in `/var/tmp/.mini-swe-trajectory-<uuid>.json` and supply the new task. The agent raises before launch if it cannot find the session.
 
 ## Installation
 
