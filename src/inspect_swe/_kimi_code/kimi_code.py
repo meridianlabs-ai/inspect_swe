@@ -260,8 +260,9 @@ def kimi_code(
             to a private directory under `$HOME/.kimi-code` in headless mode,
             using an explicit nonempty HOME from env when supplied. Centaur mode
             defaults to the sandbox user's `.kimi-code` directory.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For Kimi Code, use the `session_<uuid>` directory name.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For Kimi Code, use the `session_<uuid>` directory name.
     """
     # resolve centaur
     if centaur is True:
@@ -301,23 +302,21 @@ def kimi_code(
 
         sbox = sandbox_env(sandbox)
         agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-        sandbox_home = await resolve_sandbox_home(
-            sbox, user, (env or {}).get("HOME") if centaur is False else None
+        sandbox_home = join_path(
+            agent_cwd,
+            await resolve_sandbox_home(
+                sbox, user, (env or {}).get("HOME") if centaur is False else None
+            ),
         )
         default_home = join_path(sandbox_home, ".kimi-code")
         if centaur is False:
             default_home = join_path(default_home, f"inspect-{instance_id}")
-        kimi_home = join_path(
-            agent_cwd,
-            (env or {}).get("KIMI_CODE_HOME") or home_dir or default_home,
-        )
+        configured_home = (env or {}).get("KIMI_CODE_HOME") or home_dir
+        kimi_home = join_path(agent_cwd, configured_home or default_home)
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        requested_session_id = (
-            resume_session_id if store().get(session_key) is None else None
-        )
         session_id = owned_session_id(
-            session_key, has_assistant_response, requested_session_id
+            session_key, has_assistant_response, resume_session_id
         )
         resuming = bool(session_id) or has_assistant_response
         if centaur is False and resuming:
@@ -354,9 +353,30 @@ def kimi_code(
             if resolved_skills is not None:
                 await install_skills(resolved_skills, sbox, user, skills_dir)
 
-            # write config.toml (route the bridge provider) and mcp.json
+            # Kimi reads both files from KIMI_CODE_HOME with no CLI override.
+            # A private launch home can share the caller's session directory
+            # without replacing either file.
+            launch_home = kimi_home
+            if centaur or configured_home:
+                if (
+                    await sbox.exec(
+                        ["test", "-f", f"{kimi_home}/config.toml"], user=user
+                    )
+                ).success or (
+                    await sbox.exec(["test", "-f", f"{kimi_home}/mcp.json"], user=user)
+                ).success:
+                    launch_home = join_path(kimi_home, f"inspect-{uuid4().hex}")
+                    sessions = join_path(kimi_home, "sessions")
+                    await sbox.exec(["mkdir", "-p", launch_home, sessions], user=user)
+                    link = await sbox.exec(
+                        ["ln", "-s", sessions, f"{launch_home}/sessions"], user=user
+                    )
+                    if not link.success:
+                        raise RuntimeError(
+                            f"Cannot link Kimi sessions: {link.stderr.strip()}"
+                        )
             await sbox.write_file(
-                f"{kimi_home}/config.toml",
+                f"{launch_home}/config.toml",
                 _config_toml(
                     port=bridge.port,
                     mcp_servers=all_mcp_servers,
@@ -370,7 +390,7 @@ def kimi_code(
                 user=user,
             )
             await sbox.write_file(
-                f"{kimi_home}/mcp.json", _mcp_json(all_mcp_servers), user=user
+                f"{launch_home}/mcp.json", _mcp_json(all_mcp_servers), user=user
             )
 
             cmd = [kimi_binary]
@@ -388,7 +408,7 @@ def kimi_code(
             agent_env = (
                 {"KIMI_MCP_STARTUP_WAIT_MS": "30000"}
                 | (env or {})
-                | {"HOME": sandbox_home, "KIMI_CODE_HOME": kimi_home}
+                | {"HOME": sandbox_home, "KIMI_CODE_HOME": launch_home}
             )
 
             # Compute bridged HTTP configs once at the outer scope so both the
@@ -755,7 +775,7 @@ async def _run_kimi_code_centaur(
     # only export vars needed for the kimi alias, not HOME which would break
     # human_cli.
     centaur_env = {k: v for k, v in agent_env.items() if k != "HOME"}
-    agent_env_vars = [f'export {k}="{v}"' for k, v in centaur_env.items()]
+    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in centaur_env.items()]
     alias_cmd = shlex.join(kimi_cmd)
     alias_cmd = "alias kimi='" + alias_cmd.replace("'", "'\\''") + "'"
     bashrc = "\n".join(agent_env_vars + ["", alias_cmd])

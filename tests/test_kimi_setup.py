@@ -74,6 +74,7 @@ def _journal(home: str, session_id: str) -> str:
 class KimiSandbox:
     def __init__(self) -> None:
         self.files: dict[str, str] = {}
+        self.session_roots: dict[str, str] = {}
         self.launches: list[tuple[list[str], str]] = []
         self.launch_envs: list[dict[str, str]] = []
         self.lookup_error = False
@@ -81,6 +82,9 @@ class KimiSandbox:
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
 
     async def exec(self, cmd: list[str], **_kwargs: Any) -> ExecResult[str]:
+        if cmd[0] == "ln":
+            self.session_roots[cmd[-1]] = cmd[-2]
+            return ExecResult(True, 0, "", "")
         if cmd == ["bash", "-c", 'echo "$HOME"']:
             return ExecResult(True, 0, "/root\n", "")
         if cmd[0] == "sh":
@@ -111,7 +115,14 @@ class KimiSandbox:
     ) -> ExecResult[str]:
         assert not stream
         assert options.env is not None
-        home = options.env["KIMI_CODE_HOME"]
+        launch_home = options.env["KIMI_CODE_HOME"]
+        home = str(
+            PurePosixPath(
+                self.session_roots.get(
+                    f"{launch_home}/sessions", f"{launch_home}/sessions"
+                )
+            ).parent
+        )
         self.launches.append((cmd, home))
         self.launch_envs.append(dict(options.env))
         if "--session" not in cmd:
@@ -221,16 +232,51 @@ async def test_kimi_follow_up_selects_the_owned_journal(
     assert cmd[-4:] == ["--session", owned, "-p", "Next task"]
 
 
+@pytest.mark.parametrize(
+    ("home", "expected"), [("/custom", "/custom"), ("relative", "/workspace/relative")]
+)
 async def test_kimi_uses_effective_home_for_fresh_and_resumed_state(
-    kimi_sandbox: KimiSandbox,
+    kimi_sandbox: KimiSandbox, home: str, expected: str
 ) -> None:
-    agent = kimi_code(cwd="/workspace", env={"HOME": "/custom"}, max_context_size=2000)
+    agent = kimi_code(cwd="/workspace", env={"HOME": home}, max_context_size=2000)
     await agent(_kimi_turn())
     await agent(_kimi_turn(follow_up=True))
     [(_, fresh), (command, resumed)] = kimi_sandbox.launches
-    assert resumed == fresh and fresh.startswith("/custom/.kimi-code/")
+    assert resumed == fresh and fresh.startswith(f"{expected}/.kimi-code/")
     assert "--session" in command
-    assert [env["HOME"] for env in kimi_sandbox.launch_envs] == ["/custom", "/custom"]
+    assert [env["HOME"] for env in kimi_sandbox.launch_envs] == [expected, expected]
+
+
+@pytest.mark.parametrize("centaur", [False, True])
+async def test_kimi_preserves_existing_profile(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, centaur: bool
+) -> None:
+    home = "/workspace/existing kimi"
+    original = {
+        f"{home}/config.toml": "# User settings",
+        f"{home}/mcp.json": '{"mcpServers": {}}',
+    }
+    kimi_sandbox.files.update(original)
+    run_centaur = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
+    agent = kimi_code(
+        cwd="/workspace",
+        env={"KIMI_CODE_HOME": "existing kimi"},
+        max_context_size=2000,
+        centaur=centaur,
+    )
+    await agent(_kimi_turn())
+    if centaur:
+        env = run_centaur.call_args.kwargs["agent_env"]
+    else:
+        await agent(_kimi_turn(follow_up=True))
+        env = kimi_sandbox.launch_envs[-1]
+    assert all(
+        kimi_sandbox.files[path] == contents for path, contents in original.items()
+    )
+    launch = env["KIMI_CODE_HOME"]
+    assert kimi_sandbox.session_roots[f"{launch}/sessions"] == f"{home}/sessions"
+    assert "http://localhost:" in kimi_sandbox.files[f"{launch}/config.toml"]
 
 
 @pytest.mark.parametrize(
@@ -255,7 +301,9 @@ async def test_kimi_refuses_a_missing_owned_session(
     assert len(kimi_sandbox.launches) == launch_count
 
 
-async def test_kimi_reattaches_to_a_saved_home(kimi_sandbox: KimiSandbox) -> None:
+async def test_kimi_reattaches_to_a_saved_home(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
     home = "/workspace/kimi state"
     journal = _journal(home, _SAVED_ID)
     kimi_sandbox.files[journal] = "Saved journal"
@@ -266,6 +314,10 @@ async def test_kimi_reattaches_to_a_saved_home(kimi_sandbox: KimiSandbox) -> Non
         resume_session_id=_SAVED_ID,
         max_context_size=2000,
     )
+    with monkeypatch.context() as patch:
+        patch.setattr(kimi_sandbox, "write_file", AsyncMock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            await agent(_kimi_turn())
     await agent(_kimi_turn())
 
     [(cmd, resumed_home)] = kimi_sandbox.launches
