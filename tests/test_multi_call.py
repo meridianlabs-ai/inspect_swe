@@ -1,9 +1,10 @@
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
 import pytest
 from inspect_ai import Task, eval
-from inspect_ai.agent import run
+from inspect_ai.agent import Agent, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalSample, resolve_sample_attachments
@@ -261,6 +262,88 @@ def test_freehand_multi_call_openai(sandbox: str) -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_freehand_multi_call_google(sandbox: str) -> None:
     check_multi_call("freehand", "google/gemini-3.1-pro-preview", sandbox)
+
+
+@pytest.mark.slow
+@skip_if_no_openai
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_kimi_code_attach(sandbox: str) -> None:
+    from inspect_swe import kimi_code
+
+    check_session_attachment(
+        kimi_code,
+        sandbox,
+        "openai/gpt-6-luna",
+        """\
+from pathlib import Path
+for path in Path('/tmp/kimi-attach/sessions').glob('*/session_*/agents/main/wire.jsonl'):
+    print(path.parents[2].name)
+""",
+        env={"KIMI_CODE_HOME": "/tmp/kimi-attach"},
+    )
+
+
+def check_session_attachment(
+    agent: Callable[..., Agent],
+    sandbox: str,
+    model: str,
+    journal: str,
+    **agent_options: Any,
+) -> None:
+    """Attach a new agent to a session located independently of Inspect's store."""
+    first = "What is 12 plus 17?"
+    second = "What is twice the previous answer?"
+    task_rules = "Use decimal notation for this calculation."
+    agent_rules = "Give only the numeric result."
+    new_rules = "Use hexadecimal notation instead."
+
+    @solver
+    def attach() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await run(
+                agent(**agent_options, system_prompt=agent_rules),
+                [ChatMessageSystem(content=task_rules), *state.messages],
+            )
+            result = await sandbox_env().exec(["python3", "-c", journal])
+            assert result.success, result.stderr
+            [session_id] = result.stdout.splitlines()
+            attached = await run(
+                agent(
+                    **agent_options,
+                    resume_session_id=session_id,
+                    system_prompt=new_rules,
+                ),
+                [ChatMessageUser(content=second)],
+            )
+            state.messages = attached.messages
+            state.output = attached.output
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input=first)], solver=attach(), sandbox=sandbox),
+        model=model,
+        time_limit=600,
+        token_limit=500_000,
+    )
+    [sample] = assert_eval_completed(log)
+    assert_agent_turn(sample)
+    sample = resolve_sample_attachments(sample, "full")
+    for event in sample.events:
+        if not isinstance(event, ModelEvent):
+            continue
+        users = [m.text for m in event.input if isinstance(m, ChatMessageUser)]
+        if not any(second in message for message in users):
+            continue
+        assert sum(message.count(first) for message in users) == 1
+        assert any(isinstance(m, ChatMessageAssistant) for m in event.input)
+        text = "\n".join(m.text for m in event.input)
+        assert text.count(task_rules) == text.count(agent_rules) == 1
+        assert new_rules not in text
+        return
+    pytest.fail("No model request contained the attachment turn")
 
 
 def check_multi_call(
