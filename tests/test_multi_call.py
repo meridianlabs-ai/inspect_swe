@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import pytest
@@ -167,13 +167,15 @@ def test_codex_cli_multi_call(sandbox: str) -> None:
 @pytest.mark.slow
 @skip_if_no_openai
 @skip_if_no_docker
-@pytest.mark.parametrize("sandbox", get_available_sandboxes())
-def test_antigravity_attach(sandbox: str) -> None:
+def test_antigravity_attach() -> None:
     from inspect_swe import antigravity
 
+    # Inspect's default Docker sandbox has no network, and the adapter installs
+    # the SDK inside the sandbox, so this image ships with the SDK.
+    dockerfile = Path(__file__).parent / "antigravity" / "Dockerfile"
     check_session_attachment(
         antigravity,
-        sandbox,
+        ("docker", str(dockerfile)),
         "openai/gpt-6-luna",
         """\
 from pathlib import Path
@@ -285,7 +287,7 @@ def test_freehand_multi_call_google(sandbox: str) -> None:
 
 def check_session_attachment(
     agent: Callable[..., Agent],
-    sandbox: str,
+    sandbox: str | tuple[str, str],
     model: str,
     journal: str,
     **agent_options: Any,
