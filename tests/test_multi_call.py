@@ -287,7 +287,7 @@ def test_freehand_multi_call_google(sandbox: str) -> None:
 
 def check_session_attachment(
     agent: Callable[..., Agent],
-    sandbox: str,
+    sandbox: str | tuple[str, str],
     model: str,
     journal: str,
     **agent_options: Any,

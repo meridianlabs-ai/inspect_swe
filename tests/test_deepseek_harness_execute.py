@@ -8,11 +8,13 @@ runs there, and what it hands the bridge.
 import importlib
 import json
 import shlex
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from fnmatch import fnmatchcase
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
+from unittest.mock import Mock, create_autospec
 
 import anyio
 import pytest
@@ -41,7 +43,7 @@ from inspect_ai.tool import (
     ToolDef,
     tool,
 )
-from inspect_ai.util import Store
+from inspect_ai.util import ExecResult, SandboxEnvironment, Store
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import deepseek_harness
 from inspect_swe._deepseek_harness._events.consumer import DshConsumer
@@ -104,7 +106,7 @@ class FakeSandbox:
         self.exec_remote_calls: list[dict[str, Any]] = []
         self.execs: list[list[str]] = []
         self.written: dict[str, str] = {}
-        self.write_users: list[str | None] = []
+        self.user: str | None = None
         self.journals: set[str] = set()
         self.next_session = SESSION_ID
         self.reported_session: str | int | None = None
@@ -114,6 +116,7 @@ class FakeSandbox:
         self.on_run: Callable[[FakeBridge], FakeResult | None] | None = None
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> FakeResult:
+        assert kwargs.get("user") == self.user
         self.execs.append(cmd)
         if cmd == ["bash", "-c", 'echo "$HOME"']:
             return FakeResult(stdout="/root\n")
@@ -135,12 +138,13 @@ class FakeSandbox:
     async def write_file(
         self, path: str, contents: str, *, user: str | None = None
     ) -> None:
+        assert user == self.user
         self.written[path] = contents
-        self.write_users.append(user)
 
     async def exec_remote(
         self, cmd: list[str], options: Any, stream: bool
     ) -> FakeResult:
+        assert options.user == self.user
         self.exec_remote_calls.append({"cmd": cmd, "options": options})
         events_path = shlex.split(cmd[2])[-1]
         session_id = (
@@ -230,13 +234,54 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
     return Run(monkeypatch)
 
 
-def test_launch_files_use_the_agent_user(run: Run) -> None:
-    run(
-        [ChatMessageUser(content=PROMPT)],
-        user="worker",
-        env={"DSH_HOME": "/home/worker/private"},
+def test_deepseek_uses_the_agent_user_for_setup_and_resume(run: Run) -> None:
+    run.sbox.user = "worker"
+    agent = run.agent(user="worker", env={"DSH_HOME": "/home/worker/private"})
+    first = ChatMessageUser(content=PROMPT)
+    anyio.run(agent, AgentState(messages=[first]))
+    anyio.run(
+        agent, AgentState(messages=[first, ChatMessageAssistant(content="Done"), first])
     )
-    assert run.sbox.write_users == ["worker", "worker"]
+    assert len(run.sbox.exec_remote_calls) == 2
+
+
+@pytest.mark.parametrize("after_setup", [False, True])
+def test_deepseek_checks_launch_limits(
+    run: Run, monkeypatch: pytest.MonkeyPatch, after_setup: bool
+) -> None:
+    stop = RuntimeError("launch blocked")
+    check = Mock(side_effect=[None, stop] if after_setup else [stop])
+    monkeypatch.setattr(dsh_module, "check_agent_launch_limits", check)
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        run([ChatMessageUser(content=PROMPT)])
+    assert bool(run.sbox.written) == after_setup
+    assert not run.sbox.exec_remote_calls
+
+
+async def test_deepseek_requires_the_requested_native_journal(tmp_path: Path) -> None:
+    async def exec_local(cmd: list[str], *, user: str | None) -> ExecResult[str]:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return ExecResult(
+            result.returncode == 0, result.returncode, result.stdout, result.stderr
+        )
+
+    sandbox = create_autospec(SandboxEnvironment, instance=True)
+    sandbox.exec.side_effect = exec_local
+    root = tmp_path / "sessions" / "workspace"
+    journal = root / SESSION_ID / "session.v4.jsonl.zstd"
+    journal.mkdir(parents=True)
+    for path in (
+        journal.with_name("notes.txt"),
+        root / "session-other" / journal.name,
+        tmp_path / SESSION_ID / journal.name,
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with pytest.raises(RuntimeError, match="is missing"):
+        await dsh_module._require_session(sandbox, str(tmp_path), SESSION_ID, None)
+    journal.rmdir()
+    journal.touch()
+    await dsh_module._require_session(sandbox, str(tmp_path), SESSION_ID, None)
 
 
 def _generation(
@@ -573,6 +618,7 @@ def test_rejects_invalid_session_id(session_id: str | bytes) -> None:
 
 @pytest.mark.parametrize("case", ["no-pointer", "deleted-journal", "explicit-id"])
 def test_refuses_to_resume_missing_session(run: Run, case: str) -> None:
+    run.sbox.lookup_error = case == "no-pointer"
     agent = run.agent(resume_session_id=SESSION_ID if case == "explicit-id" else None)
     if case == "deleted-journal":
         anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
