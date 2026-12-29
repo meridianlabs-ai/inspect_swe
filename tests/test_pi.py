@@ -131,7 +131,7 @@ def test_pi_complete_json_turn() -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_pi_multi_call(sandbox: str) -> None:
     log = run_example(
-        example="multi_call", agent="pi", model="openai/gpt-5-mini", sandbox=sandbox
+        example="multi_call", agent="pi", model="openai/gpt-6-luna", sandbox=sandbox
     )[0]
     skip_if_eval_github_rate_limited(log)
     assert log.status == "success", log.error
