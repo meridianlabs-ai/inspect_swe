@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from inspect_ai.agent import AgentState
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
+from inspect_ai.scorer import Score
 from inspect_ai.util import ExecResult, Store
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe._mini_swe_agent.resumable_agent import ResumableAgent
@@ -25,10 +26,12 @@ def output_trajectory(cmd: list[str]) -> str:
 class FakeSandbox:
     def __init__(self) -> None:
         self.exec_remote_calls: list[dict[str, Any]] = []
+        self.user: str | None = None
         self.trajectories: set[str] = set()
         self.launch_result = ExecResult(True, 0, "", "")
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        assert kwargs.get("user") == self.user
         exists = cmd[:2] != ["test", "-f"] or cmd[2] in self.trajectories
         return ExecResult(exists, 0 if exists else 1, "", "")
 
@@ -38,6 +41,7 @@ class FakeSandbox:
     async def exec_remote(
         self, cmd: list[str], options: Any, stream: bool
     ) -> ExecResult[str]:
+        assert options.user == self.user
         self.exec_remote_calls.append({"cmd": cmd, "env": options.env})
         if self.launch_result.success:
             self.trajectories.add(output_trajectory(cmd))
@@ -64,6 +68,37 @@ def mini_sandbox(monkeypatch: pytest.MonkeyPatch) -> FakeSandbox:
         mini_module, "ensure_agent_wheel_installed", AsyncMock(return_value="mini")
     )
     return sbox
+
+
+@pytest.mark.parametrize("after_setup", [False, True])
+async def test_mini_checks_limits_before_setup_and_dispatch(
+    mini_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch, after_setup: bool
+) -> None:
+    stop = RuntimeError("launch blocked")
+    check = Mock(side_effect=[None, stop] if after_setup else [stop])
+    install = AsyncMock(return_value="mini")
+    monkeypatch.setattr(mini_module, "check_agent_launch_limits", check)
+    monkeypatch.setattr(mini_module, "ensure_agent_wheel_installed", install)
+    agent = mini_module.mini_swe_agent(model="mockllm/model")
+
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        await agent(AgentState(messages=[ChatMessageUser(content="First task")]))
+    assert install.await_count == int(after_setup)
+    assert not mini_sandbox.exec_remote_calls
+
+
+async def test_mini_refuses_trajectory_removed_between_attempts(
+    mini_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def score_and_delete(state: AgentState) -> list[Score]:
+        mini_sandbox.trajectories.clear()
+        return [Score(value=0)]
+
+    monkeypatch.setattr(mini_module, "score", score_and_delete)
+    agent = mini_module.mini_swe_agent(model="mockllm/model", attempts=2)
+    with pytest.raises(RuntimeError, match="Cannot resume mini-swe-agent:.*missing"):
+        await agent(AgentState(messages=[ChatMessageUser(content="First task")]))
+    assert len(mini_sandbox.exec_remote_calls) == 1
 
 
 async def test_mini_resumes_only_its_own_trajectory(mini_sandbox: FakeSandbox) -> None:
@@ -151,8 +186,9 @@ async def test_mini_attaches_by_uuid(mini_sandbox: FakeSandbox) -> None:
     session_id = str(uuid4())
     trajectory = f"/var/tmp/.mini-swe-trajectory-{session_id}.json"
     mini_sandbox.trajectories.add(trajectory)
+    mini_sandbox.user = "worker"
     agent = mini_module.mini_swe_agent(
-        model="mockllm/model", resume_session_id=session_id.upper()
+        model="mockllm/model", user="worker", resume_session_id=session_id.upper()
     )
     await agent(AgentState(messages=[ChatMessageUser(content="Continue")]))
 
