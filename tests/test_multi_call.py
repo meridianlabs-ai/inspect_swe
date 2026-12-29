@@ -286,7 +286,7 @@ for path in Path('/tmp/kimi-attach/sessions').glob('*/session_*/agents/main/wire
 
 def check_session_attachment(
     agent: Callable[..., Agent],
-    sandbox: str,
+    sandbox: str | tuple[str, str],
     model: str,
     journal: str,
     **agent_options: Any,
