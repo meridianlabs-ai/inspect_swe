@@ -244,8 +244,11 @@ def gemini_cli(
             # mcp servers
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
-            sandbox_home = await resolve_sandbox_home(
-                sbox, user, env.get("HOME") if centaur is False else None
+            sandbox_home = join_path(
+                agent_cwd,
+                await resolve_sandbox_home(
+                    sbox, user, env.get("HOME") if centaur is False else None
+                ),
             )
             managed_homes = join_path(sandbox_home, ".inspect-gemini")
             configured_home = env.get("GEMINI_CLI_HOME")
@@ -277,11 +280,15 @@ def gemini_cli(
                     else sandbox_home
                 )
 
+            launch_home = gemini_home
+            if configured_home or centaur:
+                launch_home = await _launch_home(sbox, gemini_home, user)
+
             # write settings.json: disable Clearcut usage-statistics telemetry
             # (on by default; only disable is via this settings key — env
             # vars / DO_NOT_TRACK are not honoured) and register MCP servers
             settings_json = build_gemini_settings(all_mcp_servers)
-            gemini_settings_dir = join_path(gemini_home, ".gemini")
+            gemini_settings_dir = join_path(launch_home, ".gemini")
             await sbox.write_file(
                 join_path(gemini_settings_dir, "settings.json"),
                 settings_json,
@@ -331,7 +338,7 @@ def gemini_cli(
                 "PATH": f"{node_dir}:/usr/local/bin:/usr/bin:/bin",
                 **env,
                 "HOME": sandbox_home,
-                "GEMINI_CLI_HOME": gemini_home,
+                "GEMINI_CLI_HOME": launch_home,
             }
 
             # Compute bridged HTTP configs once at the outer scope so both the
@@ -392,7 +399,7 @@ def gemini_cli(
                         await _require_session(
                             sbox,
                             node_binary,
-                            gemini_home,
+                            launch_home,
                             session_id,
                             agent_cwd,
                             user,
@@ -481,6 +488,44 @@ def gemini_cli(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+async def _launch_home(sandbox: SandboxEnvironment, home: str, user: str | None) -> str:
+    # Gemini reads settings and instructions relative to GEMINI_CLI_HOME.
+    # Keep bridge files separate from a populated profile, but point the
+    # CLI at the same project journals that we inspect before dispatch.
+    profile = join_path(home, ".gemini")
+    for name in ("settings.json", "GEMINI.md"):
+        if (await sandbox.exec(["test", "-f", f"{profile}/{name}"], user=user)).success:
+            break
+    else:
+        return home
+
+    launch = join_path(profile, "inspect")
+    settings = join_path(launch, ".gemini")
+    sessions = join_path(profile, "tmp")
+    target = join_path(settings, "tmp")
+    existing = await sandbox.exec(["readlink", target], user=user)
+    if existing.success:
+        if existing.stdout.rstrip("\n") != sessions:
+            raise RuntimeError(
+                "Gemini launch home points to another session directory."
+            )
+        return launch
+
+    await sandbox.exec(["mkdir", "-p", sessions, settings], user=user)
+    # A pre-existing journal can have instructions in the original home.
+    original = join_path(profile, "GEMINI.md")
+    if (await sandbox.exec(["test", "-f", original], user=user)).success:
+        copied = await sandbox.exec(["cp", original, settings], user=user)
+        if not copied.success:
+            raise RuntimeError(
+                f"Cannot copy Gemini instructions: {copied.stderr.strip()}"
+            )
+    link = await sandbox.exec(["ln", "-s", sessions, target], user=user)
+    if not link.success:
+        raise RuntimeError(f"Cannot link Gemini sessions: {link.stderr.strip()}")
+    return launch
 
 
 async def _require_session(
@@ -643,7 +688,7 @@ async def _run_gemini_cli_centaur(
     # build .bashrc content - only export vars needed for the gemini alias,
     # not HOME which would break human_cli (PATH is needed for node)
     centaur_env = {k: v for k, v in agent_env.items() if k != "HOME"}
-    agent_env_vars = [f'export {k}="{v}"' for k, v in centaur_env.items()]
+    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in centaur_env.items()]
     alias_cmd = shlex.join(gemini_cmd)
     alias_cmd = "alias gemini='" + alias_cmd.replace("'", "'\\''") + "'"
     bashrc = "\n".join(agent_env_vars + ["", alias_cmd])
