@@ -389,6 +389,27 @@ def pi_state(instructions: str = "Original rules.") -> AgentState:
     )
 
 
+async def test_pi_retries_attachment_after_interrupted_setup(
+    pi_execution: PiExecution, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sbox = pi_execution.sbox
+    await pi_module.pi()(pi_state())
+    journal = sbox.journal_path()
+    agent = pi_module.pi(resume_session_id=json.loads(sbox.files[journal])["id"])
+
+    async def interrupt(**kwargs: Any) -> None:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sbox, "write_file", interrupt)
+        with pytest.raises(TimeoutError):
+            await agent(pi_state())
+    await agent(pi_state())
+    assert len(sbox.remote) == 2
+    cmd, _, _ = sbox.remote[-1]
+    assert cmd[cmd.index("--session") + 1] == journal
+
+
 async def test_pi_attaches_by_native_uuid_and_preserves_carriers(
     pi_execution: PiExecution,
 ) -> None:

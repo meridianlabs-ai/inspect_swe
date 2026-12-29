@@ -214,7 +214,8 @@ def pi(
             through the bridge and require a model that supports reasoning.
         max_context_size: Context window for Pi's compaction. Defaults to Inspect
             model metadata; required when the model has no context metadata.
-        resume_session_id: Native session ID to resume on the first headless call.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
     """
     if thinking not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
         raise ValueError(f"Unsupported Pi thinking level: {thinking}")
