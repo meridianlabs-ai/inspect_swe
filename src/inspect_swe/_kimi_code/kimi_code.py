@@ -380,11 +380,17 @@ def kimi_code(
                     )
                 except FileNotFoundError:
                     pass
+                except tomllib.TOMLDecodeError as ex:
+                    raise RuntimeError(
+                        f"Cannot parse Kimi settings at {profile_home}/config.toml: {ex}"
+                    ) from ex
                 try:
                     mcp = json.loads(
                         await sbox.read_file(f"{profile_home}/mcp.json", user=user)
                     )
-                except FileNotFoundError:
+                except (FileNotFoundError, json.JSONDecodeError):
+                    # Kimi ignores malformed MCP files. Stripping comments here
+                    # could activate servers the CLI itself would never start.
                     pass
             await sbox.write_file(
                 f"{launch_home}/config.toml",

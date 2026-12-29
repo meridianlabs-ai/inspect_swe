@@ -380,6 +380,38 @@ async def test_kimi_uses_effective_home_for_fresh_and_resumed_state(
     assert [env["HOME"] for env in kimi_sandbox.launch_envs] == [expected, expected]
 
 
+async def test_kimi_skips_mcp_settings_that_the_cli_cannot_parse(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    home = "/workspace/existing kimi"
+    path = f"{home}/mcp.json"
+    original = '// ignored by Kimi\n{"mcpServers":{"disabled":{"command":"run"}}}'
+    kimi_sandbox.files[path] = original
+    agent = kimi_code(
+        cwd="/workspace",
+        env={"KIMI_CODE_HOME": home},
+        mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
+        max_context_size=2000,
+    )
+    await agent(_kimi_turn())
+    servers = json.loads(kimi_sandbox.files[f"{home}/inspect/mcp.json"])["mcpServers"]
+    assert set(servers) == {"bridge"}
+    assert kimi_sandbox.files[path] == original
+
+
+async def test_kimi_names_broken_profile_config(kimi_sandbox: KimiSandbox) -> None:
+    home = "/workspace/existing kimi"
+    path = f"{home}/config.toml"
+    kimi_sandbox.files[path] = "[invalid"
+    agent = kimi_code(
+        cwd="/workspace", env={"KIMI_CODE_HOME": home}, max_context_size=2000
+    )
+    with pytest.raises(RuntimeError, match="config.toml") as error:
+        await agent(_kimi_turn())
+    assert path in str(error.value)
+    assert not kimi_sandbox.launch_envs
+
+
 @pytest.mark.parametrize("centaur", [False, True])
 async def test_kimi_preserves_existing_profile(
     kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, centaur: bool
