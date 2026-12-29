@@ -75,8 +75,9 @@ def test_owned_session_id_uses_only_the_requested_or_recorded_session() -> None:
     init_subtask_store(Store())
     store().set("same_agent", "owned")
     store().set("other_agent", "unrelated")
-    assert owned_session_id("same_agent", False, "requested") == "requested"
+    assert owned_session_id("same_agent", False, "requested") is None
     assert owned_session_id("same_agent", True, "requested") == "owned"
+    assert owned_session_id("missing", False, "requested") == "requested"
     assert owned_session_id("missing", True, "requested") == "requested"
     assert owned_session_id("missing", True, None) is None
 
