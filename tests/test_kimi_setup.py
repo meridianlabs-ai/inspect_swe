@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, create_autospec, patch
 from uuid import uuid4
 
@@ -261,7 +262,8 @@ def test_kimi_rejects_invalid_attachment() -> None:
         kimi_code(centaur=True, resume_session_id=_SAVED_ID)
 
 
-async def test_kimi_checks_the_native_journal_and_profile_links(tmp_path: Path) -> None:
+@pytest.fixture
+def local_sandbox() -> SandboxEnvironment:
     async def exec_local(cmd: list[str], *, user: str | None) -> ExecResult[str]:
         result = subprocess.run(cmd, text=True, capture_output=True, check=False)
         return ExecResult(
@@ -270,6 +272,13 @@ async def test_kimi_checks_the_native_journal_and_profile_links(tmp_path: Path) 
 
     sandbox = create_autospec(SandboxEnvironment, instance=True)
     sandbox.exec.side_effect = exec_local
+    return cast(SandboxEnvironment, sandbox)
+
+
+async def test_kimi_checks_the_native_journal(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    sandbox = local_sandbox
     home = str(tmp_path)
     journal = Path(_journal(home, _SAVED_ID))
     journal.parent.mkdir(parents=True)
@@ -290,13 +299,30 @@ async def test_kimi_checks_the_native_journal_and_profile_links(tmp_path: Path) 
     with pytest.raises(RuntimeError, match="ambiguous"):
         await _KIMI_CODE_MODULE._require_session(sandbox, home, _SAVED_ID, None)
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_kimi_links_the_selected_profile(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    sandbox = local_sandbox
+    home = str(tmp_path)
     launch = tmp_path / "inspect"
+    for directory in ("hooks", "agents", "skills"):
+        (tmp_path / directory).mkdir()
+    (tmp_path / "AGENTS.md").write_text("Profile rules")
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox, home, str(launch), None, link_sessions=False
+    )
+    assert not (launch / "sessions").is_symlink()
+    for entry in ("hooks", "agents", "skills", "AGENTS.md"):
+        assert (launch / entry).resolve() == tmp_path / entry
+
     (launch / "sessions").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="Cannot link Kimi sessions"):
         await _KIMI_CODE_MODULE._link_profile(
             sandbox, home, str(launch), None, link_sessions=True
         )
-    (tmp_path / "skills").mkdir()
+    (launch / "skills").unlink()
     (launch / "skills").mkdir()
     with pytest.raises(RuntimeError, match="Cannot link Kimi profile"):
         await _KIMI_CODE_MODULE._link_profile(
@@ -361,7 +387,7 @@ async def test_kimi_preserves_existing_profile(
     home = "/workspace/existing kimi"
     original = {
         f"{home}/config.toml": """
-default_model = "custom"
+default_model = "custom"  # user settings
 telemetry = true
 extra_skill_dirs = ["/existing"]
 [[hooks]]
@@ -373,7 +399,14 @@ pattern = "Shell"
 [models."custom.model"]
 provider = "original"
 """,
-        f"{home}/mcp.json": '{"mcpServers": {"original": {"command":"run"}}}',
+        f"{home}/mcp.json": json.dumps(
+            {
+                "mcpServers": {
+                    "original": {"command": "run"},
+                    "bridge": {"command": "other"},
+                }
+            }
+        ),
     }
     kimi_sandbox.files.update(original)
     run_centaur = AsyncMock()
@@ -411,10 +444,9 @@ provider = "original"
         {"decision": "allow", "pattern": "mcp__bridge__*"},
         {"decision": "deny", "pattern": "WebFetch"},
     ]
-    assert set(json.loads(kimi_sandbox.files[f"{launch}/mcp.json"])["mcpServers"]) == {
-        "original",
-        "bridge",
-    }
+    servers = json.loads(kimi_sandbox.files[f"{launch}/mcp.json"])["mcpServers"]
+    assert servers["original"] == {"command": "run"}
+    assert servers["bridge"]["command"] == "serve"
 
 
 @pytest.mark.parametrize(
