@@ -390,8 +390,13 @@ def test_same_agent_concurrent_launches_keep_separate_files(
     anyio.run(check)
 
 
-def test_home_override_controls_fresh_and_resumed_storage(run: Run) -> None:
-    agent = run.agent(env={"HOME": "/custom"})
+@pytest.mark.parametrize(
+    ("home", "expected"), [("/custom", "/custom"), ("custom", "/root/custom")]
+)
+def test_home_override_controls_fresh_and_resumed_storage(
+    run: Run, home: str, expected: str
+) -> None:
+    agent = run.agent(env={"HOME": home})
     anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
     anyio.run(
         agent,
@@ -404,11 +409,11 @@ def test_home_override_controls_fresh_and_resumed_storage(run: Run) -> None:
     )
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
     assert [row["options"].env["HOME"] for row in run.sbox.exec_remote_calls] == [
-        "/custom",
-        "/custom",
+        expected,
+        expected,
     ]
     assert [row["options"].env["DSH_HOME"] for row in run.sbox.exec_remote_calls] == [
-        "/custom/.dsh-inspect"
+        f"{expected}/.dsh-inspect"
     ] * 2
 
 
@@ -469,6 +474,24 @@ def test_deepseek_canonicalizes_reported_session_ids(run: Run) -> None:
         ),
     )
     assert run.dsh_argv[run.dsh_argv.index("--session-id") + 1] == SESSION_ID
+
+
+def test_explicit_session_survives_interrupted_setup(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run([ChatMessageUser(content=PROMPT)])
+    agent = run.agent(resume_session_id=SESSION_ID)
+
+    async def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.sbox, "write_file", interrupt)
+        with pytest.raises(TimeoutError):
+            anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Next")]))
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Next")]))
+    assert len(run.sbox.exec_remote_calls) == 2
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
 
 
 def test_explicit_session_id_reattaches_in_configured_home(run: Run) -> None:

@@ -29,7 +29,7 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. These are visible to the model (its shell tool can print them). |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
-| `resume_session_id` | Native session ID to resume on the first headless call. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -65,7 +65,7 @@ The only key `dsh` is given for inference is a dummy one for the model bridge.
 
 Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each invocation has separate launch files. The task that starts a new session includes the caller's system instructions. Resumed turns send only the new user messages. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
+DeepSeek uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. Relative home paths resolve against the agent's working directory. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. Attachment reuses the instructions saved with the original task. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
 
 ## Sub-Agents
 

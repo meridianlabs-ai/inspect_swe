@@ -179,8 +179,9 @@ def deepseek_harness(
             - "x.x.x": Download and use a specific version (a
               `deepseek-harness-runtime-bin` PyPI version, e.g. "0.2.1rc2")
         debug: Trace all debug output.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For DeepSeek, use the `session-<uuid>` reported by dsh.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For DeepSeek, use the `session-<uuid>` reported by dsh.
     """
     resume_session_id = validate_resume_session_id(
         resume_session_id, normalize=partial(normalize_session_uuid, prefix="session-")
@@ -245,17 +246,16 @@ def deepseek_harness(
 
         sbox = sandbox_env(sandbox)
         agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
-        sandbox_home = await resolve_sandbox_home(sbox, user, (env or {}).get("HOME"))
+        sandbox_home = join_path(
+            agent_cwd, await resolve_sandbox_home(sbox, user, (env or {}).get("HOME"))
+        )
         dsh_home = join_path(
             agent_cwd, (env or {}).get("DSH_HOME") or f"{sandbox_home}/.dsh-inspect"
         )
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        requested_session_id = (
-            resume_session_id if store().get(session_key) is None else None
-        )
         session_id = owned_session_id(
-            session_key, has_assistant_response, requested_session_id
+            session_key, has_assistant_response, resume_session_id
         )
         resuming = has_assistant_response or session_id is not None
         if resuming:
