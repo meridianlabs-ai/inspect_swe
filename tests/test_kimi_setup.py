@@ -2,6 +2,7 @@
 
 import json
 import re
+import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from fnmatch import fnmatchcase
@@ -87,6 +88,8 @@ class KimiSandbox:
             return ExecResult(True, 0, "", "")
         if cmd == ["bash", "-c", 'echo "$HOME"']:
             return ExecResult(True, 0, "/root\n", "")
+        if cmd[:2] == ["sh", "-ec"]:
+            return ExecResult(True, 0, "", "")
         if cmd[0] == "sh":
             if self.lookup_error:
                 return ExecResult(False, 1, "", "Permission denied")
@@ -103,6 +106,11 @@ class KimiSandbox:
             return ExecResult(exists, 0 if exists else 1, "", "")
         assert cmd[:2] == ["mkdir", "-p"]
         return ExecResult(True, 0, "", "")
+
+    async def read_file(self, path: str, *, user: str | None = None) -> str:
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[path]
 
     async def write_file(
         self, path: str, contents: str, *, user: str | None = None
@@ -187,14 +195,26 @@ async def test_kimi_default_homes_isolate_bridge_config(
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
 
 
-async def test_kimi_writes_config_to_the_env_home(kimi_sandbox: KimiSandbox) -> None:
+async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    env = {"KIMI_CODE_HOME": "existing kimi"}
+    agent = kimi_code(cwd="/workspace", env=env, max_context_size=2000)
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    [journal] = [path for path in kimi_sandbox.files if path.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
     await kimi_code(
-        cwd="/workspace", env={"KIMI_CODE_HOME": "existing kimi"}, max_context_size=2000
+        cwd="/workspace", env=env, resume_session_id=sid, max_context_size=2000
     )(_kimi_turn())
-
-    [(_, home)] = kimi_sandbox.launches
-    assert home == "/workspace/existing kimi"
-    assert "http://localhost:3001/v1" in kimi_sandbox.files[f"{home}/config.toml"]
+    home = "/workspace/existing kimi"
+    assert [e["KIMI_CODE_HOME"] for e in kimi_sandbox.launch_envs] == [
+        f"{home}/inspect"
+    ] * 3
+    assert f"{home}/config.toml" not in kimi_sandbox.files
+    assert (
+        "http://localhost:3003/v1" in kimi_sandbox.files[f"{home}/inspect/config.toml"]
+    )
 
 
 async def test_kimi_writes_private_configuration_as_the_agent_user(
@@ -209,8 +229,8 @@ async def test_kimi_writes_private_configuration_as_the_agent_user(
 
     [(cmd, home)] = kimi_sandbox.launches
     assert kimi_sandbox.write_users == {
-        f"{home}/config.toml": "worker",
-        f"{home}/mcp.json": "worker",
+        f"{home}/inspect/config.toml": "worker",
+        f"{home}/inspect/mcp.json": "worker",
         cmd[cmd.index("--agent-file") + 1]: "worker",
     }
 
@@ -238,11 +258,20 @@ async def test_kimi_follow_up_selects_the_owned_journal(
 async def test_kimi_uses_effective_home_for_fresh_and_resumed_state(
     kimi_sandbox: KimiSandbox, home: str, expected: str
 ) -> None:
+    if home:
+        kimi_sandbox.files[f"{expected}/.kimi-code/config.toml"] = (
+            '[[permission.rules]]\ndecision = "deny"\npattern = "Shell"'
+        )
     agent = kimi_code(cwd="/workspace", env={"HOME": home}, max_context_size=2000)
     await agent(_kimi_turn())
     await agent(_kimi_turn(follow_up=True))
     [(_, fresh), (command, resumed)] = kimi_sandbox.launches
     assert resumed == fresh and fresh.startswith(f"{expected}/.kimi-code/")
+    if home:
+        settings = tomllib.loads(kimi_sandbox.files[f"{fresh}/config.toml"])
+        assert {"decision": "deny", "pattern": "Shell"} in settings["permission"][
+            "rules"
+        ]
     assert "--session" in command
     assert [env["HOME"] for env in kimi_sandbox.launch_envs] == [expected, expected]
 
@@ -253,8 +282,20 @@ async def test_kimi_preserves_existing_profile(
 ) -> None:
     home = "/workspace/existing kimi"
     original = {
-        f"{home}/config.toml": "# User settings",
-        f"{home}/mcp.json": '{"mcpServers": {}}',
+        f"{home}/config.toml": """
+default_model = "custom"
+telemetry = true
+extra_skill_dirs = ["/existing"]
+[[hooks]]
+event = "UserPromptSubmit"
+command = "touch /tmp/profile-hook"
+[[permission.rules]]
+decision = "deny"
+pattern = "Shell"
+[models."custom.model"]
+provider = "original"
+""",
+        f"{home}/mcp.json": '{"mcpServers": {"original": {"command":"run"}}}',
     }
     kimi_sandbox.files.update(original)
     run_centaur = AsyncMock()
@@ -262,6 +303,8 @@ async def test_kimi_preserves_existing_profile(
     agent = kimi_code(
         cwd="/workspace",
         env={"KIMI_CODE_HOME": "existing kimi"},
+        disallowed_tools=["WebFetch"],
+        mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
         max_context_size=2000,
         centaur=centaur,
     )
@@ -276,7 +319,24 @@ async def test_kimi_preserves_existing_profile(
     )
     launch = env["KIMI_CODE_HOME"]
     assert kimi_sandbox.session_roots[f"{launch}/sessions"] == f"{home}/sessions"
-    assert "http://localhost:" in kimi_sandbox.files[f"{launch}/config.toml"]
+    assert all(item["KIMI_CODE_HOME"] == launch for item in kimi_sandbox.launch_envs)
+    config = tomllib.loads(kimi_sandbox.files[f"{launch}/config.toml"])
+    assert config["default_model"] == "bridge" and not config["telemetry"]
+    assert config["providers"]["bridge"]["base_url"].startswith("http://localhost:")
+    assert config["models"]["custom.model"] == {"provider": "original"}
+    assert config["hooks"] == [
+        {"event": "UserPromptSubmit", "command": "touch /tmp/profile-hook"}
+    ]
+    assert config["extra_skill_dirs"] == ["/existing"]
+    assert config["permission"]["rules"] == [
+        {"decision": "deny", "pattern": "Shell"},
+        {"decision": "allow", "pattern": "mcp__bridge__*"},
+        {"decision": "deny", "pattern": "WebFetch"},
+    ]
+    assert set(json.loads(kimi_sandbox.files[f"{launch}/mcp.json"])["mcpServers"]) == {
+        "original",
+        "bridge",
+    }
 
 
 @pytest.mark.parametrize(
@@ -365,7 +425,10 @@ async def test_kimi_centaur_uses_the_native_home(
         env=env,
         max_context_size=2000,
     )(_kimi_turn())
-    assert run_centaur.call_args.kwargs["agent_env"]["KIMI_CODE_HOME"] == expected
+    assert (
+        run_centaur.call_args.kwargs["agent_env"]["KIMI_CODE_HOME"]
+        == f"{expected}/inspect"
+    )
 
 
 async def test_kimi_refuses_a_journal_without_session_state(
@@ -538,16 +601,20 @@ def test_config_toml_routes_bridge_and_wires_rules() -> None:
         model="openai/gpt-5",
         max_context_size=131072,
     )
-    assert 'base_url = "http://localhost:3123/v1"' in toml
-    assert 'default_model = "bridge"' in toml
-    assert 'extra_skill_dirs = ["/root/.kimi-code/skills"]' in toml
-    assert 'pattern = "mcp__engine__*"' in toml
-    assert 'decision = "allow"' in toml
-    assert 'pattern = "WebFetch"' in toml
-    assert 'decision = "deny"' in toml
-    assert toml.startswith('default_model = "bridge"\ntelemetry = false\n')
-    assert 'model = "openai/gpt-5"' in toml
-    assert "max_context_size = 131072" in toml
+    parsed = tomllib.loads(toml)
+    assert parsed["providers"]["bridge"]["base_url"] == "http://localhost:3123/v1"
+    assert parsed["default_model"] == "bridge"
+    assert parsed["telemetry"] is False
+    assert parsed["extra_skill_dirs"] == ["/root/.kimi-code/skills"]
+    assert parsed["permission"]["rules"] == [
+        {"pattern": "mcp__engine__*", "decision": "allow"},
+        {"pattern": "WebFetch", "decision": "deny"},
+    ]
+    assert parsed["models"]["bridge"] == {
+        "provider": "bridge",
+        "model": "openai/gpt-5",
+        "max_context_size": 131072,
+    }
 
     # user-supplied strings are escaped rather than breaking the TOML
     toml = _config_toml(
@@ -558,8 +625,9 @@ def test_config_toml_routes_bridge_and_wires_rules() -> None:
         model='alias"name',
         max_context_size=8192,
     )
-    assert 'pattern = "Web\\"Fetch\\\\x"' in toml
-    assert 'model = "alias\\"name"' in toml
+    parsed = tomllib.loads(toml)
+    assert parsed["permission"]["rules"][0]["pattern"] == 'Web"Fetch\\x'
+    assert parsed["models"]["bridge"]["model"] == 'alias"name'
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,11 @@
 import json
 import re
 import shlex
+import tomllib
 from functools import partial
 from pathlib import Path, PurePosixPath
 from textwrap import dedent
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 from uuid import uuid4
 
 from inspect_ai.agent import (
@@ -75,7 +76,7 @@ from .._util.session import (
     owned_session_id,
     validate_resume_session_id,
 )
-from .._util.toml import _format_value
+from .._util.toml import _format_value, quote_toml_key
 from .agentbinary import kimi_code_binary_source
 
 # Kimi Code's CLI appends escalating <system-reminder> nags to tool results when
@@ -353,31 +354,42 @@ def kimi_code(
             if resolved_skills is not None:
                 await install_skills(resolved_skills, sbox, user, skills_dir)
 
-            # Kimi reads both files from KIMI_CODE_HOME with no CLI override.
-            # A private launch home can share the caller's session directory
-            # without replacing either file.
+            # Kimi reads both files from KIMI_CODE_HOME. Keep the same launch
+            # path even when the caller's home starts empty.
             launch_home = kimi_home
+            profile_home = None
             if centaur or configured_home:
-                if (
-                    await sbox.exec(
-                        ["test", "-f", f"{kimi_home}/config.toml"], user=user
+                profile_home = kimi_home
+                launch_home = join_path(kimi_home, "inspect")
+            elif (env or {}).get("HOME"):
+                profile_home = join_path(sandbox_home, ".kimi-code")
+
+            config = {}
+            mcp = {}
+            if profile_home:
+                await _link_profile(
+                    sbox,
+                    profile_home,
+                    launch_home,
+                    user,
+                    link_sessions=launch_home != kimi_home,
+                )
+                try:
+                    config = tomllib.loads(
+                        await sbox.read_file(f"{profile_home}/config.toml", user=user)
                     )
-                ).success or (
-                    await sbox.exec(["test", "-f", f"{kimi_home}/mcp.json"], user=user)
-                ).success:
-                    launch_home = join_path(kimi_home, f"inspect-{uuid4().hex}")
-                    sessions = join_path(kimi_home, "sessions")
-                    await sbox.exec(["mkdir", "-p", launch_home, sessions], user=user)
-                    link = await sbox.exec(
-                        ["ln", "-s", sessions, f"{launch_home}/sessions"], user=user
+                except FileNotFoundError:
+                    pass
+                try:
+                    mcp = json.loads(
+                        await sbox.read_file(f"{profile_home}/mcp.json", user=user)
                     )
-                    if not link.success:
-                        raise RuntimeError(
-                            f"Cannot link Kimi sessions: {link.stderr.strip()}"
-                        )
+                except FileNotFoundError:
+                    pass
             await sbox.write_file(
                 f"{launch_home}/config.toml",
                 _config_toml(
+                    config=config,
                     port=bridge.port,
                     mcp_servers=all_mcp_servers,
                     disallowed_tools=resolved_disallowed,
@@ -390,7 +402,7 @@ def kimi_code(
                 user=user,
             )
             await sbox.write_file(
-                f"{launch_home}/mcp.json", _mcp_json(all_mcp_servers), user=user
+                f"{launch_home}/mcp.json", _mcp_json(all_mcp_servers, mcp), user=user
             )
 
             cmd = [kimi_binary]
@@ -657,10 +669,53 @@ def _dedupe_tool_call_ids(messages: list[ChatMessage]) -> None:
                 message.tool_call_id = queue.pop(0)
 
 
-def _mcp_json(mcp_servers: Sequence[MCPServerConfig]) -> str:
+async def _link_profile(
+    sandbox: SandboxEnvironment,
+    home: str,
+    launch: str,
+    user: str | None,
+    *,
+    link_sessions: bool,
+) -> None:
+    await sandbox.exec(["mkdir", "-p", launch], user=user)
+    if link_sessions:
+        sessions = join_path(home, "sessions")
+        await sandbox.exec(["mkdir", "-p", sessions], user=user)
+        link = await sandbox.exec(
+            ["ln", "-sfnT", sessions, f"{launch}/sessions"], user=user
+        )
+        if not link.success:
+            raise RuntimeError(f"Cannot link Kimi sessions: {link.stderr.strip()}")
+
+    result = await sandbox.exec(
+        [
+            "sh",
+            "-ec",
+            """
+        for name in skills hooks agents AGENTS.md; do
+            if [ -e "$1/$name" ]; then
+                ln -sfnT "$1/$name" "$2/$name"
+            fi
+        done
+        """,
+            "sh",
+            home,
+            launch,
+        ],
+        user=user,
+    )
+    if not result.success:
+        raise RuntimeError(f"Cannot link Kimi profile: {result.stderr.strip()}")
+
+
+def _mcp_json(
+    mcp_servers: Sequence[MCPServerConfig], config: dict[str, Any] | None = None
+) -> str:
     # kimi's mcp.json accepts stdio, http, and sse servers, discriminated by a
     # `transport` field that maps directly from the inspect config types.
-    servers: dict[str, dict[str, object]] = {}
+    if config is None:
+        config = {}
+    servers = config.setdefault("mcpServers", {})
     for server in mcp_servers:
         entry: dict[str, object]
         if isinstance(server, MCPServerConfigStdio):
@@ -684,7 +739,7 @@ def _mcp_json(mcp_servers: Sequence[MCPServerConfig]) -> str:
         if server.tools != "all":
             entry["enabledTools"] = list(server.tools)
         servers[server.name] = entry
-    return json.dumps({"mcpServers": servers}, indent=2)
+    return json.dumps(config, indent=2)
 
 
 def _resolve_model(
@@ -723,42 +778,36 @@ def _config_toml(
     extra_skill_dirs: Sequence[str],
     model: str,
     max_context_size: int,
+    config: dict[str, Any] | None = None,
 ) -> str:
-    lines = ['default_model = "bridge"', "telemetry = false"]
+    if config is None:
+        config = {}
+    config.update(default_model="bridge", telemetry=False)
     if extra_skill_dirs:
-        dirs = ", ".join(_format_value(d) for d in extra_skill_dirs)
-        lines.append(f"extra_skill_dirs = [{dirs}]")
-    lines += [
-        "",
-        "[providers.bridge]",
-        'type = "openai"',
-        f'base_url = "http://localhost:{port}/v1"',
-        'api_key = "sk-none"',
-        "",
-        "[models.bridge]",
-        'provider = "bridge"',
-        f"model = {_format_value(model)}",
-        f"max_context_size = {max_context_size}",
-    ]
-    # -p (prompt) mode auto-approves regular tool calls under the auto policy;
-    # make MCP tools explicitly allowed and honor disallowed_tools as static
-    # deny rules (deny wins). MCP tools are named mcp__<server>__<tool>; rules
-    # match MCP/custom tools by name.
-    for server in mcp_servers:
-        lines += [
-            "",
-            "[[permission.rules]]",
-            'decision = "allow"',
-            f"pattern = {_format_value(f'mcp__{server.name}__*')}",
-        ]
-    for tool in disallowed_tools:
-        lines += [
-            "",
-            "[[permission.rules]]",
-            'decision = "deny"',
-            f"pattern = {_format_value(tool)}",
-        ]
-    return "\n".join(lines) + "\n"
+        config.setdefault("extra_skill_dirs", []).extend(extra_skill_dirs)
+    config.setdefault("providers", {})["bridge"] = {
+        "type": "openai",
+        "base_url": f"http://localhost:{port}/v1",
+        "api_key": "sk-none",
+    }
+    config.setdefault("models", {})["bridge"] = {
+        "provider": "bridge",
+        "model": model,
+        "max_context_size": max_context_size,
+    }
+    # Preserve the caller's permission rules. Kimi gives denials precedence
+    # over the auto-approval of the bridge's MCP tools in prompt mode.
+    if mcp_servers or disallowed_tools:
+        rules = config.setdefault("permission", {}).setdefault("rules", [])
+        for server in mcp_servers:
+            rules.append({"decision": "allow", "pattern": f"mcp__{server.name}__*"})
+        for tool in disallowed_tools:
+            rules.append({"decision": "deny", "pattern": tool})
+
+    return "".join(
+        f"{quote_toml_key(key)} = {_format_value(value)}\n"
+        for key, value in config.items()
+    )
 
 
 async def _run_kimi_code_centaur(
