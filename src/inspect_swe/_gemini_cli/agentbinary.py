@@ -98,6 +98,8 @@ async def ensure_gemini_cli_installed(
     if result.success:
         result = await sandbox.exec(
             cmd=[node_path, gemini_binary, "--version"],
+            # Even --version starts writing a project registry in the CLI home.
+            env={"GEMINI_CLI_HOME": gemini_install_dir},
             user=user,
         )
         if result.success:
