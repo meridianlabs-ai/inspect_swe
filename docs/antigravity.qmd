@@ -27,7 +27,7 @@ The following options are supported for customizing the behavior of the agent:
 | `version` | Version of the `google-antigravity` SDK to provision when not already present in the image. |
 | `endpoint_model` | Model name the SDK client presents to the bridge endpoint. |
 | `debug` | Trace the full runner output. |
-| `resume_session_id` | Native session ID to resume on the first headless call. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -47,4 +47,4 @@ If the `google-antigravity` SDK is already importable in the sandbox image (reco
 
 On re-invocation (handoff back, operator follow-up), the agent resumes its own SDK conversation with the original system instructions and sends the new user turn. Each conversation has a separate database and tool-output directory, including when agent instances share a sandbox. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
-To resume an existing session on the first headless call in an Inspect store, pass its native ID as `resume_session_id`. Use the database filename stem under `~/.antigravity-state/session/` and the original sandbox and user. The database and its saved system instructions must be present. The agent raises before launch if it cannot find the session.
+Antigravity uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. Use the database filename stem under `~/.antigravity-state/session/` and the original sandbox and user. The database and its saved system instructions must be present. The agent raises before launch if it cannot find the session.

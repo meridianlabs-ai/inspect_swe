@@ -315,6 +315,23 @@ async def test_resumes_with_original_system_instructions(
     assert resume["prompt"] == "Second task"
 
 
+async def test_explicit_resume_survives_interrupted_setup(
+    antigravity_sandbox: AntigravitySandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("First task"))
+    [(_, session_id)] = antigravity_sandbox.launches
+    agent = antigravity(cwd="/workspace", resume_session_id=session_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            antigravity_sandbox, "write_file", AsyncMock(side_effect=TimeoutError)
+        )
+        with pytest.raises(TimeoutError):
+            await agent(_first_turn("New task"))
+    await agent(_first_turn("New task"))
+    assert len(antigravity_sandbox.launches) == 2
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == session_id
+
+
 async def test_explicit_resume_uses_original_state(
     antigravity_sandbox: AntigravitySandbox,
 ) -> None:
