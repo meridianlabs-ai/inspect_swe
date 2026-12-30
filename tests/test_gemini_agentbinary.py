@@ -70,6 +70,7 @@ async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> 
             "agent",
             runtime=("linux-x64", "/bin/node"),
             require_cli_home=True,
+            home="/home/agent",
         )
 
     with patch.object(agentbinary, "trace"):
@@ -83,7 +84,7 @@ async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> 
     assert probe.kwargs["cmd"] == [SANDBOX_GEMINI, "--version"]
     assert probe.kwargs["user"] == "agent"
     assert probe.kwargs["env"] == {
-        "HOME": SANDBOX_INSTALL_DIR,
+        "HOME": "/home/agent",
         "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
         "PATH": "/bin:/usr/local/bin:/usr/bin:/bin",
     }

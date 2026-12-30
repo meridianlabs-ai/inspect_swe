@@ -904,6 +904,7 @@ async def test_gemini_attaches_to_an_existing_native_session(
     )
     assert adapter.ensure_gemini_cli_setup.await_args.args[2] == "agent"
     assert adapter.ensure_gemini_cli_setup.await_args.kwargs["require_cli_home"] is True
+    assert adapter.ensure_gemini_cli_setup.await_args.kwargs["home"] == "/home/user"
     assert adapter.ensure_gemini_cli_setup.await_args.kwargs["runtime"] == (
         "linux-x64",
         "/bin/node",

@@ -37,6 +37,7 @@ async def ensure_gemini_cli_setup(
     *,
     runtime: tuple[SandboxPlatform, str] | None = None,
     require_cli_home: bool = False,
+    home: str | None = None,
 ) -> tuple[str, str]:
     """Install node and gemini-cli in the sandbox.
 
@@ -59,7 +60,7 @@ async def ensure_gemini_cli_setup(
             key = f"gemini_cli_home_supported_{sandbox_gemini}"
             if not store().get(key):
                 installed = await _installed_version(
-                    sandbox, node_binary, sandbox_gemini, user
+                    sandbox, node_binary, sandbox_gemini, user, home=home
                 )
                 _check_cli_home_version(installed)
                 store().set(key, True)
@@ -85,14 +86,19 @@ def _check_cli_home_version(version: str) -> None:
 
 
 async def _installed_version(
-    sandbox: SandboxEnvironment, node: str, binary: str, user: str | None
+    sandbox: SandboxEnvironment,
+    node: str,
+    binary: str,
+    user: str | None,
+    *,
+    home: str | None = None,
 ) -> str:
-    # Even --version can write a project registry. Old releases ignore GEMINI_CLI_HOME.
-    # Invoke gemini directly because package managers may install a shell wrapper.
+    # Run shell wrappers directly. Version managers such as mise use HOME to
+    # find the CLI, while GEMINI_CLI_HOME keeps registry writes out of the profile.
     result = await sandbox.exec(
         cmd=[binary, "--version"],
         env={
-            "HOME": SANDBOX_INSTALL_DIR,
+            "HOME": home or SANDBOX_INSTALL_DIR,
             "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
             "PATH": f"{posixpath.dirname(node)}:/usr/local/bin:/usr/bin:/bin",
         },

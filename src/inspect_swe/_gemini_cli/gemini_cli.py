@@ -277,7 +277,12 @@ def gemini_cli(
                 await install_skills(resolved_skills, sbox, user, skills_dir)
 
             gemini_binary, node_binary = await ensure_gemini_cli_setup(
-                sbox, version, user, runtime=runtime, require_cli_home=True
+                sbox,
+                version,
+                user,
+                runtime=runtime,
+                require_cli_home=True,
+                home=sandbox_home,
             )
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
