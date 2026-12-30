@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import json
 import shutil
@@ -57,9 +58,6 @@ class GeminiSandbox:
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> ExecResult[str]:
-        if cmd[:2] == ["test", "-f"]:
-            exists = cmd[2] in self.files
-            return ExecResult(exists, int(not exists), "", "")
         if cmd[0] == "ln":
             self.session_roots[cmd[-1]] = cmd[-2]
             return ExecResult(True, 0, "", "")
@@ -166,9 +164,11 @@ async def test_gemini_settings_are_private_to_each_agent(
         )
         await agent(first_turn())
 
-    [(_, alice, _), (_, ben, _)] = gemini_sandbox.launches
-    assert alice != ben
-    for name, home in (("alice", alice), ("ben", ben)):
+    assert gemini_sandbox.launches[0][1] != gemini_sandbox.launches[1][1]
+    for name, (cmd, home, _) in zip(
+        ("alice", "ben"), gemini_sandbox.launches, strict=True
+    ):
+        assert cmd[cmd.index("--allowed-mcp-server-names") + 1] == name
         settings = json.loads(gemini_sandbox.files[f"{home}/.gemini/settings.json"])
         assert set(settings["mcpServers"]) == {name}
     assert "/home/user/.gemini/settings.json" not in gemini_sandbox.writes
@@ -757,6 +757,80 @@ def local_gemini(gemini_sandbox: GeminiSandbox, tmp_path: Path) -> GeminiSandbox
 
     gemini_sandbox.sandbox.exec.side_effect = run
     return gemini_sandbox
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "project",
+        "same-prefix",
+        "legacy",
+        "foreign-legacy",
+        "corrupt",
+        "missing",
+        "managed",
+        "ambiguous",
+        "other-files",
+    ],
+)
+async def test_gemini_journal_lookup(
+    local_gemini: GeminiSandbox, tmp_path: Path, case: str
+) -> None:
+    cwd = tmp_path.resolve()
+    home = cwd / "homes"
+    sid = str(uuid4())
+    discover = case in ("managed", "ambiguous", "missing")
+    selected = home / "selected" if discover else home
+
+    def journal(root: Path, project: Path, session: str) -> Path:
+        directory = root / ".gemini/tmp" / project.name
+        chats = directory / "chats"
+        chats.mkdir(parents=True)
+        (directory / ".project_root").write_text(str(project))
+        path = chats / f"session-2026-01-01T00-00-{session[:8]}.jsonl"
+        path.write_text(json.dumps({"sessionId": session}) + "\n")
+        return path
+
+    if case in ("legacy", "foreign-legacy"):
+        project = cwd if case == "legacy" else cwd / "other"
+        slug = hashlib.sha256(str(project).encode()).hexdigest()
+        chats = home / ".gemini/tmp" / slug / "chats"
+        chats.mkdir(parents=True)
+        path = chats / f"session-2026-01-01T00-00-{sid[:8]}.json"
+        path.write_text(json.dumps({"sessionId": sid}, indent=2))
+    elif case == "project":
+        journal(home, cwd / "other", sid)
+    elif case == "same-prefix":
+        journal(home, cwd, sid[:8] + str(uuid4())[8:])
+    elif case == "corrupt":
+        journal(home, cwd, sid).write_text("{broken\n")
+    elif case == "other-files":
+        path = journal(home, cwd, sid)
+        path.rename(path.with_name(f"backup-{sid[:8]}.jsonl"))
+        path.with_suffix(".bak").write_text(json.dumps({"sessionId": sid}))
+        path.with_name("session-other.jsonl").write_text(json.dumps({"sessionId": sid}))
+        path.with_suffix(".json").symlink_to("deleted")
+    elif discover and case != "missing":
+        journal(selected, cwd, sid)
+        journal(home / "other", cwd if case == "ambiguous" else cwd / "other", sid)
+
+    async def lookup() -> str:
+        return await adapter._require_session(
+            local_gemini.sandbox,
+            "/bin/node",
+            str(home),
+            sid,
+            str(cwd),
+            None,
+            discover=discover,
+        )
+
+    if case in ("managed", "legacy"):
+        assert await lookup() == str(selected)
+    else:
+        reason = "ambiguous" if case == "ambiguous" else "missing"
+        with pytest.raises(RuntimeError, match=f"session {sid} is {reason}"):
+            await lookup()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")

@@ -11,7 +11,7 @@ from inspect_ai.log import EvalSample, resolve_sample_attachments
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import sandbox as sandbox_env
-from inspect_swe import claude_code
+from inspect_swe import claude_code, gemini_cli
 
 from tests.conftest import (
     assert_agent_turn,
@@ -176,8 +176,6 @@ def test_gemini_cli_multi_call(sandbox: str) -> None:
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_gemini_cli_attach(sandbox: str) -> None:
-    from inspect_swe import gemini_cli
-
     check_session_attachment(
         gemini_cli,
         sandbox,
