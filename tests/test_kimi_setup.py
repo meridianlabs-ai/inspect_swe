@@ -34,6 +34,7 @@ from inspect_ai.scorer import Score
 from inspect_ai.tool import (
     MCPServerConfigHTTP,
     MCPServerConfigStdio,
+    Skill,
     ToolCall,
     ToolChoice,
     ToolInfo,
@@ -257,10 +258,15 @@ async def test_kimi_failed_fresh_launch_preserves_owner(
 
 
 async def test_kimi_default_homes_isolate_bridge_config(
-    kimi_sandbox: KimiSandbox,
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    install = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "install_skills", install)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
     for _ in range(2):
-        await kimi_code(cwd="/workspace", max_context_size=2000)(_kimi_turn())
+        await kimi_code(cwd="/workspace", max_context_size=2000, skills=[skill])(
+            _kimi_turn()
+        )
 
     (_, alice), (_, ben) = kimi_sandbox.launches
     assert alice != ben
@@ -269,8 +275,9 @@ async def test_kimi_default_homes_isolate_bridge_config(
     )
     assert "http://localhost:3001/v1" in kimi_sandbox.files[f"{alice}/config.toml"]
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
-    for home in (alice, ben):
+    for home, call in zip((alice, ben), install.await_args_list, strict=True):
         assert f"{home}/mcp.json" in kimi_sandbox.files
+        assert call.args[-1] == f"{home}/skills"
 
 
 async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
