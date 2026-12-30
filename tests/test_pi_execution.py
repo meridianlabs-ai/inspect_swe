@@ -644,7 +644,9 @@ async def test_pi_refuses_replaced_journal(
     assert len(sbox.remote) == 1 + int(explicit)
 
 
-@pytest.mark.parametrize("failure_point", ["final limit", "process creation"])
+@pytest.mark.parametrize(
+    "failure_point", ["final limit", "process creation", "failed exit"]
+)
 async def test_failed_fresh_pi_call_keeps_previous_owner(
     pi_execution: PiExecution, monkeypatch: pytest.MonkeyPatch, failure_point: str
 ) -> None:
@@ -662,14 +664,16 @@ async def test_failed_fresh_pi_call_keeps_previous_owner(
         if launch_checks == 2:
             raise RuntimeError("final limit")
 
-    async def fail_to_start(*args: object, **kwargs: object) -> None:
-        raise RuntimeError("process creation")
-
     with monkeypatch.context() as patch:
         if failure_point == "final limit":
             patch.setattr(pi_module, "check_agent_launch_limits", check_limit)
+        elif failure_point == "process creation":
+            patch.setattr(
+                sbox, "exec_remote", AsyncMock(side_effect=RuntimeError(failure_point))
+            )
         else:
-            patch.setattr(sbox, "exec_remote", fail_to_start)
+            failed = ExecResult(False, 1, "", failure_point)
+            patch.setattr(sbox, "exec_remote", AsyncMock(return_value=failed))
         with pytest.raises(RuntimeError, match=failure_point):
             await agent(pi_state("Unrelated fresh instructions."))
 
