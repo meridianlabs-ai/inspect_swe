@@ -211,7 +211,7 @@ async def test_kimi_isolates_one_agent_across_stores(kimi_sandbox: KimiSandbox) 
     for sample, sid in sessions:
         init_subtask_store(sample)
         await agent(_kimi_turn(follow_up=True))
-        assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+        assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
 
 
 async def test_kimi_applies_explicit_resume_in_each_store(
@@ -227,19 +227,19 @@ async def test_kimi_applies_explicit_resume_in_each_store(
         cwd="/workspace", home_dir=home, resume_session_id=sid, max_context_size=2000
     )
     await agent(_kimi_turn())
-    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     parent = store()
     init_subtask_store(deepcopy(parent))
     await agent(_kimi_turn(follow_up=True))
-    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     await agent(_kimi_turn())
     assert "--session" not in kimi_sandbox.launches[-1][0]
     init_subtask_store(parent)
     await agent(_kimi_turn(follow_up=True))
-    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     init_subtask_store(Store())
     await agent(_kimi_turn())
-    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
 
 
 async def test_kimi_default_homes_isolate_bridge_config(
@@ -417,7 +417,7 @@ async def test_kimi_follow_up_selects_the_owned_journal(
 
     cmd, resumed_home = kimi_sandbox.launches[1]
     assert resumed_home == home
-    assert cmd[-4:] == ["--session", owned, "-p", "Next task"]
+    assert cmd[-3:] == ["--session", owned, "--prompt=Next task"]
 
 
 @pytest.mark.parametrize(
@@ -599,7 +599,7 @@ async def test_kimi_reattaches_to_a_saved_home(
     [(cmd, resumed_home)] = kimi_sandbox.launches
     assert resumed_home == home
     assert "--agent-file" not in cmd
-    assert cmd[-4:] == ["--session", _SAVED_ID, "-p", "First task"]
+    assert cmd[-3:] == ["--session", _SAVED_ID, "--prompt=First task"]
 
     await agent(_kimi_turn())
     assert "--session" not in kimi_sandbox.launches[-1][0]
@@ -609,11 +609,10 @@ async def test_kimi_reattaches_to_a_saved_home(
         if path.endswith("/wire.jsonl") and path != journal
     ]
     await agent(_kimi_turn(follow_up=True))
-    assert kimi_sandbox.launches[-1][0][-4:] == [
+    assert kimi_sandbox.launches[-1][0][-3:] == [
         "--session",
         fresh_id,
-        "-p",
-        "Next task",
+        "--prompt=Next task",
     ]
 
 
@@ -713,6 +712,29 @@ async def test_kimi_refuses_retry_if_state_disappears_during_mcp_readiness(
     assert len(kimi_sandbox.launches) == 1
 
 
+@pytest.mark.parametrize("prefix", ["- ", "--help ", "/workspace/", "?"])
+async def test_kimi_preserves_task_prefixes(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setattr(
+        _KIMI_CODE_MODULE,
+        "score",
+        AsyncMock(side_effect=[[Score(value=1)], [Score(value=0)]]),
+    )
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        attempts=AgentAttempts(2, incorrect_message=prefix + "Retry"),
+    )
+    for follow_up, text in [(False, "First"), (True, "Next")]:
+        turn = _kimi_turn(follow_up=follow_up)
+        turn.messages[-1] = ChatMessageUser(content=prefix + text)
+        await agent(turn)
+    assert [cmd[-1] for cmd, _ in kimi_sandbox.launches] == [
+        f"--prompt={prefix}{text}" for text in ("First", "Next", "Retry")
+    ]
+
+
 async def test_kimi_binds_profile_on_fresh_calls_only(
     kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -730,11 +752,10 @@ async def test_kimi_binds_profile_on_fresh_calls_only(
 
     [(first, home), (retry, _), (fresh, fresh_home)] = kimi_sandbox.launches
     (journal, _) = [file for file in kimi_sandbox.files if file.endswith("/wire.jsonl")]
-    assert retry[-4:] == [
+    assert retry[-3:] == [
         "--session",
         PurePosixPath(journal).parents[2].name,
-        "-p",
-        "Retry task",
+        "--prompt=Retry task",
     ]
     assert "--agent-file" not in retry
     assert fresh_home == home
@@ -744,7 +765,7 @@ async def test_kimi_binds_profile_on_fresh_calls_only(
             "${base_prompt}\n\nCaller rules\n\n"
             "Appended rules for $${role_additional}{cwd} and $${role_additional}{base_prompt}\n"
         )
-        assert cmd[-2:] == ["-p", "First task"]
+        assert cmd[-1] == "--prompt=First task"
     assert (
         first[first.index("--agent-file") + 1] != fresh[fresh.index("--agent-file") + 1]
     )

@@ -485,7 +485,9 @@ def kimi_code(
                         agent_cmd.extend(["--session", session_id])
                     elif profile is not None:
                         agent_cmd.extend(["--agent-file", profile])
-                    agent_cmd += ["-p", agent_prompt]
+                    # Kimi 2.11 accepts an optional prompt value and otherwise
+                    # parses the first item of a Markdown list as an option.
+                    agent_cmd.append(f"--prompt={agent_prompt}")
 
                     # Retry-loop gate: fires ONLY when this loop is actually
                     # retrying (attempt_count > 0), so the cold-start
