@@ -527,6 +527,7 @@ async def test_gemini_resumes_the_owned_session_after_another_agent_runs(
 
     _, alice_home, alice_id = gemini_sandbox.launches[0]
     assert gemini_sandbox.launches[1][2] != alice_id
+    gemini_sandbox.sandbox.read_file.assert_not_awaited()
     cmd, home, sid = gemini_sandbox.launches[-1]
     assert home == alice_home
     assert sid == alice_id
@@ -546,6 +547,9 @@ async def test_gemini_starts_fresh_conversations_in_separate_homes(
     assert sid != other_id
     assert home != other_home
     assert f"{WORKSPACE}/.gemini/skills/example/SKILL.md" in gemini_sandbox.files
+    assert all(
+        cmd[2] == 'exec 0</dev/null; "$@"' for cmd, _, _ in gemini_sandbox.launches
+    )
     for root, rules in [(home, "Caller rules"), (other_home, "Other rules")]:
         assert PurePosixPath(root).parent == PurePosixPath("/home/user/.inspect-gemini")
         assert f"{root}/.gemini/settings.json" in gemini_sandbox.files
@@ -720,34 +724,43 @@ async def test_gemini_attachment_is_owned_once_the_process_starts(
     assert len(owners) == 2
 
 
+@pytest.mark.parametrize(
+    "resume, report", [(False, True), (False, False), (True, True)]
+)
 async def test_gemini_poll_timeout_kills_process_and_keeps_reported_id(
-    gemini_sandbox: GeminiSandbox,
+    gemini_sandbox: GeminiSandbox, resume: bool, report: bool
 ) -> None:
-    # A stale home from a previous conversation would hide the new journal.
     agent = gemini_cli(cwd=WORKSPACE)
     await agent(first_turn())
-    _, previous_home, _ = gemini_sandbox.launches[-1]
+    [(_, previous_home, previous_id)] = gemini_sandbox.launches
     session_id = str(uuid4())
     process = MagicMock(spec=ExecRemoteProcess)
     process.__aiter__.side_effect = lambda: process
-    process.__anext__.side_effect = [
-        ExecStdout(data=f'{{"type":"init","session_id":"{session_id}"}}\n'),
-        TimeoutError("sandbox poll timed out"),
-    ]
+    events: list[ExecOutput | TimeoutError] = []
+    if report:
+        events.append(
+            ExecStdout(data=f'{{"type":"init","session_id":"{session_id}"}}\n')
+        )
+    events.append(TimeoutError("sandbox poll timed out"))
+    process.__anext__.side_effect = events
     remote = gemini_sandbox.sandbox.exec_remote
     remote.side_effect = None
     remote.return_value = process
 
     with pytest.raises(TimeoutError, match="sandbox poll timed out"):
-        await agent(first_turn())
+        await agent(followup_turn() if resume else first_turn())
 
     process.kill.assert_awaited_once_with()
     home = remote.await_args.kwargs["options"].env["GEMINI_CLI_HOME"]
-    assert home != previous_home
-    gemini_sandbox.sessions.add((home, session_id, WORKSPACE))
+    assert (home == previous_home) is resume
+    # Only a fresh launch with its own ID can replace the previous conversation.
+    expected = (previous_home, previous_id)
+    if report and not resume:
+        gemini_sandbox.sessions.add((home, session_id, WORKSPACE))
+        expected = (home, session_id)
     remote.side_effect = gemini_sandbox.exec_remote
     await agent(followup_turn())
-    assert gemini_sandbox.launches[-1][1:] == (home, session_id)
+    assert gemini_sandbox.launches[-1][1:] == expected
 
 
 async def test_gemini_centaur_reuses_its_home_on_followup(
@@ -790,6 +803,34 @@ async def test_gemini_centaur_stages_rules_with_existing_transcript(
     carrier = f"{first_home}/.gemini/GEMINI.md"
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Instructions observed by the bridge"
+
+
+async def test_gemini_takes_the_first_valid_init_id(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    agent = gemini_cli(cwd=WORKSPACE)
+    sid = str(uuid4())
+
+    async def events() -> AsyncIterator[ExecOutput]:
+        for kind, value in [
+            ("message", str(uuid4())),
+            ("init", 42),
+            ("init", sid),
+            ("init", str(uuid4())),
+        ]:
+            event = {"type": kind, "session_id": value}
+            yield ExecStdout(data=json.dumps(event) + "\n")
+        yield ExecCompleted(exit_code=0)
+
+    remote = gemini_sandbox.sandbox.exec_remote
+    remote.side_effect = None
+    remote.return_value = events()
+    await agent(first_turn())
+    home = remote.await_args.kwargs["options"].env["GEMINI_CLI_HOME"]
+    gemini_sandbox.sessions.add((home, sid, WORKSPACE))
+    remote.side_effect = gemini_sandbox.exec_remote
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
 
 
 @pytest.mark.parametrize(
@@ -984,6 +1025,8 @@ def local_gemini(gemini_sandbox: GeminiSandbox, tmp_path: Path) -> GeminiSandbox
         result = await anyio.run_process(
             cmd, cwd=kwargs.get("cwd", tmp_path), check=False
         )
+        if cmd[0] == "sh" and result.returncode == 0:
+            assert not result.stderr
         return ExecResult(
             result.returncode == 0,
             result.returncode,
@@ -1246,6 +1289,10 @@ async def test_gemini_private_home_keeps_only_this_projects_memory(
     other = profile / "tmp/other"
     (other / "memory").mkdir(parents=True)
     (other / ".project_root").write_text("/other")
+    (profile / "tmp/unmarked/memory").mkdir(parents=True)
+    empty = profile / "tmp/empty"
+    empty.mkdir()
+    (empty / ".project_root").write_text(str(tmp_path))
     agent = gemini_cli(cwd=str(tmp_path), env={"HOME": str(home)})
     await agent(first_turn())
     [(_, launch, sid)] = local_gemini.launches
