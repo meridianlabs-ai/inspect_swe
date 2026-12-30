@@ -737,6 +737,31 @@ def test_retry_refuses_to_resume_deleted_journal(
     assert len(run.sbox.exec_remote_calls) == 1
 
 
+def test_retry_after_refusal_without_session_id_raises_before_launch(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scored retry needs a native session to continue, even after a refusal."""
+
+    def dsh(bridge: FakeBridge) -> FakeResult:
+        _generation(
+            bridge.consumer,
+            conversation(root_task(PROMPT)),
+            assistant("I can't help with that."),
+            stop_reason="content_filter",
+        )
+        return FakeResult(success=False, stderr="dsh: turn ended: refusal")
+
+    async def incorrect_score(state: AgentState) -> list[Score]:
+        return [Score(value=0)]
+
+    run.sbox.on_run = dsh
+    run.sbox.omit_session_event = True
+    monkeypatch.setattr(dsh_module, "score", incorrect_score)
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        run([ChatMessageUser(content=PROMPT)], attempts=2)
+    assert len(run.sbox.exec_remote_calls) == 1
+
+
 @pytest.mark.parametrize("retry", [False, True])
 def test_resume_rechecks_journal_after_staging_prompt(
     run: Run, monkeypatch: pytest.MonkeyPatch, retry: bool
