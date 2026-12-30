@@ -253,7 +253,11 @@ def pi(
             or (session is not None and session.get("id") == resume_session_id)
             else None
         )
-        if session is None and has_assistant_response and attached_id is None:
+        if (
+            has_assistant_response
+            and attached_id is None
+            and (session is None or (not centaur and not session.get("id")))
+        ):
             raise missing_session_error("Pi")
         resuming = session is not None or attached_id is not None
         resolved_skills = configured_skills
@@ -403,9 +407,7 @@ def pi(
                         await _read_session_instructions(
                             sbox, pi_dir, attached_id, user
                         )
-                    if resuming or attempt > 0:
-                        if native_id is None:
-                            raise missing_session_error("Pi")
+                    if native_id is not None:
                         await _require_session(sbox, pi_dir, user, native_id)
                     check_agent_launch_limits()
                     result = await sbox.exec_remote(

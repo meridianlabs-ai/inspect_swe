@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
-from unittest.mock import create_autospec
+from unittest.mock import AsyncMock, create_autospec
 from uuid import uuid4
 
 import pytest
@@ -404,7 +404,7 @@ def pi_state(instructions: str = "Original rules.") -> AgentState:
 
 @pytest.mark.parametrize("owned", [False, True])
 async def test_pi_requires_an_owned_native_id_for_follow_up(
-    pi_execution: PiExecution, owned: bool
+    pi_execution: PiExecution, owned: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent = pi_module.pi()
     state = pi_state()
@@ -417,8 +417,11 @@ async def test_pi_requires_an_owned_native_id_for_follow_up(
     state.messages.extend(
         [ChatMessageAssistant(content="First answer"), ChatMessageUser(content="Next")]
     )
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(pi_module, "ensure_agent_binary_installed", install)
     with pytest.raises(RuntimeError, match="no owned session ID"):
         await agent(state)
+    install.assert_not_awaited()
     assert len(pi_execution.sbox.remote) == int(owned)
 
 
@@ -717,7 +720,7 @@ async def test_pi_legacy_directory_can_attach_and_resume_through_its_sample_stor
 
 @pytest.mark.parametrize("duplicate", [False, True], ids=["missing", "ambiguous"])
 async def test_pi_explicit_attachment_requires_a_unique_native_id(
-    pi_execution: PiExecution, duplicate: bool
+    pi_execution: PiExecution, duplicate: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sbox = pi_execution.sbox
     await pi_module.pi()(pi_state())
@@ -729,8 +732,11 @@ async def test_pi_explicit_attachment_requires_a_unique_native_id(
     else:
         del sbox.files[journal]
     error = "matches multiple journals" if duplicate else "is missing"
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(pi_module, "ensure_agent_binary_installed", install)
     with pytest.raises(RuntimeError, match=rf"session {native_id} {error}"):
         await pi_module.pi(resume_session_id=native_id)(pi_state())
+    install.assert_not_awaited()
     assert len(sbox.remote) == 1
 
 
