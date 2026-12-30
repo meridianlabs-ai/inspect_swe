@@ -48,7 +48,7 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
-Each new headless conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox. A follow-up or scored retry resumes that conversation by UUID. A headless call with earlier assistant messages and no session ID raises an error. Use separate instances for independent conversations.
+Each new headless conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox. Pass the previous turn’s state and the new user message back to the same agent instance. A follow-up or scored retry resumes that conversation by UUID and reuses the task’s initial system messages and `system_prompt` saved in `GEMINI.md`. System messages added later are not applied. A headless call with earlier assistant messages and no session ID raises an error. Use separate instances for independent conversations.
 
 By default headless mode runs with a private Gemini home. Gemini CLI still reads `.gemini/` in the working directory as workspace configuration, even when that directory is the sandbox user's home. Workspace settings can override Inspect's settings, including the authentication method. Select a profile with `env["HOME"]` or set `env["GEMINI_CLI_HOME"]` to use both its profile and its journal directory. The latter takes precedence. Relative paths resolve against the agent's working directory. Centaur uses the sandbox user's profile unless you set `GEMINI_CLI_HOME`.
 

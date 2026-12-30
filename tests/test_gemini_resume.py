@@ -128,6 +128,11 @@ def gemini_sandbox(monkeypatch: pytest.MonkeyPatch) -> GeminiSandbox:
     monkeypatch.setattr(adapter, "sandbox_agent_bridge", fake_bridge)
     monkeypatch.setattr(
         adapter,
+        "ensure_gemini_runtime",
+        AsyncMock(return_value=("linux-x64", "/bin/node")),
+    )
+    monkeypatch.setattr(
+        adapter,
         "ensure_gemini_cli_setup",
         AsyncMock(return_value=("/bin/gemini", "/bin/node")),
     )
@@ -678,9 +683,16 @@ async def test_gemini_attaches_to_an_existing_native_session(
     await gemini_cli(cwd=WORKSPACE, env=env)(first_turn())
     _, home, sid = gemini_sandbox.launches[-1]
 
-    agent = gemini_cli(cwd=WORKSPACE, env=env, resume_session_id=sid)
+    agent = gemini_cli(cwd=WORKSPACE, env=env, resume_session_id=sid, user="agent")
     await agent(first_turn())
 
+    adapter.ensure_gemini_runtime.assert_awaited_once_with(
+        gemini_sandbox.sandbox, "agent"
+    )
+    assert adapter.ensure_gemini_cli_setup.await_args.kwargs["runtime"] == (
+        "linux-x64",
+        "/bin/node",
+    )
     cmd, attached_home, attached_sid = gemini_sandbox.launches[-1]
     assert attached_sid == sid
     assert attached_home == home
@@ -703,7 +715,9 @@ async def test_gemini_attaches_to_an_existing_native_session(
     assert gemini_sandbox.launches[-1][1:] == (fresh_home, fresh_id)
 
 
-@pytest.mark.parametrize("case", ["orphan", "deleted", "foreign-project", "ambiguous"])
+@pytest.mark.parametrize(
+    "case", ["orphan", "deleted", "missing", "foreign-project", "ambiguous"]
+)
 async def test_gemini_refuses_a_session_it_cannot_locate(
     gemini_sandbox: GeminiSandbox, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -712,27 +726,27 @@ async def test_gemini_refuses_a_session_it_cannot_locate(
     if case == "deleted":
         await agent(first_turn())
         gemini_sandbox.sessions.clear()
-    elif case in ("foreign-project", "ambiguous"):
+    elif case != "orphan":
         sid = str(uuid4())
         managed = "/home/user/.inspect-gemini"
         if case == "foreign-project":
             gemini_sandbox.sessions.add((f"{managed}/other", sid, "/other-project"))
-        else:
+        elif case == "ambiguous":
             gemini_sandbox.sessions.update(
                 (f"{managed}/{name}", sid, WORKSPACE) for name in ("one", "two")
             )
         agent = gemini_cli(cwd=WORKSPACE, resume_session_id=sid)
         state = first_turn()
-    if case == "orphan":
-        install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
-        monkeypatch.setattr(adapter, "ensure_gemini_cli_setup", install)
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(adapter, "ensure_gemini_cli_setup", install)
     launches = len(gemini_sandbox.launches)
 
     with pytest.raises(RuntimeError, match="Cannot resume Gemini"):
         await agent(state)
     assert len(gemini_sandbox.launches) == launches
+    install.assert_not_awaited()
     if case == "orphan":
-        install.assert_not_awaited()
+        adapter.ensure_gemini_runtime.assert_not_awaited()
 
 
 @pytest.fixture

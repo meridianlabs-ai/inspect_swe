@@ -54,7 +54,7 @@ from inspect_swe._util.session import (
 )
 from inspect_swe._util.trace import trace
 
-from .agentbinary import ensure_gemini_cli_setup
+from .agentbinary import ensure_gemini_cli_setup, ensure_gemini_runtime
 from .models import (
     GEMINI_CONCRETE_MODEL_TARGETS,
     GEMINI_PRIMARY_ALIAS_TARGETS,
@@ -232,19 +232,6 @@ def gemini_cli(
             # resolve working directory (home dir if sandbox default is '/')
             agent_cwd = await resolve_agent_cwd(sbox, user, cwd)
 
-            # install skills
-            if resolved_skills is not None:
-                skills_dir = join_path(agent_cwd, ".gemini/skills")
-                await install_skills(resolved_skills, sbox, user, skills_dir)
-
-            # install node and gemini-cli in sandbox
-            gemini_binary, node_binary = await ensure_gemini_cli_setup(
-                sbox, version, user
-            )
-
-            # mcp servers
-            all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
-
             sandbox_home = join_path(
                 agent_cwd,
                 await resolve_sandbox_home(
@@ -264,10 +251,14 @@ def gemini_cli(
                 session_id is not None if centaur is False else saved_home is not None
             )
             gemini_home = gemini_home or saved_home
+            runtime = None
             if centaur is False and session_id is not None:
+                # Only Node is needed to inspect the journal. A failed CLI
+                # install must not hide a missing or ambiguous session.
+                runtime = await ensure_gemini_runtime(sbox, user)
                 gemini_home = await _require_session(
                     sbox,
-                    node_binary,
+                    runtime[1],
                     gemini_home or managed_homes,
                     session_id,
                     agent_cwd,
@@ -280,6 +271,15 @@ def gemini_cli(
                     if centaur is False
                     else sandbox_home
                 )
+
+            if resolved_skills is not None:
+                skills_dir = join_path(agent_cwd, ".gemini/skills")
+                await install_skills(resolved_skills, sbox, user, skills_dir)
+
+            gemini_binary, node_binary = await ensure_gemini_cli_setup(
+                sbox, version, user, runtime=runtime
+            )
+            all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
             # A selected profile supplies settings and instructions even when
             # the session itself lives in a private, per-conversation home.

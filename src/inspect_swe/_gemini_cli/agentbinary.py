@@ -21,10 +21,19 @@ from .._util.versioncache import cached_version_resolution
 _GEMINI_CLI_PACKAGE = "@google/gemini-cli"
 
 
+async def ensure_gemini_runtime(
+    sandbox: SandboxEnvironment, user: str | None
+) -> tuple[SandboxPlatform, str]:
+    platform = await detect_sandbox_platform(sandbox)
+    return platform, await ensure_node_available(sandbox, platform, user)
+
+
 async def ensure_gemini_cli_setup(
     sandbox: SandboxEnvironment,
     version: Literal["auto", "sandbox", "stable", "latest"] | str,
     user: str | None,
+    *,
+    runtime: tuple[SandboxPlatform, str] | None = None,
 ) -> tuple[str, str]:
     """Install node and gemini-cli in the sandbox.
 
@@ -40,8 +49,7 @@ async def ensure_gemini_cli_setup(
         elif version == "sandbox":
             raise RuntimeError("unable to locate gemini cli in sandbox")
 
-    platform = await detect_sandbox_platform(sandbox)
-    node_binary = await ensure_node_available(sandbox, platform, user)
+    platform, node_binary = runtime or await ensure_gemini_runtime(sandbox, user)
 
     if sandbox_gemini is not None:
         trace(f"Using gemini cli installed in sandbox: {sandbox_gemini}")

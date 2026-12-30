@@ -91,6 +91,19 @@ def _setup(
         )
 
 
+async def test_gemini_reuses_the_runtime_from_the_journal_lookup() -> None:
+    sandbox = cast(SandboxEnvironment, _FakeSandbox(has_gemini=True))
+    with (
+        patch.object(agentbinary, "ensure_node_available") as install,
+        patch.object(agentbinary, "trace"),
+    ):
+        result = await agentbinary.ensure_gemini_cli_setup(
+            sandbox, "auto", None, runtime=("linux-x64", "/installed/node")
+        )
+    assert result == (SANDBOX_GEMINI, "/installed/node")
+    install.assert_not_awaited()
+
+
 @pytest.mark.parametrize("version", ["auto", "sandbox"])
 def test_gemini_uses_sandbox_binary(version: str) -> None:
     create_npm_bundle = MagicMock(return_value=b"bundle")
