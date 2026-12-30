@@ -405,8 +405,15 @@ def gemini_cli(
                     if session_id:
                         agent_cmd.extend(["--resume", session_id])
 
-                    # add prompt as positional argument at the end
-                    agent_cmd.append(agent_prompt)
+                    # Gemini omits commands and context records when rebuilding
+                    # history. Keep those tasks visible to later turns too.
+                    text = agent_prompt.lstrip()
+                    if not text or text.startswith(
+                        ("/", "?", "<session_context>", "<hook_context>")
+                    ):
+                        agent_prompt = f"User task\n{agent_prompt}"
+                    # A positional task starting with '-' is parsed as flags.
+                    agent_cmd.append(f"--prompt={agent_prompt}")
 
                     # Retry-loop gate: fires ONLY when this loop is actually
                     # retrying (attempt_count > 0), so the cold-start

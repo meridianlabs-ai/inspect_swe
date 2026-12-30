@@ -453,7 +453,7 @@ async def test_gemini_resumes_the_owned_session_after_another_agent_runs(
     cmd, home, sid = gemini_sandbox.launches[-1]
     assert home == alice_home
     assert sid == alice_id
-    assert cmd[-3:] == ["--resume", alice_id, "Second task"]
+    assert cmd[-3:] == ["--resume", alice_id, "--prompt=Second task"]
 
 
 async def test_gemini_refuses_session_removed_during_setup(
@@ -508,7 +508,39 @@ async def test_gemini_retries_the_owned_session(
 
     [(_, home, sid), (retry, retry_home, retry_id)] = gemini_sandbox.launches
     assert (retry_home, retry_id) == (home, sid)
-    assert retry[-3:] == ["--resume", sid, "Retry"]
+    assert retry[-3:] == ["--resume", sid, "--prompt=Retry"]
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        ("- Check the sum", "- Check the sum"),
+        ("/src/calc.py is wrong", "User task\n/src/calc.py is wrong"),
+        ("?Why", "User task\n?Why"),
+        ("  /help", "User task\n  /help"),
+        ("<session_context>foo", "User task\n<session_context>foo"),
+        ("<hook_context>bar", "User task\n<hook_context>bar"),
+        ("", "User task\n"),
+    ],
+)
+async def test_gemini_keeps_tasks_in_resumed_history(
+    gemini_sandbox: GeminiSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    task: str,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(
+        adapter,
+        "score",
+        AsyncMock(side_effect=[[Score(value="C")], [Score(value="I")]]),
+    )
+    agent = gemini_cli(cwd=WORKSPACE, attempts=AgentAttempts(2, incorrect_message=task))
+    for turn in (first_turn(), followup_turn()):
+        turn.messages[-1] = ChatMessageUser(content=task)
+        await agent(turn)
+    assert [cmd[-1] for cmd, _, _ in gemini_sandbox.launches] == [
+        f"--prompt={expected}"
+    ] * 3
 
 
 async def test_gemini_delivers_caller_rules_in_the_home_instruction_file(
@@ -519,7 +551,7 @@ async def test_gemini_delivers_caller_rules_in_the_home_instruction_file(
     await agent(followup_turn())
 
     [(first, home, _), (second, _, _)] = gemini_sandbox.launches
-    assert (first[-1], second[-1]) == ("First task", "Second task")
+    assert (first[-1], second[-1]) == ("--prompt=First task", "--prompt=Second task")
     carrier = f"{home}/.gemini/GEMINI.md"
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Caller rules\n\nAdditional rules"
@@ -671,7 +703,7 @@ async def test_gemini_retries_attachment_after_interrupted_setup(
     await agent(first_turn())
     assert len(gemini_sandbox.launches) == 2
     cmd, retry_home, retry_id = gemini_sandbox.launches[-1]
-    assert cmd[-3:] == ["--resume", sid, "First task"]
+    assert cmd[-3:] == ["--resume", sid, "--prompt=First task"]
     assert (retry_home, retry_id) == (home, sid)
 
 
@@ -697,7 +729,7 @@ async def test_gemini_attaches_to_an_existing_native_session(
     assert attached_sid == sid
     assert attached_home == home
     assert gemini_sandbox.files[f"{attached_home}/.gemini/GEMINI.md"] == "Caller rules"
-    assert cmd[-3:] == ["--resume", sid, "First task"]
+    assert cmd[-3:] == ["--resume", sid, "--prompt=First task"]
     assert gemini_sandbox.writes.count(f"{home}/.gemini/GEMINI.md") == 1
 
     fresh = first_turn()
@@ -916,7 +948,7 @@ async def test_gemini_refuses_subagent_journals_before_launch(
     assert target.resolve() == project.parent
     for entry in entries:
         assert (home / ".gemini" / "inspect" / entry).resolve() == home / entry
-    assert local_gemini.launches[-1][0][-3:] == ["--resume", sid, "First task"]
+    assert local_gemini.launches[-1][0][-3:] == ["--resume", sid, "--prompt=First task"]
 
 
 @pytest.mark.parametrize(
