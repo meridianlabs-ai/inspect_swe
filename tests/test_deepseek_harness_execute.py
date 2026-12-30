@@ -662,7 +662,9 @@ def test_resumes_with_configured_home(
         ),
     )
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
-    assert install.await_args.args[-1] == f"{expected_home.rstrip('/')}/skills"
+    assert [call.args[-1] for call in install.await_args_list] == [
+        f"{expected_home.rstrip('/')}/skills"
+    ] * 2
     for launch in run.sbox.exec_remote_calls:
         assert launch["options"].env["HOME"] == "/root"
         assert launch["options"].env["DSH_HOME"] == expected_home
