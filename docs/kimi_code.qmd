@@ -49,6 +49,8 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
+For headless runs with system instructions, use Kimi Code 0.31.0 or later. Inspect passes the instructions through `--agent-file`. Versions before 0.29.0 reject that option. Versions 0.29 and 0.30 require the experimental v2 engine to use it.
+
 Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries. System messages added later are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations. A fork inherits any session ID already in the parent's store.
 
 A private headless home skips the sandbox user's own `.kimi-code/` profile by default, including `AGENTS.md`, skills and installed plugins. Set `env["HOME"]` to that user's home to include the instructions and skills. Installed plugins stay in the original profile.
