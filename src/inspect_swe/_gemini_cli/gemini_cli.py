@@ -1,7 +1,7 @@
 import json
 import re
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from textwrap import dedent
 from typing import Any, Literal, Sequence
 from uuid import uuid4
@@ -598,13 +598,14 @@ async def _link_profile(
                 ln -sfnT "$1/$name" "$2/$name"
             fi
         done
-        if [ -d "$1/../.agents" ]; then
-            ln -sfnT "$1/../.agents" "$2/../.agents"
+        if [ -d "$3" ]; then
+            ln -sfnT "$3" "$2/../.agents"
         fi
         """,
             "sh",
             profile,
             settings,
+            str(PurePosixPath(profile).parent / ".agents"),
         ],
         user=user,
     )

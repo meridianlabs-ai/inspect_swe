@@ -735,14 +735,53 @@ async def test_gemini_refuses_a_session_it_cannot_locate(
         install.assert_not_awaited()
 
 
+@pytest.fixture
+def local_gemini(gemini_sandbox: GeminiSandbox, tmp_path: Path) -> GeminiSandbox:
+    async def run(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        if cmd[0] == "/bin/node":
+            node = shutil.which("node")
+            if node is None:
+                pytest.skip("Node.js is required to exercise Gemini's journal lookup")
+            cmd = [node, *cmd[1:]]
+        elif cmd[0] not in ("mkdir", "ln", "sh"):
+            return await gemini_sandbox.exec(cmd, **kwargs)
+        result = await anyio.run_process(
+            cmd, cwd=kwargs.get("cwd", tmp_path), check=False
+        )
+        return ExecResult(
+            result.returncode == 0,
+            result.returncode,
+            result.stdout.decode(),
+            result.stderr.decode(),
+        )
+
+    gemini_sandbox.sandbox.exec.side_effect = run
+    return gemini_sandbox
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("variable", ["HOME", "GEMINI_CLI_HOME"])
+async def test_gemini_links_skills_without_existing_settings(
+    local_gemini: GeminiSandbox, tmp_path: Path, variable: str
+) -> None:
+    home = tmp_path / "selected home"
+    skills = home / ".agents/skills"
+    skills.mkdir(parents=True)
+    await gemini_cli(cwd=str(tmp_path), env={variable: str(home)})(first_turn())
+    [(_, launch, _)] = local_gemini.launches
+    assert (Path(launch) / ".agents/skills").samefile(skills)
+    journals = home / ".gemini/tmp"
+    if variable == "GEMINI_CLI_HOME":
+        assert (Path(launch) / ".gemini/tmp").samefile(journals)
+    else:
+        assert not (home / ".gemini").exists()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 @pytest.mark.parametrize("metadata", [{"kind": "main"}, {}], ids=["main", "untyped"])
 async def test_gemini_refuses_subagent_journals_before_launch(
-    gemini_sandbox: GeminiSandbox, tmp_path: Path, metadata: dict[str, str]
+    local_gemini: GeminiSandbox, tmp_path: Path, metadata: dict[str, str]
 ) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required to exercise Gemini's journal lookup")
 
     workspace = tmp_path.resolve() / "workspace"
     workspace.mkdir()
@@ -771,20 +810,6 @@ async def test_gemini_refuses_subagent_journals_before_launch(
     journal = chats / f"session-2026-01-01T00-00-{sid[:8]}.jsonl"
     journal.write_text(json.dumps({"sessionId": sid, "kind": "subagent"}) + "\n")
 
-    async def inspect_journal(cmd: list[str], **kwargs: Any) -> ExecResult[str]:
-        if cmd[0] == "/bin/node":
-            cmd = [node, *cmd[1:]]
-        elif cmd[0] not in ("mkdir", "ln", "sh"):
-            return await gemini_sandbox.exec(cmd, **kwargs)
-        result = await anyio.run_process(cmd, cwd=workspace, check=False)
-        return ExecResult(
-            result.returncode == 0,
-            result.returncode,
-            result.stdout.decode(),
-            result.stderr.decode(),
-        )
-
-    gemini_sandbox.sandbox.exec.side_effect = inspect_journal
     agent = gemini_cli(
         cwd=str(workspace),
         env={"GEMINI_CLI_HOME": str(home)},
@@ -792,20 +817,20 @@ async def test_gemini_refuses_subagent_journals_before_launch(
     )
     with pytest.raises(RuntimeError, match=f"session {sid} is missing"):
         await agent(first_turn())
-    assert not gemini_sandbox.launches
+    assert not local_gemini.launches
 
     journal.write_text(json.dumps({"sessionId": sid} | metadata) + "\n")
     target = home / ".gemini/inspect/.gemini/tmp"
     target.mkdir(parents=True)
     with pytest.raises(RuntimeError, match="Cannot link Gemini sessions"):
         await agent(first_turn())
-    assert not gemini_sandbox.launches
+    assert not local_gemini.launches
     target.rmdir()
     await agent(first_turn())
     assert target.resolve() == project.parent
     for entry in entries:
         assert (home / ".gemini" / "inspect" / entry).resolve() == home / entry
-    assert gemini_sandbox.launches[-1][0][-3:] == ["--resume", sid, "First task"]
+    assert local_gemini.launches[-1][0][-3:] == ["--resume", sid, "First task"]
 
 
 @pytest.mark.parametrize(

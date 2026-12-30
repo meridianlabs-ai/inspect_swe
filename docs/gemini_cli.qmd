@@ -54,7 +54,7 @@ By default headless mode runs with a private Gemini home. Gemini CLI still reads
 
 For a selected profile, Inspect reads `settings.json` with comments, disables telemetry and selects API-key authentication. Inspect's MCP servers take precedence by name. When the agent has MCP servers or bridged tools, Gemini starts only those servers. Otherwise it can start the profile's servers.
 
-Inspect links the profile's skills (including `~/.agents/skills/`), policies, extensions, hooks, commands and agents. Other files, including credentials, are not copied. A home selected by `GEMINI_CLI_HOME` or used by Centaur keeps generated files under `.gemini/inspect/` from the first launch and shares the original `.gemini/tmp/` journals. The profile files remain unchanged.
+Inspect links the profile's skills (including `~/.agents/skills/`), policies, extensions, hooks, commands and agents. Skills in `~/.agents/skills/` work even without a `.gemini/` directory. The generated home omits the profile's `.gemini/.env`, `.env` and credentials. Pass any required environment variables through `env`. A home selected by `GEMINI_CLI_HOME` or used by Centaur keeps generated files under `.gemini/inspect/` from the first launch and shares the original `.gemini/tmp/` journals. The profile files remain unchanged.
 
 Inspect puts the selected profile's `GEMINI.md` before the task and agent instructions. Relative imports in that file cannot resolve against the original directory. Inspect wraps import-like tokens such as `@Override` in task and agent instructions in backticks so Gemini treats them as literal text.
 
