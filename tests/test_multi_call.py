@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 import pytest
@@ -168,6 +168,8 @@ def test_codex_cli_multi_call(sandbox: str) -> None:
 @skip_if_no_openai
 @skip_if_no_docker
 def test_antigravity_attach() -> None:
+    from pathlib import Path
+
     from inspect_swe import antigravity
 
     # Inspect's default Docker sandbox has no network, and the adapter installs
