@@ -722,6 +722,10 @@ async def test_gemini_attachment_is_owned_once_the_process_starts(
 async def test_gemini_poll_timeout_kills_process_and_keeps_reported_id(
     gemini_sandbox: GeminiSandbox,
 ) -> None:
+    # A stale home from a previous conversation would hide the new journal.
+    agent = gemini_cli(cwd=WORKSPACE)
+    await agent(first_turn())
+    _, previous_home, _ = gemini_sandbox.launches[-1]
     session_id = str(uuid4())
     process = MagicMock(spec=ExecRemoteProcess)
     process.__aiter__.side_effect = lambda: process
@@ -734,13 +738,15 @@ async def test_gemini_poll_timeout_kills_process_and_keeps_reported_id(
     remote.return_value = process
 
     with pytest.raises(TimeoutError, match="sandbox poll timed out"):
-        await gemini_cli(cwd=WORKSPACE)(first_turn())
+        await agent(first_turn())
 
     process.kill.assert_awaited_once_with()
-    (owned_key,) = [
-        key for key in store().keys() if key.startswith("gemini_cli_session_id_")
-    ]
-    assert store().get(owned_key) == session_id
+    home = remote.await_args.kwargs["options"].env["GEMINI_CLI_HOME"]
+    assert home != previous_home
+    gemini_sandbox.sessions.add((home, session_id, WORKSPACE))
+    remote.side_effect = gemini_sandbox.exec_remote
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, session_id)
 
 
 async def test_gemini_centaur_reuses_its_home_on_followup(
@@ -908,6 +914,11 @@ async def test_gemini_attaches_to_an_existing_native_session(
     assert gemini_sandbox.files[f"{attached_home}/.gemini/GEMINI.md"] == "Caller rules"
     assert cmd[-3:] == ["--resume", sid, "--prompt=First task"]
     assert gemini_sandbox.writes.count(f"{home}/.gemini/GEMINI.md") == 1
+
+    # A copy of the journal in another home makes rediscovery ambiguous.
+    gemini_sandbox.sessions.add(("/home/user/.inspect-gemini/copy", sid, WORKSPACE))
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (attached_home, sid)
 
     fresh = first_turn()
     fresh.messages[0] = ChatMessageSystem(content="Independent rules")
