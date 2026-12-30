@@ -23,7 +23,7 @@ from inspect_ai.model import (
     ModelUsage,
 )
 from inspect_ai.scorer import Score
-from inspect_ai.tool import MCPServerConfigHTTP, MCPServerConfigStdio
+from inspect_ai.tool import MCPServerConfigHTTP, MCPServerConfigStdio, Skill
 from inspect_ai.util import (
     ExecCompleted,
     ExecOutput,
@@ -495,7 +495,8 @@ async def test_gemini_resumes_the_owned_session_after_another_agent_runs(
 async def test_gemini_starts_fresh_conversations_in_separate_homes(
     gemini_sandbox: GeminiSandbox,
 ) -> None:
-    agent = gemini_cli(cwd=WORKSPACE)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    agent = gemini_cli(cwd=WORKSPACE, skills=[skill])
     await agent(first_turn())
     other = first_turn()
     other.messages[0] = ChatMessageSystem(content="Other rules")
@@ -503,6 +504,7 @@ async def test_gemini_starts_fresh_conversations_in_separate_homes(
     [(_, home, sid), (_, other_home, other_id)] = gemini_sandbox.launches
     assert sid != other_id
     assert home != other_home
+    assert f"{WORKSPACE}/.gemini/skills/example/SKILL.md" in gemini_sandbox.files
     for root, rules in [(home, "Caller rules"), (other_home, "Other rules")]:
         assert PurePosixPath(root).parent == PurePosixPath("/home/user/.inspect-gemini")
         assert f"{root}/.gemini/settings.json" in gemini_sandbox.files
