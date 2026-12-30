@@ -7,6 +7,7 @@ import json
 import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TypedDict, cast
@@ -28,6 +29,7 @@ from inspect_ai.util import (
     LimitExceededError,
     SandboxEnvironment,
     Store,
+    store,
     token_limit,
 )
 from inspect_ai.util._limit import record_model_usage
@@ -97,7 +99,8 @@ class AntigravitySandbox:
     ) -> ExecResult[str]:
         assert options.user == self.private_user
         payload = cast(RunnerPayload, json.loads(self.files[cmd[-1]]))
-        assert not PurePosixPath(cmd[-1]).is_relative_to(payload["app_data_dir"])
+        for path in (cmd[1], cmd[-1]):
+            assert not PurePosixPath(path).is_relative_to(payload["app_data_dir"])
         session_id = payload["conversation_id"] or uuid4().hex
         self.launches.append((payload, session_id))
         self.files[f"{payload['save_dir']}/{session_id}.db"] = "SDK session"
@@ -176,6 +179,58 @@ async def test_workers_resume_their_own_conversations(
         "B2",
         "A3",
     ]
+
+
+async def test_antigravity_keeps_each_samples_conversation(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    samples = [Store(), Store()]
+    for turn in (_first_turn, _followup_turn):
+        for sample in samples:
+            init_subtask_store(sample)
+            await agent(turn("Task"))
+    [(_, a), (_, b), (next_a, _), (next_b, _)] = antigravity_sandbox.launches
+    assert a != b
+    assert (next_a["conversation_id"], next_b["conversation_id"]) == (a, b)
+
+
+async def test_antigravity_applies_explicit_resume_in_each_store(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("Task"))
+    [(_, sid)] = antigravity_sandbox.launches
+    agent = antigravity(cwd="/workspace", resume_session_id=sid)
+    await agent(_first_turn("Attach"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    await agent(_followup_turn("Continue in fork"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
+    await agent(_first_turn("Start fresh in fork"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] is None
+    init_subtask_store(parent)
+    await agent(_followup_turn("Continue in parent"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
+    init_subtask_store(Store())
+    await agent(_first_turn("Attach in another sample"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
+
+
+async def test_antigravity_conversation_paths(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("Task"))
+    [(payload, sid)] = antigravity_sandbox.launches
+    save_dir = PurePosixPath(payload["save_dir"])
+    assert save_dir.match("/home/model/.antigravity-state/session/*/session")
+    assert f"{save_dir}/{sid}.db" in antigravity_sandbox.files
+    data_dir = PurePosixPath("/home/model/.antigravity") / save_dir.parent.name
+    assert PurePosixPath(payload["app_data_dir"]) == data_dir
+    assert not any(
+        PurePosixPath(path).is_relative_to(data_dir)
+        for path in antigravity_sandbox.files
+    )
 
 
 async def test_antigravity_refuses_database_removed_during_setup(
