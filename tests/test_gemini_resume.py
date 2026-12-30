@@ -1260,6 +1260,26 @@ async def test_gemini_keeps_supplied_skills_out_of_the_default_home(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_gemini_keeps_workspace_skill_install_for_a_separate_profile(
+    local_gemini: GeminiSandbox, tmp_path: Path
+) -> None:
+    profile = tmp_path / "home/.gemini"
+    (profile / "skills").mkdir(parents=True)
+    settings = tmp_path / "launch/.gemini"
+    destination = await adapter._link_profile(
+        local_gemini.sandbox,
+        str(profile),
+        str(settings),
+        None,
+        cwd=str(tmp_path),
+        link_sessions=False,
+        supplied=["example"],
+    )
+    assert destination is None
+    assert (settings / "skills").samefile(profile / "skills")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 @pytest.mark.parametrize("populated", [True, False])
 async def test_gemini_offers_profile_skills_beside_supplied_ones(
     local_gemini: GeminiSandbox, tmp_path: Path, populated: bool
