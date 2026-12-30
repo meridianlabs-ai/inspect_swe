@@ -830,7 +830,7 @@ def test_continue_prefixed_session_title_does_not_trigger_continuation(
 
 
 @pytest.mark.parametrize("profile", [None, "/workspace/operator's settings.jsonc"])
-def test_session_title_applies_in_centaur_mode(
+def test_centaur_alias_preserves_session_title_and_skill_priority(
     profile: str | None,
     monkeypatch: pytest.MonkeyPatch,
     opencode_sandbox: FakeSandbox,
@@ -855,22 +855,26 @@ def test_session_title_applies_in_centaur_mode(
         skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
 
-    assert not sbox.profile_links
+    [command] = sbox.profile_links
     [call] = install.await_args_list
     exports = {}
     for line in captured["bashrc"].splitlines():
         if line.startswith("export "):
             key, value = shlex.split(line)[1].split("=", 1)
             exports[key] = value
+    directory = exports["OPENCODE_CONFIG_DIR"]
+    assert command[-2:] == ["/root/.config/opencode", directory]
+    assert call.args[-1] == f"{directory}/skills"
     if profile:
         assert exports["OPENCODE_CONFIG"] == profile
         config = json.loads(exports["OPENCODE_CONFIG_CONTENT"])
     else:
         [path] = sbox.written
         assert exports["OPENCODE_CONFIG"] == path
-        assert call.args[-1] == str(Path(path).with_suffix("") / "inspect-skills")
+        assert directory == str(Path(path).with_suffix(""))
         config = json.loads(sbox.written[path])
-    assert config["skills"] == {"paths": [call.args[-1]]}
+    # A second skills.paths entry would outrank the caller's custom directories.
+    assert "skills" not in config
     assert sbox.exec_remote_calls == []
     assert "alias opencode=" in captured["bashrc"]
     assert "--title=Inspect eval" in captured["bashrc"]

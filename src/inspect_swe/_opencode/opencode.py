@@ -622,14 +622,11 @@ def opencode(
             launch_env = dict(env or {})
             private_profile = False
             if resolved_skills:
-                if centaur is False:
-                    # Keep the original priority below explicit skills.paths.
-                    private_profile = True
-                    skills_dir = f"{launch_config}/skills"
-                else:
-                    skills_dir = f"{launch_config}/inspect-skills"
-                    opencode_config["skills"] = {"paths": [skills_dir]}
-                await install_skills(resolved_skills, sbox, user, skills_dir)
+                # Explicit skills.paths in the caller's config take precedence.
+                private_profile = True
+                await install_skills(
+                    resolved_skills, sbox, user, f"{launch_config}/skills"
+                )
             instruction_file: str | None = None
             if session_id is not None:
                 instruction_file = await _session_instructions(
