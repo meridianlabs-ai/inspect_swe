@@ -1,6 +1,7 @@
 import hashlib
 import importlib
 import json
+import os
 import shutil
 import sys
 from collections.abc import AsyncIterator
@@ -1112,7 +1113,13 @@ async def test_gemini_copies_profile_decisions(
         original.write_text(contents)
         # A private source file would hide a copy that preserves group access.
         original.chmod(0o640)
-    await gemini_cli(cwd=str(tmp_path), env={variable: str(home)})(first_turn())
+    # A private umask inherited from the test process would hide a missing
+    # umask in the copy script.
+    previous = os.umask(0o022)
+    try:
+        await gemini_cli(cwd=str(tmp_path), env={variable: str(home)})(first_turn())
+    finally:
+        os.umask(previous)
     [(_, launch, _)] = local_gemini.launches
     for name, contents in decisions.items():
         staged = Path(launch) / ".gemini" / name
