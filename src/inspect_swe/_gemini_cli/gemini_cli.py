@@ -417,6 +417,10 @@ def gemini_cli(
                 agent_prompt = prompt
                 attempt_count = 0
 
+                def save_session(native_id: str) -> None:
+                    store().set(session_key, native_id)
+                    store().set(home_key, gemini_home)
+
                 while True:
                     agent_cmd = cmd.copy()
 
@@ -468,13 +472,12 @@ def gemini_cli(
 
                     # A tool deadline during setup must leave attachment eligible.
                     if session_id is not None:
-                        store().set(session_key, session_id)
-                        store().set(home_key, gemini_home)
+                        save_session(session_id)
 
                     reported_session_id = None
 
                     def capture_session(event: dict[str, Any]) -> None:
-                        nonlocal reported_session_id, session_id
+                        nonlocal reported_session_id
                         if (
                             reported_session_id is None
                             and event.get("type") == "init"
@@ -484,12 +487,14 @@ def gemini_cli(
                                 reported_session_id = normalize_session_uuid(native_id)
                             except ValueError:
                                 return
-                            if session_id is None:
-                                session_id = reported_session_id
-                                store().set(session_key, session_id)
-                                store().set(home_key, gemini_home)
 
-                    result = await collect_jsonl_output(proc, capture_session)
+                    try:
+                        result = await collect_jsonl_output(proc, capture_session)
+                    except TimeoutError:
+                        # A poll timeout gives no exit status. Keep the journal for recovery.
+                        if session_id is None and reported_session_id is not None:
+                            save_session(reported_session_id)
+                        raise
                     if debug:
                         debug_output.extend((result.stdout, result.stderr))
 
@@ -506,6 +511,9 @@ def gemini_cli(
                             "Gemini did not report its native session ID."
                         )
                     check_reported_session_id("Gemini", session_id, reported_session_id)
+                    if session_id is None:
+                        session_id = reported_session_id
+                        save_session(session_id)
 
                     # exit if we are at max_attempts
                     attempt_count += 1

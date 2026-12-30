@@ -745,10 +745,17 @@ async def test_gemini_requires_matching_init(
         await agent(followup_turn() if resume else first_turn())
 
 
-async def test_gemini_stream_failure_preserves_stderr(
-    gemini_sandbox: GeminiSandbox,
+@pytest.mark.parametrize("report_id", [False, True])
+async def test_gemini_failed_fresh_launch_preserves_owner_and_stderr(
+    gemini_sandbox: GeminiSandbox, report_id: bool
 ) -> None:
+    agent = gemini_cli(cwd=WORKSPACE)
+    await agent(first_turn())
+    [(_, home, sid)] = gemini_sandbox.launches
+
     async def events() -> AsyncIterator[ExecOutput]:
+        if report_id:
+            yield ExecStdout(data=f'{{"type":"init","session_id":"{uuid4()}"}}\n')
         yield ExecStdout(
             data=json.dumps({"type": "message", "content": "x" * 3000}) + "\n"
         )
@@ -759,7 +766,10 @@ async def test_gemini_stream_failure_preserves_stderr(
     remote.side_effect = None
     remote.return_value = events()
     with pytest.raises(RuntimeError, match="Native failure"):
-        await gemini_cli(cwd=WORKSPACE)(first_turn())
+        await agent(first_turn())
+    remote.side_effect = gemini_sandbox.exec_remote
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
 
 
 @pytest.mark.parametrize(
