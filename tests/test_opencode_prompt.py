@@ -720,6 +720,32 @@ def test_resume_rechecks_state_immediately_before_launch(
     assert len(sbox.exec_remote_calls) == 1
 
 
+@pytest.mark.parametrize("storage", [{}, {"XDG_DATA_HOME": "", "OPENCODE_DB": ""}])
+def test_session_lookup_uses_the_selected_home_by_default(
+    tmp_path: Path,
+    opencode_sandbox: FakeSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    storage: dict[str, str],
+) -> None:
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("OPENCODE_DB", raising=False)
+    opencode_sandbox.sqlite_cwd = tmp_path
+    home = tmp_path / "selected home"
+    database = home / ".local/share/opencode/opencode.db"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO session VALUES ('ses_existing')")
+
+    run_opencode(
+        opencode_sandbox,
+        [ChatMessageUser(content=PROMPT)],
+        resume_session_id="ses_existing",
+        env={"HOME": str(home), **storage},
+    )
+    assert len(opencode_sandbox.exec_remote_calls) == 1
+
+
 @pytest.mark.parametrize("table", ["session", "session_v2"])
 def test_explicit_session_checks_the_configured_sqlite_store(
     tmp_path: Path, opencode_sandbox: FakeSandbox, table: str
