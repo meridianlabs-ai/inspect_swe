@@ -299,7 +299,7 @@ def test_relative_profile_is_resolved_before_launch(
     assert env["XDG_DATA_HOME"] == "/root/data"
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
     [call] = install.await_args_list
-    skills_dir = str(Path(sbox.config_path(0)).with_suffix("") / "skills")
+    skills_dir = str(Path(sbox.config_path(0)).with_suffix("") / "inspect-skills")
     assert call.args[-1] == skills_dir
     assert sbox.config(0)["skills"] == {"paths": [skills_dir]}
 
@@ -540,9 +540,9 @@ def test_headless_config_preserves_caller_inline_settings(
     config = json.loads(sbox.written[f"{directory}/opencode.json"])
     assert config["skills"]["paths"] == [global_skills]
     other_config = json.loads(sbox.written[f"{other}/opencode.json"])
-    assert other_config["skills"]["paths"] == [global_skills, f"{other}/skills"]
+    assert other_config["skills"]["paths"] == [global_skills, f"{other}/inspect-skills"]
     [call] = install.await_args_list
-    assert call.args[-1] == f"{other}/skills"
+    assert call.args[-1] == f"{other}/inspect-skills"
     assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
         "http://localhost:"
     )

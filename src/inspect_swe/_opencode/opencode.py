@@ -620,7 +620,9 @@ def opencode(
             launch_id = uuid4().hex
             launch_config = f"{opencode_config_dir}/inspect-bridge-{launch_id}"
             if resolved_skills is not None:
-                skills_dir = f"{launch_config}/skills"
+                # A directory named skills is scanned before explicit paths
+                # and then deduplicated when launch_config is the config dir.
+                skills_dir = f"{launch_config}/inspect-skills"
                 await install_skills(resolved_skills, sbox, user, skills_dir)
                 opencode_config["skills"] = {"paths": [skills_dir]}
             instruction_file: str | None = None
