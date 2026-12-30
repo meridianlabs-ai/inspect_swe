@@ -573,6 +573,10 @@ async def test_kimi_skips_mcp_settings_that_the_cli_cannot_parse(
     await agent(_kimi_turn())
     servers = json.loads(kimi_sandbox.files[f"{home}/inspect/mcp.json"])["mcpServers"]
     assert set(servers) == {"bridge"}
+    config = tomllib.loads(kimi_sandbox.files[f"{home}/inspect/config.toml"])
+    assert config["permission"]["rules"] == [
+        {"decision": "allow", "pattern": "mcp__bridge__*"}
+    ]
     assert kimi_sandbox.files[path] == original
 
 
@@ -746,13 +750,16 @@ async def test_kimi_centaur_uses_the_native_home(
 ) -> None:
     run_centaur = AsyncMock()
     monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
-    await kimi_code(
+    agent = kimi_code(
         cwd="/workspace",
         centaur=True,
         home_dir=home_dir,
         env=env,
         max_context_size=2000,
-    )(_kimi_turn())
+    )
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    assert run_centaur.await_count == 2
     assert (
         run_centaur.call_args.kwargs["agent_env"]["KIMI_CODE_HOME"]
         == f"{expected}/inspect"
