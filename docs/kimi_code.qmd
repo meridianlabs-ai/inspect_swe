@@ -55,6 +55,8 @@ Pass the previous turn's state back to the same `kimi_code()` agent to resume it
 
 In headless mode Kimi Code treats a prompt that begins with `/goal ` as a goal command. It removes the prefix and keeps working until the goal is complete or an Inspect limit ends the sample. This applies to first turns, follow-ups and scored retries. To send such a task as text, put other text before `/goal`.
 
+Include user text on every turn. Kimi Code rejects an empty prompt before sending a model request, even when you supply system instructions. An image alone counts as an empty prompt.
+
 A private headless home skips the sandbox user's own `.kimi-code/` profile by default, including `AGENTS.md`, `SYSTEM.md`, skills, workspace trust and installed plugins. Set `env["HOME"]` to that user's home to include the instructions and skills. Installed plugins stay in the original profile. So does Kimi's project registry, `projects.json`, with the directories it adds to each project. To give a run more directories, list them under `additional_dir` in the `[workspace]` table of the working directory's `.kimi-code/local.toml`.
 
 Relative home paths resolve against the agent's working directory. When you choose a Kimi home or use Centaur, Inspect runs from its `inspect/` subdirectory on every turn and links the original `sessions/` directory. With just a `HOME` override, the private headless directory uses the profile in `$HOME/.kimi-code/`.
