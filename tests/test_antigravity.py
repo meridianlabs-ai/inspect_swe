@@ -315,6 +315,7 @@ async def test_unreported_fresh_run_does_not_reattach(
     antigravity_sandbox.report_session_id = False
     await attached(_first_turn("Independent task"))
     antigravity_sandbox.report_session_id = True
+    antigravity_sandbox.lookup_error = True
 
     with pytest.raises(RuntimeError, match="no owned session ID"):
         await attached(_followup_turn("Follow-up to the independent task"))
