@@ -330,11 +330,12 @@ def check_session_attachment(
     [sample] = assert_eval_completed(log)
     assert_agent_turn(sample)
     sample = resolve_sample_attachments(sample, "full")
-    requests = [event.input for event in sample.events if isinstance(event, ModelEvent)]
+    requests = (event.input for event in sample.events if isinstance(event, ModelEvent))
     for asked in ([first, second], [first, second, third]):
         for messages in requests:
             users = [m.text for m in messages if isinstance(m, ChatMessageUser)]
-            if users and asked[-1] in users[-1]:
+            # Some CLIs append context as another user message after the prompt.
+            if any(asked[-1] in message for message in users):
                 break
         else:
             pytest.fail(f"No model request contained the turn {asked[-1]!r}")
