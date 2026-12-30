@@ -19,6 +19,7 @@ import os
 import sqlite3
 import subprocess
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, AsyncIterator
 from unittest.mock import AsyncMock, Mock
@@ -29,7 +30,7 @@ from inspect_ai.agent import AgentAttempts, AgentState
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 from inspect_ai.scorer import Score
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
-from inspect_ai.util import ExecResult, Store
+from inspect_ai.util import ExecResult, Store, store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 from inspect_ai.util._store import init_subtask_store
 
@@ -295,6 +296,63 @@ def test_relative_profile_is_resolved_before_launch(
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
 
 
+def test_opencode_isolates_one_agent_across_stores(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    agent = opencode_module.opencode()
+    samples = [(Store(), "ses_fake1"), (Store(), "ses_fake2")]
+    for sample, _ in samples:
+        init_subtask_store(sample)
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    for sample, sid in samples:
+        init_subtask_store(sample)
+        followup = AgentState(
+            messages=[
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Next"),
+            ]
+        )
+        anyio.run(agent, followup)
+        assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == ["--session", sid]
+
+
+def test_opencode_applies_explicit_resume_in_each_store(
+    opencode_sandbox: FakeSandbox,
+) -> None:
+    fresh = AgentState(messages=[ChatMessageUser(content=PROMPT)])
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(opencode_module.opencode(), fresh)
+    agent = opencode_module.opencode(resume_session_id="ses_fake1")
+    anyio.run(agent, fresh)
+    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    anyio.run(agent, followup)
+    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
+    anyio.run(agent, fresh)
+    assert "--session" not in opencode_sandbox.exec_remote_calls[-1]["cmd"]
+    init_subtask_store(parent)
+    anyio.run(agent, followup)
+    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
+    init_subtask_store(Store())
+    anyio.run(agent, fresh)
+    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
+
+
 def test_instructions_are_reused_across_owned_and_explicit_resumes(
     opencode_sandbox: FakeSandbox,
 ) -> None:
@@ -309,6 +367,7 @@ def test_instructions_are_reused_across_owned_and_explicit_resumes(
     sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content="Start B.")])
     assert sbox.sessions == {"ses_fake1", "ses_fake2"}
     (path,) = sbox.config(0)["instructions"]
+    assert Path(path).parent == Path("/root/.config/opencode/inspect-instructions")
     assert sbox.written[path] == "Be terse.\n\nAnswer in English."
     assert sbox.exec_remote_calls[0]["options"].input == PROMPT
 
