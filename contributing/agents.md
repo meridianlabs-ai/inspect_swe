@@ -159,7 +159,7 @@ contain "inspect" as the model name.
 
 **A6. MUST: keep credentials out of the sandbox.**
 Follow the AGENTS.md credential boundary. Only the bridge's dummy key enters the
-sandbox (claude_code writes an `apiKeyHelper` for it). Real provider keys
+sandbox (claude_code passes an `apiKeyHelper` via `--settings`). Real provider keys
 never do. Real MCP credentials may cross the boundary for transport but must
 stay out of every path the model or its tools can read: no config file in the
 workspace, and no env var a `bash` tool can print. *Verify:* `grep` the
@@ -366,6 +366,8 @@ through the bridge (d4ae16b), and:
   carrier. Set them up on a fresh launch and reuse the saved instructions on
   resume. If a CLI needs a per-launch flag to preserve those instructions
   across compaction, pass the original text captured for that session (#203).
+  When Claude Code attaches by `resume_session_id` with fresh input, apply the
+  current task's system messages and the attaching agent's `system_prompt`.
   The bridge's system messages can already include the CLI's own prompt (#64);
 - if the CLI rebuilds environment-dependent parts of its system prompt on
   resume, pin the root system prompt to its first value (#142,
@@ -378,9 +380,10 @@ conversation in each Inspect store. Use separate instances for independent
 conversations. Keep the native session ID in the store and resume that exact
 session. Isolate the state and launch files the adapter provisions. Honor
 explicit paths for existing native state. Where supported,
-`resume_session_id` attaches to an existing native
-session on the first headless call, with the same meaning as the ACP parameter
-in #69. Validate it using the CLI's native ID format. Raise before launching if
+`resume_session_id` attaches to an existing native session in headless mode
+only if the active Inspect store has no session ID for this agent instance,
+with the same meaning as the ACP parameter in #69. Validate it using the
+CLI's native ID format. Raise before launching if
 the requested or owned session is missing, including if it disappears during
 setup. A fresh start would lose history while the Inspect log still shows it.
 Check active limits again immediately before dispatch.

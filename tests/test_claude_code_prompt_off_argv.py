@@ -107,9 +107,9 @@ def test_claude_code_keeps_prompts_off_argv_on_first_and_resumed_launch(
         " ".join(m.text.split()[:3]) for m in last if isinstance(m, ChatMessageTool)
     ]
     replaced = "yes" if system_prompt_arg == "replace_system_prompt" else "no"
-    # on resume the first launch's files are gone and appended text is not re-sent
-    files = [2, 1] if replaced == "yes" else [1, 0]
-    assert counts == [f"ZEBRAS=0 REPLACED={replaced} FILES={n}" for n in files]
+    # both prompts are sent again on resume, and the first launch's files are gone
+    files = 2 if replaced == "yes" else 1
+    assert counts == [f"ZEBRAS=0 REPLACED={replaced} FILES={files}"] * 2
     for call in calls:
         system = "\n".join(m.text for m in call.input if m.role == "system")
         assert system.count("zebra-task") == 1

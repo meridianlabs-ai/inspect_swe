@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -516,6 +517,43 @@ async def test_codex_refuses_missing_session(
     assert len(codex_sandbox.launches) == launches_before
     if case == "orphan":
         codex_sandbox.install.assert_not_awaited()
+
+
+async def test_codex_tool_retries_attachment_after_interrupted_setup(
+    codex_sandbox: CodexSandbox,
+) -> None:
+    codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID)] = "Existing session"
+    agent = codex_cli(cwd=WORKSPACE, home_dir=CALLER_HOME, resume_session_id=SESSION_ID)
+    tool = as_tool(agent)
+
+    # config.toml is written after the first rollout check but before launch.
+    codex_sandbox.sandbox.write_file.side_effect = CancelledError
+    with pytest.raises(CancelledError):
+        await tool("Attach")
+    codex_sandbox.sandbox.write_file.side_effect = codex_sandbox.write_file
+    await tool("Retry")
+
+    [(cmd, home)] = codex_sandbox.launches
+    assert home == CALLER_HOME
+    assert cmd[-3:] == ["resume", SESSION_ID, "Retry"]
+
+
+async def test_codex_tool_attaches_only_on_the_first_call(
+    codex_sandbox: CodexSandbox,
+) -> None:
+    codex_sandbox.files[rollout(CALLER_HOME, SESSION_ID)] = "Existing session"
+    agent = codex_cli(cwd=WORKSPACE, home_dir=CALLER_HOME, resume_session_id=SESSION_ID)
+    tool = as_tool(agent)
+    await tool("Attach")
+    await tool("Start fresh")
+    await agent(followup_turn())
+
+    [(attached, _), (fresh, _), (continued, _)] = codex_sandbox.launches
+    assert attached[-3:] == ["resume", SESSION_ID, "Attach"]
+    assert "resume" not in fresh
+    assert continued[-3] == "resume"
+    assert continued[-2] != SESSION_ID
+    assert rollout(CALLER_HOME, continued[-2]) in codex_sandbox.files
 
 
 async def test_codex_checkpoints_only_after_the_session_id_is_known(

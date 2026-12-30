@@ -17,34 +17,26 @@ from inspect_swe._util.messages import system_texts
 
 
 def test_system_prompt_appends_to_default() -> None:
-    assert _system_prompt_files(
-        ["Task prompt", "Agent prompt"], None, is_resume=False
-    ) == {"--append-system-prompt-file": "Task prompt\n\nAgent prompt"}
+    assert _system_prompt_files(["Task prompt", "Agent prompt"], None) == {
+        "--append-system-prompt-file": "Task prompt\n\nAgent prompt"
+    }
 
 
 def test_system_prompt_can_replace_default() -> None:
-    assert _system_prompt_files([], "Replacement prompt", is_resume=False) == {
+    assert _system_prompt_files([], "Replacement prompt") == {
         "--system-prompt-file": "Replacement prompt"
     }
 
 
 def test_task_prompt_is_appended_to_replacement() -> None:
-    assert _system_prompt_files(
-        ["Task prompt"], "Replacement prompt", is_resume=False
-    ) == {
+    assert _system_prompt_files(["Task prompt"], "Replacement prompt") == {
         "--system-prompt-file": "Replacement prompt",
         "--append-system-prompt-file": "Task prompt",
     }
 
 
 def test_empty_system_prompts_add_no_cli_flags() -> None:
-    assert _system_prompt_files([], None, is_resume=False) == {}
-
-
-def test_resume_reapplies_replacement_without_appended_messages() -> None:
-    assert _system_prompt_files(
-        ["Round-tripped prompt"], "Replacement prompt", is_resume=True
-    ) == {"--system-prompt-file": "Replacement prompt"}
+    assert _system_prompt_files([], None) == {}
 
 
 def test_append_and_replace_system_prompts_are_mutually_exclusive() -> None:

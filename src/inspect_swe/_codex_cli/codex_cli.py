@@ -312,8 +312,9 @@ def codex_cli(
             `auto_review=True`: that macro's effective policy is `"on-request"`,
             never `"never"`, so the override this option applies would be
             silently unreachable.
-        resume_session_id: Native session ID to resume on the first headless
-            call. For Codex, use the UUID in the rollout filename.
+        resume_session_id: Native session ID to resume in headless mode only if
+            the active Inspect store has no session ID for this agent instance.
+            For Codex, use the UUID in the rollout filename.
         **deprecated_args: Deprecated compatibility arguments.
     """
     # resolve centaur
@@ -633,9 +634,6 @@ def codex_cli(
 
             if resuming:
                 await _require_session(sbox, home_path, session_id, identity.user)
-                store().set(session_key, session_id)
-                if default_home:
-                    store().set(home_key, codex_home)
 
             await sandbox_exec(
                 sbox, cmd=f"mkdir -p -- {shlex.quote(home_path)}", user=identity.user
@@ -869,6 +867,12 @@ def codex_cli(
                             concurrency=False,
                         ),
                     )
+                    # An interrupted setup must leave the requested session
+                    # available to the next tool call.
+                    if session_id:
+                        store().set(session_key, session_id)
+                        if default_home:
+                            store().set(home_key, codex_home)
                     reported_session_id = None
 
                     def capture_session(event: dict[str, Any]) -> None:

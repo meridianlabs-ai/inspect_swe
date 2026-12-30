@@ -55,8 +55,10 @@ def validate_resume_session_id(
 def owned_session_id(
     key: str, continuing: bool, requested_session_id: str | None
 ) -> str | None:
-    recorded: str | None = store().get(key) if continuing else None
-    return recorded or requested_session_id
+    recorded: str | None = store().get(key)
+    if recorded is None:
+        return requested_session_id
+    return recorded if continuing else None
 
 
 def missing_session_error(agent: str, session_id: str | None = None) -> RuntimeError:

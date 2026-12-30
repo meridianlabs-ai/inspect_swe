@@ -1,11 +1,20 @@
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 import pytest
+from inspect_ai import Task, eval
+from inspect_ai.agent import run
+from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalSample, resolve_sample_attachments
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import sandbox as sandbox_env
+from inspect_swe import claude_code
 
 from tests.conftest import (
+    assert_agent_turn,
+    assert_eval_completed,
     get_available_sandboxes,
     run_example,
     skip_if_no_anthropic,
@@ -20,6 +29,70 @@ from tests.conftest import (
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_claude_code_multi_call(sandbox: str) -> None:
     check_multi_call("claude_code", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_claude_code_attach(sandbox: str) -> None:
+    first = "What is 12 plus 17?"
+    second = "What is twice the previous answer?"
+    task_rules = "Use decimal notation for this calculation."
+    agent_rules = "Give only the numeric result."
+
+    @solver
+    def attach() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            config = "/tmp/claude-attach"
+            env = {"CLAUDE_CONFIG_DIR": config}
+            await run(claude_code(env=env), state.messages)
+
+            # Get the UUID from Claude Code's journal, independently of Inspect.
+            journals = await sandbox_env().exec(
+                ["find", f"{config}/projects", "-maxdepth", "2", "-name", "*.jsonl"]
+            )
+            assert journals.success, journals.stderr
+            [journal] = journals.stdout.splitlines()
+            agent = claude_code(
+                env=env,
+                resume_session_id=PurePosixPath(journal).stem,
+                system_prompt=agent_rules,
+            )
+            attached = await run(
+                agent,
+                [
+                    ChatMessageSystem(content=task_rules),
+                    ChatMessageUser(content=second),
+                ],
+            )
+            state.messages = attached.messages
+            state.output = attached.output
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input=first)], solver=attach(), sandbox=sandbox),
+        model="anthropic/claude-sonnet-5-5",
+        time_limit=300,
+        token_limit=500_000,
+    )
+    [sample] = assert_eval_completed(log)
+    assert_agent_turn(sample)
+    sample = resolve_sample_attachments(sample, "full")
+    for event in sample.events:
+        if not isinstance(event, ModelEvent) or event.call is None:
+            continue
+        users = [m.text for m in event.input if isinstance(m, ChatMessageUser)]
+        if not users or second not in users[-1]:
+            continue
+        assert sum(text.count(first) for text in users[:-1]) == 1
+        assert any(isinstance(m, ChatMessageAssistant) for m in event.input)
+        system = _flatten_system(event.call.request["system"])
+        assert system.count(task_rules) == system.count(agent_rules) == 1
+        return
+    pytest.fail("No Anthropic request contained the attachment turn")
 
 
 @skip_if_no_anthropic
