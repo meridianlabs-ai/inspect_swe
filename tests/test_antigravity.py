@@ -31,6 +31,7 @@ from inspect_ai.util import (
     token_limit,
 )
 from inspect_ai.util._limit import record_model_usage
+from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import antigravity
 from inspect_swe._antigravity import agentbinary
@@ -92,9 +93,11 @@ class AntigravitySandbox:
         self.files[file] = contents
 
     async def exec_remote(
-        self, *, cmd: list[str], options: object, stream: bool
+        self, *, cmd: list[str], options: ExecRemoteAwaitableOptions, stream: bool
     ) -> ExecResult[str]:
+        assert options.user == self.private_user
         payload = cast(RunnerPayload, json.loads(self.files[cmd[-1]]))
+        assert not PurePosixPath(cmd[-1]).is_relative_to(payload["app_data_dir"])
         session_id = payload["conversation_id"] or uuid4().hex
         self.launches.append((payload, session_id))
         self.files[f"{payload['save_dir']}/{session_id}.db"] = "SDK session"
@@ -268,6 +271,11 @@ async def test_antigravity_checks_reported_conversation_id(
     with pytest.raises(RuntimeError, match=error):
         await agent(_followup_turn("Second"))
 
+    antigravity_sandbox.override_session_id = None
+    antigravity_sandbox.report_session_id = True
+    await agent(_followup_turn("Third"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == owned
+
 
 async def test_fresh_input_starts_a_new_conversation(
     antigravity_sandbox: AntigravitySandbox,
@@ -295,6 +303,24 @@ async def test_fresh_call_without_id_clears_previous_conversation(
     with pytest.raises(RuntimeError, match="no owned session ID"):
         await agent(_followup_turn("Follow-up to the independent task"))
     assert len(antigravity_sandbox.launches) == 2
+
+
+async def test_unreported_fresh_run_does_not_reattach(
+    antigravity_sandbox: AntigravitySandbox,
+) -> None:
+    await antigravity(cwd="/workspace")(_first_turn("First task"))
+    [(_, session_id)] = antigravity_sandbox.launches
+    attached = antigravity(cwd="/workspace", resume_session_id=session_id)
+    await attached(_first_turn("Attached task"))
+    antigravity_sandbox.report_session_id = False
+    await attached(_first_turn("Independent task"))
+    antigravity_sandbox.report_session_id = True
+
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        await attached(_followup_turn("Follow-up to the independent task"))
+    await attached(_first_turn("Another independent task"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] is None
+    assert len(antigravity_sandbox.launches) == 4
 
 
 async def test_refuses_followup_with_only_another_workers_conversation(
@@ -336,9 +362,9 @@ async def test_refuses_invalid_owned_conversation_state_before_launch(
     ("system", "appended", "expected"),
     [
         (
-            "First\r\nstanding rules",
-            "Appended rules",
-            "First\r\nstanding rules\n\nAppended rules",
+            " First\r\nstanding rules",
+            "Appended rules \n",
+            " First\r\nstanding rules\n\nAppended rules \n",
         ),
         (None, None, ""),
     ],
@@ -416,6 +442,27 @@ async def test_refuses_invalid_explicit_session_location(
     attached = antigravity(cwd="/workspace", resume_session_id=session_id)
     with pytest.raises(RuntimeError, match="ambiguous" if duplicate else "missing"):
         await attached(_first_turn("New task"))
+    assert not antigravity_sandbox.launches
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["unowned", "missing"])
+async def test_refuses_missing_session_before_installing_the_sdk(
+    antigravity_sandbox: AntigravitySandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: bool,
+) -> None:
+    adapter = importlib.import_module("inspect_swe._antigravity.antigravity")
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(adapter, "ensure_antigravity_sdk", install)
+    if explicit:
+        agent = antigravity(cwd="/workspace", resume_session_id=uuid4().hex)
+        state, error = _first_turn("New task"), "session .* is missing"
+    else:
+        agent = antigravity(cwd="/workspace")
+        state, error = _followup_turn("Follow-up"), "no owned session ID"
+    with pytest.raises(RuntimeError, match=error):
+        await agent(state)
+    install.assert_not_awaited()
     assert not antigravity_sandbox.launches
 
 

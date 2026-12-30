@@ -355,8 +355,9 @@ def antigravity(
         check_agent_launch_limits()
 
         prompt, has_assistant_response = build_user_prompt(state.messages)
-        conversation_id = owned_session_id(
-            session_key, has_assistant_response, resume_session_id
+        conversation_id = (
+            owned_session_id(session_key, has_assistant_response, resume_session_id)
+            or None
         )
         if has_assistant_response and conversation_id is None:
             raise missing_session_error("Antigravity")
@@ -552,7 +553,9 @@ def antigravity(
                     f"Antigravity SDK did not report the resumed conversation {conversation_id}."
                 )
             check_reported_session_id("Antigravity", conversation_id, reported_id)
-            store().set(session_key, reported_id)
+            # None tells the shared selector that it can still use the explicit ID.
+            # A fresh run without an ID has already used up that choice.
+            store().set(session_key, reported_id or "")
             if reported_id is None:
                 logger.warning(
                     "antigravity: runner output carried no conversation id; a "
