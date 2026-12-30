@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -69,6 +70,21 @@ def mini_sandbox(monkeypatch: pytest.MonkeyPatch) -> FakeSandbox:
         mini_module, "ensure_agent_wheel_installed", AsyncMock(return_value="mini")
     )
     return sbox
+
+
+@pytest.mark.parametrize(
+    ("session_id", "centaur", "message"),
+    [
+        ("not-a-uuid", False, "valid native session ID"),
+        ("49a151e7-d736-414e-a9bf-618b3cb2fc84", True, "headless mode"),
+    ],
+    ids=["invalid-id", "centaur"],
+)
+def test_mini_validates_resume_session_id(
+    session_id: str, centaur: bool, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        mini_module.mini_swe_agent(resume_session_id=session_id, centaur=centaur)
 
 
 @pytest.mark.parametrize("after_setup", [False, True])
@@ -378,6 +394,30 @@ def test_mini_renders_literal_system_text(
         {"role": "system", "content": f"Native instructions.\n\n{instructions}"},
         {"role": "user", "content": "Task: Write a file."},
     ]
+
+
+def test_mini_keeps_native_system_template_without_instructions(
+    mini_agent: ResumableAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INSPECT_SWE_MINI_SYSTEM_PROMPT", "")
+    monkeypatch.setenv("MSWEA_RESUME", "false")
+    mini_agent.run("Write a file.")
+
+    assert mini_agent.messages[0] == {
+        "role": "system",
+        "content": "Native instructions.",
+    }
+
+
+def test_mini_hides_instructions_from_agent_commands(
+    mini_agent: ResumableAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Commands the model runs inherit os.environ.
+    monkeypatch.setenv("INSPECT_SWE_MINI_SYSTEM_PROMPT", "Caller instructions")
+    monkeypatch.setenv("MSWEA_RESUME", "false")
+    mini_agent.run("Write a file.")
+
+    assert "INSPECT_SWE_MINI_SYSTEM_PROMPT" not in os.environ
 
 
 def test_mini_appends_resume_task_with_exit_reminder(
