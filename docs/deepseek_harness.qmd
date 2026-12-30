@@ -65,6 +65,8 @@ The only key `dsh` is given for inference is a dummy one for the model bridge.
 
 Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each invocation writes its prompt, profile patch, event log and a copy of `skills=` to a new `$DSH_HOME/inspect-<id>/` directory, which Inspect does not remove, and leaves `$DSH_HOME/skills/` for the caller's skills. Supply the same `skills=` when attaching if the new agent needs them. The task that starts a new session includes the caller's system instructions. Resumed turns keep the original instructions and send only the new user messages. System messages added after the first turn are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
+When a tool result exceeds the inline limit, DeepSeek Harness saves the full text under a temporary directory such as `/tmp/dsh-spill-<id>/`. The model receives a preview and the file path. Inspect leaves the file in place.
+
 A supplied skill takes precedence over a skill of the same name in `$DSH_HOME/skills/` or `~/.agents/skills/`. A skill of the same name in a custom skill directory that the profile configures still takes precedence over a supplied one. `skills=` applies with any `DSH_HOME`; earlier versions did not load it when `DSH_HOME` pointed outside the default profile.
 
 Workspace skills take precedence over supplied skills. If the working directory is your home, DeepSeek treats `~/.agents/skills/` as a workspace directory. Set `cwd` to a separate project directory to use the supplied skill in that case.
