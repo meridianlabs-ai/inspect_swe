@@ -242,6 +242,41 @@ async def test_gemini_preserves_existing_profile(
     )
 
 
+@pytest.mark.parametrize(
+    "names", [" AGENTS.md ", ["AGENTS.md", "GEMINI.md", "../other.md", "settings.json"]]
+)
+async def test_gemini_stages_selected_context_files_once(
+    gemini_sandbox: GeminiSandbox, names: str | list[str]
+) -> None:
+    profile = f"{CALLER_HOME}/.gemini"
+    gemini_sandbox.files[f"{profile}/settings.json"] = json.dumps(
+        {"context": {"fileName": names}}
+    )
+    source = f"{profile}/AGENTS.md"
+    gemini_sandbox.files[source] = "Profile @./rules.md"
+    gemini_sandbox.files[f"{profile}/GEMINI.md"] = "Profile memory"
+    agent = gemini_cli(
+        cwd=WORKSPACE, env={"GEMINI_CLI_HOME": CALLER_HOME}, user="agent"
+    )
+    await agent(first_turn())
+    gemini_sandbox.files[source] = "Changed between turns"
+    await agent(followup_turn())
+
+    target = f"{gemini_sandbox.launches[0][1]}/.gemini"
+    assert gemini_sandbox.files[f"{target}/AGENTS.md"] == "Profile @./rules.md"
+    assert (
+        gemini_sandbox.files[f"{target}/GEMINI.md"] == "Profile memory\n\nCaller rules"
+    )
+    assert gemini_sandbox.writes.count(f"{target}/GEMINI.md") == 1
+    assert gemini_sandbox.writes.count(f"{target}/settings.json") == 2
+    sandbox = gemini_sandbox.sandbox
+    sandbox.read_file.assert_any_await(source, user="agent")
+    sandbox.write_file.assert_any_await(
+        f"{target}/AGENTS.md", "Profile @./rules.md", user="agent"
+    )
+    assert all(".." not in call.args[0] for call in sandbox.read_file.await_args_list)
+
+
 @pytest.mark.parametrize("invalid", ["{invalid}", "[]"])
 async def test_gemini_names_invalid_profile_settings(
     gemini_sandbox: GeminiSandbox,
@@ -893,6 +928,29 @@ async def test_gemini_links_skills_without_existing_settings(
         assert (Path(launch) / ".gemini/tmp").samefile(journals)
     else:
         assert not (home / ".gemini").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("variable", ["HOME", "GEMINI_CLI_HOME"])
+async def test_gemini_copies_profile_decisions(
+    local_gemini: GeminiSandbox, tmp_path: Path, variable: str
+) -> None:
+    home = tmp_path / "selected home"
+    decisions = {
+        "mcp-server-enablement.json": '{"server": {"enabled": false}}',
+        "acknowledgments/agents.json": '{"/project": {"agent": "digest"}}',
+    }
+    for name, contents in decisions.items():
+        original = home / ".gemini" / name
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_text(contents)
+    await gemini_cli(cwd=str(tmp_path), env={variable: str(home)})(first_turn())
+    [(_, launch, _)] = local_gemini.launches
+    for name, contents in decisions.items():
+        staged = Path(launch) / ".gemini" / name
+        assert staged.read_text() == contents
+        staged.write_text("{}")
+        assert (home / ".gemini" / name).read_text() == contents
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")

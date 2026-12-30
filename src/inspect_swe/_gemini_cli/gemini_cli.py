@@ -325,6 +325,24 @@ def gemini_cli(
                     memory = await _profile_file(
                         sbox, join_path(profile, "GEMINI.md"), user
                     )
+                    # Gemini adds context.fileName to GEMINI.md. Keep extra
+                    # memory files beside it without overwriting launch settings.
+                    names = settings.get("context", {}).get("fileName", [])
+                    for name in [names] if isinstance(names, str) else names:
+                        name = name.strip()
+                        if (
+                            name == "GEMINI.md"
+                            or "/" in name
+                            or not name.endswith(".md")
+                        ):
+                            continue
+                        content = await _profile_file(
+                            sbox, join_path(profile, name), user
+                        )
+                        if content is not None:
+                            await sbox.write_file(
+                                join_path(settings_dir, name), content, user=user
+                            )
                 if messages or profile:
                     await sbox.write_file(
                         instructions, _literal_instructions(memory, messages), user=user
@@ -608,6 +626,13 @@ async def _link_profile(
         if [ -d "$3" ]; then
             ln -sfnT "$3" "$2/../.agents"
         fi
+        # Gemini can update both decisions in interactive mode.
+        for name in mcp-server-enablement.json acknowledgments/agents.json; do
+            if [ -f "$1/$name" ]; then
+                mkdir -p "$(dirname "$2/$name")"
+                cp "$1/$name" "$2/$name"
+            fi
+        done
         """,
             "sh",
             profile,
