@@ -128,7 +128,7 @@ class FakeSandbox:
             else f"ses_fake{len(self.exec_remote_calls)}"
         )
         self.sessions.add(session_id)
-        stdout = "OpenCode startup\n{}\n"
+        stdout = "OpenCode startup\n{}\n[]\n"
         if not self.omit_session:
             stdout += json.dumps(
                 {"type": "step_start", "sessionID": self.reported_session or session_id}
@@ -849,8 +849,9 @@ def test_centaur_alias_preserves_session_title_and_skill_priority(
     monkeypatch.setattr(opencode_module, "install_skills", install)
     sbox = run_opencode(
         opencode_sandbox,
-        [ChatMessageUser(content=PROMPT)],
+        [ChatMessageSystem(content="Task rules."), ChatMessageUser(content=PROMPT)],
         centaur=True,
+        system_prompt="Agent rules.",
         env={"OPENCODE_CONFIG": profile} if profile else None,
         skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
@@ -875,6 +876,8 @@ def test_centaur_alias_preserves_session_title_and_skill_priority(
         config = json.loads(sbox.written[path])
     # A second skills.paths entry would outrank the caller's custom directories.
     assert "skills" not in config
+    # The operator's OpenCode session gets no task or agent instructions.
+    assert "instructions" not in config
     assert sbox.exec_remote_calls == []
     assert "alias opencode=" in captured["bashrc"]
     assert "--title=Inspect eval" in captured["bashrc"]
