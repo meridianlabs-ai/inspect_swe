@@ -303,7 +303,7 @@ def gemini_cli(
                     user,
                     cwd=agent_cwd,
                     link_sessions=launch_home != gemini_home,
-                    with_skills=bool(resolved_skills),
+                    supplied=[skill.name for skill in resolved_skills or []],
                 )
                 settings_path = join_path(profile, "settings.json")
                 original = await _profile_file(sbox, settings_path, user)
@@ -313,6 +313,11 @@ def gemini_cli(
                     names = _context_names(settings)
                     if names and "GEMINI.md" not in names:
                         settings["context"]["fileName"] = [*names, "GEMINI.md"]
+            elif resolved_skills and await _same_directory(
+                sbox, agent_cwd, sandbox_home, user
+            ):
+                # Gemini reads the default profile's skills as workspace skills here.
+                skills_dir = join_path(settings_dir, "skills")
             if resolved_skills:
                 await install_skills(
                     resolved_skills,
@@ -425,7 +430,9 @@ def gemini_cli(
                 store().set(home_key, gemini_home)
                 await _run_gemini_cli_centaur(
                     options=centaur,
-                    gemini_cmd=cmd,
+                    gemini_cmd=_launch_command(
+                        cmd, skills_dir, resolved_skills, agent_cwd, interactive=True
+                    ),
                     agent_env=agent_env,
                     state=state,
                 )
@@ -478,7 +485,9 @@ def gemini_cli(
                         )
                     check_agent_launch_limits()
                     proc = await sbox.exec_remote(
-                        cmd=_headless_command(agent_cmd, skills_dir, resolved_skills),
+                        cmd=_launch_command(
+                            agent_cmd, skills_dir, resolved_skills, agent_cwd
+                        ),
                         options=ExecRemoteStreamingOptions(
                             cwd=agent_cwd,
                             env=agent_env,
@@ -565,20 +574,29 @@ def gemini_cli(
     return agent_with(execute, name=name, description=description)
 
 
-def _headless_command(
-    command: list[str], skills_dir: str | None, skills: Sequence[Skill] | None
+def _launch_command(
+    command: list[str],
+    skills_dir: str | None,
+    skills: Sequence[Skill] | None,
+    workspace: str,
+    *,
+    interactive: bool = False,
 ) -> list[str]:
     if not skills_dir or not skills:
+        if interactive:
+            return command
         return ["bash", "-c", 'exec 0</dev/null; "$@"', "bash", *command]
 
     # When the profile is also the workspace, Gemini reads workspace .gemini
     # skills after our private install. Expose only collisions in the last
-    # scope it reads, preserving any existing .agents skill there.
+    # scope it reads, preserving any existing .agents skill there. Never write
+    # through a caller's link, and run without the link if it cannot be made.
     script = """
-        exec 0</dev/null
         set -e
-        root=$1 count=$2
-        shift 2
+        root=$1 count=$2 workspace=$3
+        shift 3
+        here=0
+        [[ ! . -ef "$workspace" ]] || here=1
         links=() dirs=()
         cleanup() {
             for name in "${links[@]}"; do
@@ -596,19 +614,22 @@ def _headless_command(
             name=$1
             shift
             path=.agents/skills/$name
-            [[ -f .gemini/skills/$name/SKILL.md ]] || continue
+            [[ $here = 1 && -f .gemini/skills/$name/SKILL.md ]] || continue
             [[ ! -e "$path" && ! -L "$path" ]] || continue
+            [[ ! -L .agents && ! -L .agents/skills ]] || continue
             for dir in .agents .agents/skills; do
                 if [[ ! -d "$dir" ]]; then
-                    mkdir "$dir"
+                    mkdir "$dir" 2>/dev/null || continue 2
                     dirs=("$dir" "${dirs[@]}")
                 fi
             done
-            ln -sT "$root/$name" "$path"
+            ln -sT "$root/$name" "$path" 2>/dev/null || continue
             links+=("$name")
         done
         "$@"
     """
+    if not interactive:
+        script = "exec 0</dev/null\n" + script
     return [
         "bash",
         "-c",
@@ -616,6 +637,7 @@ def _headless_command(
         "bash",
         skills_dir,
         str(len(skills)),
+        workspace,
         *(skill.name for skill in skills),
         *command,
     ]
@@ -687,7 +709,7 @@ async def _link_profile(
     *,
     cwd: str,
     link_sessions: bool,
-    with_skills: bool,
+    supplied: Sequence[str],
 ) -> str | None:
     """Link the profile and return a private skill location if it is the workspace."""
     # The CLI resolves these paths relative to the generated settings. Never
@@ -709,8 +731,16 @@ async def _link_profile(
             """
         for name in skills policies extensions hooks commands agents; do
             # When the profile is the workspace, Gemini already reads its skills.
-            # Keep the supplied skills in the generated home, even through an alias.
+            # Keep the supplied skills in the generated home, even through an alias,
+            # beside links to the profile's other skills for a CLI started elsewhere.
             if [ "$name" = skills ] && [ -n "$5" ] && [ "${1%/.gemini}" -ef "$4" ]; then
+                rm -rf "$5"
+                mkdir -p "$5"
+                for skill in "$1"/skills/*; do
+                    [ -e "$skill" ] || continue
+                    case " $6 " in *" ${skill##*/} "*) continue ;; esac
+                    ln -sfnT "$skill" "$5/${skill##*/}"
+                done
                 ln -sfnT "$5" "$2/skills"
                 printf '%s' "$5"
             elif [ -d "$1/$name" ]; then
@@ -750,13 +780,23 @@ async def _link_profile(
             settings,
             str(PurePosixPath(profile).parent / ".agents"),
             cwd,
-            join_path(settings, "inspect-skills") if with_skills else "",
+            join_path(settings, "inspect-skills") if supplied else "",
+            " ".join(supplied),
         ],
         user=user,
     )
     if not result.success:
         raise RuntimeError(f"Cannot link Gemini profile: {result.stderr.strip()}")
     return result.stdout or None
+
+
+async def _same_directory(
+    sandbox: SandboxEnvironment, first: str, second: str, user: str | None
+) -> bool:
+    result = await sandbox.exec(
+        ["sh", "-c", 'test "$1" -ef "$2"', "sh", first, second], user=user
+    )
+    return result.success
 
 
 async def _require_session(

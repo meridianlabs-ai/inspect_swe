@@ -60,6 +60,9 @@ class GeminiSandbox:
         self.mcp_server_configs: list[MCPServerConfigHTTP] = []
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> ExecResult[str]:
+        if cmd[:3] == ["sh", "-c", 'test "$1" -ef "$2"']:
+            same = cmd[-2] == cmd[-1]
+            return ExecResult(same, 0 if same else 1, "", "")
         if cmd[0] == "ln":
             self.session_roots[cmd[-1]] = cmd[-2]
             return ExecResult(True, 0, "", "")
@@ -179,6 +182,11 @@ async def test_gemini_settings_are_private_to_each_agent(
         settings = json.loads(gemini_sandbox.files[f"{home}/.gemini/settings.json"])
         assert set(settings["mcpServers"]) == {name}
     assert "/home/user/.gemini/settings.json" not in gemini_sandbox.writes
+    # A launch without skills needs no workspace comparison.
+    assert not any(
+        call.args[0][:3] == ["sh", "-c", 'test "$1" -ef "$2"']
+        for call in gemini_sandbox.sandbox.exec.await_args_list
+    )
 
 
 @pytest.mark.parametrize("centaur", [False, True])
@@ -486,6 +494,7 @@ async def test_gemini_centaur_quotes_home_and_uses_text(
     bashrc = call.args[2]
     assert "export GEMINI_CLI_HOME='/workspace/a $home/.gemini/inspect'" in bashrc
     assert "--output-format text" in bashrc
+    assert "exec 0</dev/null" not in bashrc
 
 
 async def test_gemini_relative_home_is_anchored_to_the_workspace(
@@ -1198,6 +1207,8 @@ async def test_gemini_workspace_skill_collision(
     """
     if alias == "replaced":
         probe += "ln -sfnT replacement .agents/skills/example\n"
+    # An occupied name, including a dangling link, should skip the write entirely.
+    cmd[1] = "-xc"
     result = await anyio.run_process(
         [*cmd[: cmd.index("/bin/gemini")], "bash", "-c", probe + f"exit {exit_code}"],
         cwd=workspace,
@@ -1206,6 +1217,8 @@ async def test_gemini_workspace_skill_collision(
     assert result.returncode == exit_code
     expected = {"occupied": b"Workspace", "dangling": b""}
     assert result.stdout == expected.get(alias, b"Supplied")
+    if alias in expected:
+        assert b"+ ln -sT" not in result.stderr
     assert caller.read_text() == "Caller"
     if alias == "occupied":
         assert shared.read_text() == "Workspace"
@@ -1217,6 +1230,154 @@ async def test_gemini_workspace_skill_collision(
         assert list(shared.parents[1].iterdir()) == []
     else:
         assert not (workspace / ".agents").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_gemini_keeps_supplied_skills_out_of_the_default_home(
+    local_gemini: GeminiSandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / ".gemini/skills/example").mkdir(parents=True)
+
+    async def sandbox_home(*args: Any) -> str:
+        return str(home)
+
+    monkeypatch.setattr(adapter, "resolve_sandbox_home", sandbox_home)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    alias = tmp_path / "alias"
+    alias.symlink_to(home, target_is_directory=True)
+    await gemini_cli(cwd=str(alias), user="worker", skills=[skill])(first_turn())
+    local_gemini.sandbox.exec.assert_any_await(
+        ["sh", "-c", 'test "$1" -ef "$2"', "sh", str(alias), str(home)], user="worker"
+    )
+
+    [(cmd, launch, _)] = local_gemini.launches
+    [write] = [f for f in local_gemini.writes if f.endswith("SKILL.md")]
+    assert Path(write) == Path(launch) / ".gemini/skills/example/SKILL.md"
+    assert cmd[:2] == ["bash", "-c"]
+    assert cmd[4] == str(Path(launch) / ".gemini/skills")
+    assert "exec 0</dev/null" in cmd[2]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("populated", [True, False])
+async def test_gemini_offers_profile_skills_beside_supplied_ones(
+    local_gemini: GeminiSandbox, tmp_path: Path, populated: bool
+) -> None:
+    home = tmp_path / "home"
+    if populated:
+        for name in ("example", "caller"):
+            (home / ".gemini/skills" / name).mkdir(parents=True)
+    else:
+        home.mkdir()
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    await gemini_cli(cwd=str(home), env={"HOME": str(home)}, skills=[skill])(
+        first_turn()
+    )
+
+    [(_, launch, _)] = local_gemini.launches
+    private = Path(launch) / ".gemini/skills"
+    if populated:
+        assert (private / "caller").samefile(home / ".gemini/skills/caller")
+        assert not (private / "example").is_symlink()
+    else:
+        # Writes are stubbed, so only profile links can be present on disk.
+        assert list(private.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_gemini_centaur_keeps_stdin_and_refreshes_profile_skills(
+    local_gemini: GeminiSandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "profile"
+    caller = home / ".gemini/skills/example"
+    caller.mkdir(parents=True)
+    (caller / "SKILL.md").write_text("Caller")
+    stale = home / ".gemini/inspect/.gemini/inspect-skills/stale"
+    stale.mkdir(parents=True)
+    centaur = AsyncMock()
+    monkeypatch.setattr(adapter, "_run_gemini_cli_centaur", centaur)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    await gemini_cli(
+        centaur=True,
+        cwd=str(home),
+        env={"GEMINI_CLI_HOME": str(home)},
+        skills=[skill],
+    )(first_turn())
+
+    assert not stale.exists()
+    [call] = centaur.await_args_list
+    cmd = call.kwargs["gemini_cmd"]
+    # Only the CLI's lifetime should see the temporary link. Centaur passes
+    # the human's terminal through, while a headless launch closes stdin.
+    result = await anyio.run_process(
+        [
+            *cmd[: cmd.index("/bin/gemini")],
+            "bash",
+            "-c",
+            "test -L .agents/skills/example && cat",
+        ],
+        input=b"Interactive input",
+        cwd=home,
+    )
+    assert result.stdout == b"Interactive input"
+    assert not (home / ".agents").exists()
+    assert (caller / "SKILL.md").read_text() == "Caller"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize(
+    "case", ["linked", "linked skills", "read-only", "read-only parent", "elsewhere"]
+)
+async def test_gemini_workspace_link_stays_in_the_workspace(
+    local_gemini: GeminiSandbox, tmp_path: Path, case: str
+) -> None:
+    workspace = tmp_path / "home"
+    (workspace / ".gemini/skills/example").mkdir(parents=True)
+    (workspace / ".gemini/skills/example/SKILL.md").write_text("Caller")
+    outside = tmp_path / "outside"
+    (outside / "skills").mkdir(parents=True)
+    if case == "linked":
+        (workspace / ".agents").symlink_to(outside, target_is_directory=True)
+    elif case == "linked skills":
+        (workspace / ".agents").mkdir()
+        (workspace / ".agents/skills").symlink_to(outside / "skills")
+    elif case.startswith("read-only"):
+        if os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions")
+        protected = workspace / (".agents/skills" if case == "read-only" else ".agents")
+        protected.mkdir(parents=True)
+        protected.chmod(0o555)
+    elif case == "elsewhere":
+        # A Centaur shell can start Gemini in a project with its own skill.
+        (outside / ".gemini/skills/example").mkdir(parents=True)
+        (outside / ".gemini/skills/example/SKILL.md").write_text("Project")
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    await gemini_cli(cwd=str(workspace), env={"HOME": str(workspace)}, skills=[skill])(
+        first_turn()
+    )
+
+    [(cmd, _, _)] = local_gemini.launches
+    # The supplied copy exists only in the stub, so look for the link itself.
+    probe = 'test ! -L .agents/skills/example && test -z "$(ls -A "$1")" && exit 3'
+    try:
+        result = await anyio.run_process(
+            [
+                *cmd[: cmd.index("/bin/gemini")],
+                "bash",
+                "-c",
+                probe,
+                "bash",
+                str(outside / "skills"),
+            ],
+            cwd=outside if case == "elsewhere" else workspace,
+            check=False,
+        )
+    finally:
+        if case.startswith("read-only"):
+            protected.chmod(0o755)
+    assert result.returncode == 3
+    assert list((outside / "skills").iterdir()) == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
