@@ -56,7 +56,7 @@ async def test_gemini_requires_launch_home_support_before_install(version: str) 
             assert await setup == ("/bin/gemini", "/bin/node")
 
 
-@pytest.mark.parametrize("version", ["0.24.0", "0.25.0", "unknown"])
+@pytest.mark.parametrize("version", ["0.24.0", "0.25.0", "unknown", ""])
 async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> None:
     init_subtask_store(Store())
     sandbox = AsyncMock(spec=SandboxEnvironment)
@@ -78,8 +78,9 @@ async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> 
             assert await setup() == (SANDBOX_GEMINI, "/bin/node")
             assert await setup() == (SANDBOX_GEMINI, "/bin/node")
         else:
-            with pytest.raises(RuntimeError, match="Gemini CLI >= 0.25.0"):
+            with pytest.raises(RuntimeError, match="Gemini CLI >= 0.25.0") as error:
                 await setup()
+            assert f"(found {version or 'unknown'})" in str(error.value)
     probe = sandbox.exec.await_args_list[1]
     assert probe.kwargs["cmd"] == [SANDBOX_GEMINI, "--version"]
     assert probe.kwargs["user"] == "agent"
