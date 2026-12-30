@@ -100,7 +100,9 @@ class AntigravitySandbox:
         assert options.user == self.private_user
         payload = cast(RunnerPayload, json.loads(self.files[cmd[-1]]))
         for path in (cmd[1], cmd[-1]):
-            assert not PurePosixPath(path).is_relative_to(payload["app_data_dir"])
+            assert (
+                PurePosixPath(path).parent == PurePosixPath(payload["save_dir"]).parent
+            )
         session_id = payload["conversation_id"] or uuid4().hex
         self.launches.append((payload, session_id))
         self.files[f"{payload['save_dir']}/{session_id}.db"] = "SDK session"
@@ -193,6 +195,26 @@ async def test_antigravity_keeps_each_samples_conversation(
     [(_, a), (_, b), (next_a, _), (next_b, _)] = antigravity_sandbox.launches
     assert a != b
     assert (next_a["conversation_id"], next_b["conversation_id"]) == (a, b)
+    init_subtask_store(deepcopy(samples[0]))
+    await agent(_followup_turn("Continue in fork"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == a
+
+
+async def test_failed_launch_keeps_the_owned_conversation(
+    antigravity_sandbox: AntigravitySandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = antigravity(cwd="/workspace")
+    await agent(_first_turn("Task"))
+    [(_, owned)] = antigravity_sandbox.launches
+    failed = ExecResult(False, 1, "", "harness crashed")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            antigravity_sandbox, "exec_remote", AsyncMock(return_value=failed)
+        )
+        with pytest.raises(RuntimeError, match="exited 1: harness crashed"):
+            await agent(_first_turn("Independent task"))
+    await agent(_followup_turn("Next"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == owned
 
 
 async def test_antigravity_applies_explicit_resume_in_each_store(
@@ -205,8 +227,6 @@ async def test_antigravity_applies_explicit_resume_in_each_store(
     assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
     parent = store()
     init_subtask_store(deepcopy(parent))
-    await agent(_followup_turn("Continue in fork"))
-    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == sid
     await agent(_first_turn("Start fresh in fork"))
     assert antigravity_sandbox.launches[-1][0]["conversation_id"] is None
     init_subtask_store(parent)
@@ -221,10 +241,13 @@ async def test_antigravity_conversation_paths(
     antigravity_sandbox: AntigravitySandbox,
 ) -> None:
     await antigravity(cwd="/workspace")(_first_turn("Task"))
-    [(payload, sid)] = antigravity_sandbox.launches
+    [(payload, _)] = antigravity_sandbox.launches
     save_dir = PurePosixPath(payload["save_dir"])
     assert save_dir.match("/home/model/.antigravity-state/session/*/session")
-    assert f"{save_dir}/{sid}.db" in antigravity_sandbox.files
+    assert (
+        antigravity_sandbox.files[f"{save_dir.parent}/system-instructions.txt"]
+        == "Caller rules"
+    )
     data_dir = PurePosixPath("/home/model/.antigravity") / save_dir.parent.name
     assert PurePosixPath(payload["app_data_dir"]) == data_dir
     assert not any(
