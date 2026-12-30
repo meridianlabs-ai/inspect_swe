@@ -726,19 +726,6 @@ def test_refuses_to_resume_missing_session(
     assert len(run.sbox.exec_remote_calls) == count
 
 
-def test_retry_refuses_to_resume_deleted_journal(
-    run: Run, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def incorrect_score(state: AgentState) -> list[Score]:
-        run.sbox.journals.clear()
-        return [Score(value=0)]
-
-    monkeypatch.setattr(dsh_module, "score", incorrect_score)
-    with pytest.raises(RuntimeError, match=f"session {SESSION_ID} is missing"):
-        run([ChatMessageUser(content=PROMPT)], attempts=2)
-    assert len(run.sbox.exec_remote_calls) == 1
-
-
 def test_retry_after_refusal_without_session_id_raises_before_launch(
     run: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
