@@ -1148,6 +1148,8 @@ async def test_gemini_keeps_supplied_skills_out_of_the_profile(
     [(_, launch, _)] = local_gemini.launches
     generated = Path(launch) / ".gemini"
     assert (generated / "hooks").samefile(profile / "hooks")
+    assert not (generated / "extensions").is_symlink()
+    assert not (Path(launch) / ".agents").is_symlink()
     if profile.parent == workspace:
         installed = generated / "skills/example/SKILL.md"
     else:
@@ -1378,6 +1380,7 @@ async def test_gemini_workspace_link_stays_in_the_workspace(
     )
 
     [(cmd, _, _)] = local_gemini.launches
+    cmd[1] = "-xc"
     # The supplied copy exists only in the stub, so look for the link itself.
     probe = 'test ! -L .agents/skills/example && test -z "$(ls -A "$1")" && exit 3'
     try:
@@ -1398,6 +1401,11 @@ async def test_gemini_workspace_link_stays_in_the_workspace(
             protected.chmod(0o755)
     assert result.returncode == 3
     assert list((outside / "skills").iterdir()) == []
+    # A failed creation must not register the caller's paths for cleanup.
+    if case == "read-only parent":
+        assert b"rmdir .agents/skills" not in result.stderr
+    elif case == "read-only":
+        assert b"readlink .agents/skills/example" not in result.stderr
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
@@ -1454,8 +1462,9 @@ async def test_gemini_copies_profile_decisions(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("indexed", [True, False])
 async def test_gemini_private_home_keeps_only_this_projects_memory(
-    local_gemini: GeminiSandbox, tmp_path: Path
+    local_gemini: GeminiSandbox, tmp_path: Path, indexed: bool
 ) -> None:
     home = tmp_path / "selected home"
     profile = home / ".gemini"
@@ -1464,9 +1473,10 @@ async def test_gemini_private_home_keeps_only_this_projects_memory(
     (project / "chats").mkdir()
     (project / ".project_root").write_text(str(tmp_path))
     (project / "memory/MEMORY.md").write_text("Project memory")
-    (profile / "projects.json").write_text(
-        json.dumps({"projects": {str(tmp_path): project.name}})
-    )
+    if indexed:
+        (profile / "projects.json").write_text(
+            json.dumps({"projects": {str(tmp_path): project.name}})
+        )
     other = profile / "tmp/other"
     (other / "memory").mkdir(parents=True)
     (other / ".project_root").write_text("/other")
@@ -1481,9 +1491,12 @@ async def test_gemini_private_home_keeps_only_this_projects_memory(
     staged = target / "tmp" / project.name
     assert (staged / "memory/MEMORY.md").read_text() == "Project memory"
     assert (staged / ".project_root").read_text() == str(tmp_path)
-    assert (target / "projects.json").read_text() == (
-        profile / "projects.json"
-    ).read_text()
+    if indexed:
+        assert (target / "projects.json").read_text() == (
+            profile / "projects.json"
+        ).read_text()
+    else:
+        assert not (target / "projects.json").exists()
     assert not (target / "tmp/other").exists()
     assert not (staged / "chats").exists()
     (staged / "memory/MEMORY.md").write_text("Updated in conversation")
