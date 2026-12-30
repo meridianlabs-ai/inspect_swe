@@ -14,7 +14,7 @@ jobs:
     with:
       # Mentioned in the "awaiting approval" Slack ping, which links to this
       # run, whose publish job waits on the pypi environment.
-      approvers: "jjallaire dragonstyle epatey"
+      approvers: "dragonstyle epatey"
       # Empty on push → default branch. On workflow_dispatch, targets the given
       # maintenance branch to cut a hotfix release from a released tag.
     # Only the secrets the reusable workflow uses, not `secrets: inherit`, so
