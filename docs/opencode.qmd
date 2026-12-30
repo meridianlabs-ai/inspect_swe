@@ -60,6 +60,8 @@ Give OpenCode user text on every turn. It rejects an empty message, including an
 
 Inspect installs `skills=` in a separate directory for each launch. Supply the skills again when attaching from a new agent if you need them there.
 
+For a headless launch with supplied skills, Inspect sets `OPENCODE_CONFIG_DIR` to a private directory. It links the profile's settings and skills there, except when both file and inline settings are supplied as described below. A supplied skill replaces a profile skill of the same name for this launch. A skill in an explicit `skills.paths` directory still takes precedence.
+
 With `HOME`, `XDG_CONFIG_HOME` or `OPENCODE_CONFIG_DIR` pointing to a different profile, `skills=` now applies there too. In a two-turn check on OpenCode 2.7.0, a same-named caller skill used to appear once in the first request and twice in the second. The supplied skill never appeared. Now only the supplied description appears, once in each request. The caller's files stay unchanged.
 
 If you set both `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT`, Inspect uses a private `OPENCODE_CONFIG_DIR` for that launch. Inspect includes the global `opencode/skills/` directory in the search path. The global settings and `AGENTS.md` do not load. To keep them, put the inline settings in your config file and leave `OPENCODE_CONFIG_CONTENT` unset.
