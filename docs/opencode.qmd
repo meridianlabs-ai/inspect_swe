@@ -62,7 +62,9 @@ Inspect installs `skills=` in a separate directory for each launch. Supply the s
 
 For a headless launch with supplied skills, Inspect sets `OPENCODE_CONFIG_DIR` to a private directory. It links the profile's settings and skills there. A supplied skill replaces a profile skill of the same name for this launch. A skill in an explicit `skills.paths` directory still takes precedence.
 
-With `HOME`, `XDG_CONFIG_HOME` or `OPENCODE_CONFIG_DIR` pointing to a different profile, `skills=` now applies there too. In a two-turn check on OpenCode 2.7.0, a same-named caller skill used to appear once in the first request and twice in the second. The supplied skill never appeared. Now only the supplied description appears, once in each request. The caller's files stay unchanged.
+Headless runs also load `skills=` when `HOME`, `XDG_CONFIG_HOME` or `OPENCODE_CONFIG_DIR` selects another profile. The caller's skill files stay unchanged.
+
+Inspect saves bridge files under `$HOME/.config/opencode/`, even with a separate `XDG_CONFIG_HOME`. Each launch can create `inspect-bridge-<id>.json` for the bridge settings and `inspect-bridge-<id>/` for a private profile, with links to the caller's files, `skills/` and, when needed, `opencode.json`. Centaur installs supplied skills in `inspect-bridge-<id>/inspect-skills/`. For a new headless conversation with instructions, Inspect writes `inspect-instructions/<id>.md` and links `inspect-instructions/<session-id>` to it. Inspect leaves these paths in place.
 
 If you set both `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT`, Inspect uses a private `OPENCODE_CONFIG_DIR` for that launch. The bridge uses the private `opencode.json`. OpenCode still reads the profile's `opencode.jsonc`, `AGENTS.md` and skills. To apply the global `opencode.json` too, move the inline settings into your config file and leave `OPENCODE_CONFIG_CONTENT` unset.
 
