@@ -7,6 +7,7 @@ import sys
 import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path, PurePosixPath
@@ -42,6 +43,7 @@ from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
     Store,
+    store,
 )
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import kimi_code
@@ -193,6 +195,53 @@ def _kimi_turn(follow_up: bool = False) -> AgentState:
     return AgentState(messages=messages)
 
 
+async def test_kimi_isolates_one_agent_across_stores(kimi_sandbox: KimiSandbox) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    sessions = []
+    for sample in (Store(), Store()):
+        init_subtask_store(sample)
+        before = set(kimi_sandbox.files)
+        await agent(_kimi_turn())
+        [path] = [
+            p for p in kimi_sandbox.files.keys() - before if p.endswith("/wire.jsonl")
+        ]
+        sessions.append((sample, PurePosixPath(path).parents[2].name))
+
+    assert sessions[0][1] != sessions[1][1]
+    for sample, sid in sessions:
+        init_subtask_store(sample)
+        await agent(_kimi_turn(follow_up=True))
+        assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+
+
+async def test_kimi_applies_explicit_resume_in_each_store(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    home = "/workspace/kimi"
+    await kimi_code(cwd="/workspace", home_dir=home, max_context_size=2000)(
+        _kimi_turn()
+    )
+    [journal] = [p for p in kimi_sandbox.files if p.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
+    agent = kimi_code(
+        cwd="/workspace", home_dir=home, resume_session_id=sid, max_context_size=2000
+    )
+    await agent(_kimi_turn())
+    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    await agent(_kimi_turn())
+    assert "--session" not in kimi_sandbox.launches[-1][0]
+    init_subtask_store(parent)
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+    init_subtask_store(Store())
+    await agent(_kimi_turn())
+    assert kimi_sandbox.launches[-1][0][-4:-2] == ["--session", sid]
+
+
 async def test_kimi_default_homes_isolate_bridge_config(
     kimi_sandbox: KimiSandbox,
 ) -> None:
@@ -201,6 +250,9 @@ async def test_kimi_default_homes_isolate_bridge_config(
 
     (_, alice), (_, ben) = kimi_sandbox.launches
     assert alice != ben
+    assert all(
+        PurePosixPath(home).match("/root/.kimi-code/inspect-*") for home in (alice, ben)
+    )
     assert "http://localhost:3001/v1" in kimi_sandbox.files[f"{alice}/config.toml"]
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
 
