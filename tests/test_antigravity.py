@@ -338,16 +338,16 @@ async def test_antigravity_checks_reported_conversation_id(
     agent = antigravity(cwd="/workspace")
     await agent(_first_turn("First"))
     ((_, owned),) = antigravity_sandbox.launches
-    other = uuid4().hex
-    antigravity_sandbox.override_session_id = other
-    antigravity_sandbox.report_session_id = not omitted
-    error = (
-        f"did not report the resumed conversation {owned}"
-        if omitted
-        else f"expected session {owned}, reported {other}"
-    )
-    with pytest.raises(RuntimeError, match=error):
+    if omitted:
+        antigravity_sandbox.report_session_id = False
         await agent(_followup_turn("Second"))
+    else:
+        other = uuid4().hex
+        antigravity_sandbox.override_session_id = other
+        with pytest.raises(
+            RuntimeError, match=f"expected session {owned}, reported {other}"
+        ):
+            await agent(_followup_turn("Second"))
 
     antigravity_sandbox.override_session_id = None
     antigravity_sandbox.report_session_id = True
@@ -369,18 +369,19 @@ async def test_fresh_input_starts_a_new_conversation(
     assert second["system_instructions"] == "Independent instructions"
 
 
-async def test_fresh_call_without_id_clears_previous_conversation(
+async def test_fresh_call_without_id_preserves_previous_conversation(
     antigravity_sandbox: AntigravitySandbox,
 ) -> None:
     agent = antigravity(cwd="/workspace")
     await agent(_first_turn("First task"))
+    [(_, owned)] = antigravity_sandbox.launches
     antigravity_sandbox.report_session_id = False
-    await agent(_first_turn("Independent task"))
+    with pytest.raises(RuntimeError, match="did not report its conversation ID"):
+        await agent(_first_turn("Independent task"))
     antigravity_sandbox.report_session_id = True
 
-    with pytest.raises(RuntimeError, match="no owned session ID"):
-        await agent(_followup_turn("Follow-up to the independent task"))
-    assert len(antigravity_sandbox.launches) == 2
+    await agent(_followup_turn("Follow-up to the first task"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == owned
 
 
 async def test_unreported_fresh_run_does_not_reattach(
@@ -390,13 +391,14 @@ async def test_unreported_fresh_run_does_not_reattach(
     [(_, session_id)] = antigravity_sandbox.launches
     attached = antigravity(cwd="/workspace", resume_session_id=session_id)
     await attached(_first_turn("Attached task"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] == session_id
     antigravity_sandbox.report_session_id = False
-    await attached(_first_turn("Independent task"))
+    with pytest.raises(RuntimeError, match="did not report its conversation ID"):
+        await attached(_first_turn("Independent task"))
+    assert antigravity_sandbox.launches[-1][0]["conversation_id"] is None
     antigravity_sandbox.report_session_id = True
     antigravity_sandbox.lookup_error = True
 
-    with pytest.raises(RuntimeError, match="no owned session ID"):
-        await attached(_followup_turn("Follow-up to the independent task"))
     await attached(_first_turn("Another independent task"))
     assert antigravity_sandbox.launches[-1][0]["conversation_id"] is None
     assert len(antigravity_sandbox.launches) == 4
