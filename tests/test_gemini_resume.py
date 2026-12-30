@@ -505,6 +505,7 @@ async def test_gemini_starts_fresh_conversations_in_separate_homes(
     assert home != other_home
     for root, rules in [(home, "Caller rules"), (other_home, "Other rules")]:
         assert PurePosixPath(root).parent == PurePosixPath("/home/user/.inspect-gemini")
+        assert f"{root}/.gemini/settings.json" in gemini_sandbox.files
         assert gemini_sandbox.files[f"{root}/.gemini/GEMINI.md"] == rules
 
 
@@ -521,9 +522,8 @@ async def test_gemini_isolates_one_agent_across_stores(
         await agent(first_turn())
     homes = [home for _, home, _ in gemini_sandbox.launches]
     assert len(set(homes)) == len(homes)
-    for sample, (_, home, sid) in zip(
-        samples, gemini_sandbox.launches[-2:], strict=True
-    ):
+    sessions = list(zip(samples, gemini_sandbox.launches[-2:], strict=True))
+    for sample, (_, home, sid) in [*sessions, deepcopy(sessions[0])]:
         init_subtask_store(sample)
         await agent(followup_turn())
         assert gemini_sandbox.launches[-1][1:] == (home, sid)
@@ -539,8 +539,6 @@ async def test_gemini_applies_explicit_resume_in_each_store(
     assert gemini_sandbox.launches[-1][1:] == (home, sid)
     parent = store()
     init_subtask_store(deepcopy(parent))
-    await agent(followup_turn())
-    assert gemini_sandbox.launches[-1][1:] == (home, sid)
     await agent(first_turn())
     assert gemini_sandbox.launches[-1][2] != sid
     init_subtask_store(parent)
