@@ -16,6 +16,7 @@ The agent's sandbox plumbing is faked at the module level so the test drives
 import importlib
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 from contextlib import asynccontextmanager
@@ -828,7 +829,9 @@ def test_continue_prefixed_session_title_does_not_trigger_continuation(
     assert cmd.count("--continue") == 0
 
 
+@pytest.mark.parametrize("profile", [None, "/workspace/operator's settings.jsonc"])
 def test_session_title_applies_in_centaur_mode(
+    profile: str | None,
     monkeypatch: pytest.MonkeyPatch,
     opencode_sandbox: FakeSandbox,
 ) -> None:
@@ -848,18 +851,27 @@ def test_session_title_applies_in_centaur_mode(
         opencode_sandbox,
         [ChatMessageUser(content=PROMPT)],
         centaur=True,
-        env={"OPENCODE_CONFIG": "/workspace/operator.jsonc"},
+        env={"OPENCODE_CONFIG": profile} if profile else None,
         skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
 
     assert not sbox.profile_links
     [call] = install.await_args_list
-    [path] = sbox.written
-    assert call.args[-1] == str(Path(path).with_suffix("") / "inspect-skills")
-    assert json.loads(sbox.written[path])["skills"] == {"paths": [call.args[-1]]}
+    exports = {}
+    for line in captured["bashrc"].splitlines():
+        if line.startswith("export "):
+            key, value = shlex.split(line)[1].split("=", 1)
+            exports[key] = value
+    if profile:
+        assert exports["OPENCODE_CONFIG"] == profile
+        config = json.loads(exports["OPENCODE_CONFIG_CONTENT"])
+    else:
+        [path] = sbox.written
+        assert exports["OPENCODE_CONFIG"] == path
+        assert call.args[-1] == str(Path(path).with_suffix("") / "inspect-skills")
+        config = json.loads(sbox.written[path])
+    assert config["skills"] == {"paths": [call.args[-1]]}
     assert sbox.exec_remote_calls == []
-    assert 'OPENCODE_CONFIG="/workspace/operator.jsonc"' in captured["bashrc"]
-    assert "OPENCODE_CONFIG_CONTENT" not in captured["bashrc"]
     assert "alias opencode=" in captured["bashrc"]
     assert "--title=Inspect eval" in captured["bashrc"]
     assert "--dangerously-skip-permissions" not in captured["bashrc"]

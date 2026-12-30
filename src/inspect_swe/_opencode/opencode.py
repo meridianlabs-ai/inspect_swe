@@ -652,7 +652,7 @@ def opencode(
                 opencode_config["instructions"] = [instruction_file]
             # Let OpenCode merge the caller's file (which can contain JSONC)
             # with the bridge settings and the saved session instructions.
-            if centaur is False and launch_env.get("OPENCODE_CONFIG"):
+            if launch_env.get("OPENCODE_CONFIG"):
                 # Prefer the inline overlay so the bridge doesn't displace
                 # the caller's global settings and instructions.
                 if not launch_env.get("OPENCODE_CONFIG_CONTENT"):
@@ -672,8 +672,7 @@ def opencode(
             else:
                 path = f"{launch_config}.json"
                 await sbox.write_file(path, json.dumps(opencode_config), user=user)
-                if not launch_env.get("OPENCODE_CONFIG"):
-                    launch_env["OPENCODE_CONFIG"] = path
+                launch_env["OPENCODE_CONFIG"] = path
 
             if private_profile:
                 config_home = (
@@ -1094,7 +1093,7 @@ async def _run_opencode_centaur(
     # build .bashrc content - only export vars needed for the opencode alias,
     # not HOME which would break human_cli (PATH is needed for node)
     centaur_env = {k: v for k, v in agent_env.items() if k != "HOME"}
-    agent_env_vars = [f'export {k}="{v}"' for k, v in centaur_env.items()]
+    agent_env_vars = [f"export {k}={shlex.quote(v)}" for k, v in centaur_env.items()]
     alias_cmd = shlex.join(opencode_cmd)
     alias_cmd = "alias opencode='" + alias_cmd.replace("'", "'\\''") + "'"
     bashrc = "\n".join(agent_env_vars + ["", alias_cmd])
