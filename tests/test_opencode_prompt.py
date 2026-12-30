@@ -55,6 +55,7 @@ class FakeSandbox:
         self.help_success = True
         self.link_success = True
         self.help_options: list[dict[str, Any]] = []
+        self.profile_links: list[list[str]] = []
         self.omit_session = False
         self.reported_session: str | None = None
 
@@ -62,6 +63,9 @@ class FakeSandbox:
         assert kwargs.get("user") == self.user
         if cmd[:2] == ["bash", "-c"] and "HOME" in cmd[2]:
             return ExecResult(True, 0, "/root\n", "")
+        if cmd[:2] == ["bash", "-ec"]:
+            self.profile_links.append(cmd)
+            return ExecResult(self.link_success, 0 if self.link_success else 1, "", "")
         if cmd[1:] == ["run", "--help"]:
             self.help_options.append(kwargs)
             return ExecResult(
@@ -299,9 +303,90 @@ def test_relative_profile_is_resolved_before_launch(
     assert env["XDG_DATA_HOME"] == "/root/data"
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
     [call] = install.await_args_list
-    skills_dir = str(Path(sbox.config_path(0)).with_suffix("") / "inspect-skills")
-    assert call.args[-1] == skills_dir
-    assert sbox.config(0)["skills"] == {"paths": [skills_dir]}
+    directory = str(Path(sbox.config_path(0)).with_suffix(""))
+    assert env["OPENCODE_CONFIG_DIR"] == directory
+    assert call.args[-1] == f"{directory}/skills"
+    assert sbox.profile_links[0][-2:] == ["/root/profile/.config/opencode", directory]
+    assert "skills" not in sbox.config(0)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "profile"),
+    [
+        ({"XDG_CONFIG_HOME": "other"}, "/root/other/opencode"),
+        ({"OPENCODE_CONFIG_DIR": "/my profile"}, "/my profile"),
+        ({"OPENCODE_CONFIG": "/config.jsonc"}, "/root/.config/opencode"),
+    ],
+)
+def test_opencode_keeps_supplied_skills_below_custom_paths(
+    opencode_sandbox: FakeSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, str],
+    profile: str,
+    tmp_path: Path,
+) -> None:
+    sbox = opencode_sandbox
+    sbox.user = "worker"
+    sbox.written["/config.jsonc"] = "{}"
+    install = AsyncMock()
+    monkeypatch.setattr(opencode_module, "install_skills", install)
+    original = overrides.copy()
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    run_opencode(
+        sbox,
+        [ChatMessageUser(content=PROMPT)],
+        env=overrides,
+        user="worker",
+        skills=[skill],
+    )
+    assert overrides == original
+    env = sbox.exec_remote_calls[0]["options"].env
+    directory = env["OPENCODE_CONFIG_DIR"]
+    [call] = install.await_args_list
+    assert call.args[1:] == (sbox, "worker", f"{directory}/skills")
+    [command] = sbox.profile_links
+    assert command[-2:] == [profile, directory]
+    config = (
+        json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        if "OPENCODE_CONFIG" in overrides
+        else sbox.config(0)
+    )
+    assert "skills" not in config
+
+    caller = tmp_path / "caller profile"
+    launch = caller / "inspect-bridge-1"
+    (launch / "skills/example").mkdir(parents=True)
+    (caller / "skills/example").mkdir(parents=True)
+    (caller / "skills/other").mkdir()
+    (caller / "opencode.jsonc").write_text(
+        '// caller\n{"skills":{"paths":["/custom"]}}'
+    )
+    (caller / ".settings").write_text("local")
+    subprocess.run([*command[:-2], str(caller), str(launch)], check=True)
+    assert not (launch / "skills/example").is_symlink()
+    assert (launch / "skills/other").resolve() == caller / "skills/other"
+    assert (launch / "opencode.jsonc").resolve() == caller / "opencode.jsonc"
+    assert (launch / ".settings").resolve() == caller / ".settings"
+    assert not (launch / launch.name).exists()
+    assert not (caller / "skills/example").is_symlink()
+    subprocess.run([*command[:-2], str(tmp_path / "absent"), str(launch)], check=True)
+    assert not (launch / "*").is_symlink()
+
+
+def test_opencode_refuses_a_partial_skill_profile(
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opencode_sandbox.link_success = False
+    monkeypatch.setattr(opencode_module, "install_skills", AsyncMock())
+    with pytest.raises(RuntimeError, match="Cannot link OpenCode profile"):
+        run_opencode(
+            opencode_sandbox,
+            [ChatMessageUser(content=PROMPT)],
+            skills=[
+                Skill(name="example", description="Example", instructions="Use tabs.")
+            ],
+        )
+    assert not opencode_sandbox.exec_remote_calls
 
 
 def test_opencode_isolates_one_agent_across_stores(

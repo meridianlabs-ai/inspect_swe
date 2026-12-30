@@ -619,12 +619,32 @@ def opencode(
 
             launch_id = uuid4().hex
             launch_config = f"{opencode_config_dir}/inspect-bridge-{launch_id}"
-            if resolved_skills is not None:
-                # A directory named skills is scanned before explicit paths
-                # and then deduplicated when launch_config is the config dir.
-                skills_dir = f"{launch_config}/inspect-skills"
-                await install_skills(resolved_skills, sbox, user, skills_dir)
-                opencode_config["skills"] = {"paths": [skills_dir]}
+            launch_env = dict(env or {})
+            config_home = launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
+            if resolved_skills:
+                if centaur is False and not (
+                    launch_env.get("OPENCODE_CONFIG")
+                    and launch_env.get("OPENCODE_CONFIG_CONTENT")
+                ):
+                    # Explicit skills.paths override the global skill directory.
+                    # Keep supplied skills at their original priority, while
+                    # letting OpenCode load the profile's own JSONC and paths.
+                    profile = launch_env.get("OPENCODE_CONFIG_DIR") or join_path(
+                        config_home, "opencode"
+                    )
+                    await install_skills(
+                        resolved_skills, sbox, user, f"{launch_config}/skills"
+                    )
+                    await _link_profile(
+                        sbox, join_path(agent_cwd, profile), launch_config, user
+                    )
+                    launch_env["OPENCODE_CONFIG_DIR"] = launch_config
+                else:
+                    # The bridge occupies the global config when the caller
+                    # supplies both file and inline settings.
+                    skills_dir = f"{launch_config}/inspect-skills"
+                    await install_skills(resolved_skills, sbox, user, skills_dir)
+                    opencode_config["skills"] = {"paths": [skills_dir]}
             instruction_file: str | None = None
             if session_id is not None:
                 instruction_file = await _session_instructions(
@@ -647,18 +667,14 @@ def opencode(
                 opencode_config["instructions"] = [instruction_file]
             # Let OpenCode merge the caller's file (which can contain JSONC)
             # with the bridge settings and the saved session instructions.
-            launch_env = dict(env or {})
             if centaur is False and launch_env.get("OPENCODE_CONFIG"):
-                # OPENCODE_CONFIG_DIR replaces the global directory, hiding its
-                # settings, AGENTS.md and skills. Prefer the inline overlay.
+                # Prefer the inline overlay so the bridge doesn't displace
+                # the caller's global settings and instructions.
                 if not launch_env.get("OPENCODE_CONFIG_CONTENT"):
                     launch_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config)
                 elif not launch_env.get("OPENCODE_CONFIG_DIR"):
                     # Keep the caller's skills visible when the bridge has to
                     # replace OpenCode's global configuration directory.
-                    config_home = (
-                        launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
-                    )
                     skills = opencode_config.setdefault("skills", {"paths": []})
                     # OpenCode prefers the last path for a given skill name.
                     skills["paths"].insert(0, join_path(config_home, "opencode/skills"))
@@ -947,6 +963,28 @@ _CHECK_SESSION = dedent("""\
         if conn.execute(query, (sys.argv[1],)).fetchone() is None:
             sys.exit(3)
     """)
+
+
+async def _link_profile(
+    sbox: SandboxEnvironment, profile: str, directory: str, user: str | None
+) -> None:
+    script = dedent("""\
+        shopt -s nullglob dotglob
+        for file in "$1"/*; do
+            case ${file##*/} in skills|inspect-bridge-*) continue ;; esac
+            ln -s -- "$file" "$2/"
+        done
+        for skill in "$1"/skills/*; do
+            if [[ ! -e "$2/skills/${skill##*/}" ]]; then
+                ln -s -- "$skill" "$2/skills/"
+            fi
+        done
+        """)
+    result = await sbox.exec(
+        ["bash", "-ec", script, "link-profile", profile, directory], user=user
+    )
+    if not result.success:
+        raise RuntimeError(f"Cannot link OpenCode profile {profile}: {result.stderr}")
 
 
 async def _require_session(
