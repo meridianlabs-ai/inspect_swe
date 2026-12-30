@@ -673,7 +673,8 @@ async def test_resume_uses_the_session_selected_before_setup(
         await agent(
             AgentState(messages=[ChatMessageSystem(content="Other rules"), first])
         )
-        return await setup(*args)
+        result: tuple[str, list[str]] = await setup(*args)
+        return result
 
     monkeypatch.setattr(opencode_module, "ensure_opencode_setup", interleave)
     await agent(
