@@ -277,7 +277,7 @@ async def test_kimi_default_homes_isolate_bridge_config(
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
     for home, call in zip((alice, ben), install.await_args_list, strict=True):
         assert f"{home}/mcp.json" in kimi_sandbox.files
-        assert call.args[-1] == f"{home}/inspect-skills"
+        assert call.args[-1] == f"{home}/skills"
 
 
 async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
@@ -388,6 +388,10 @@ async def test_kimi_installs_skills_outside_the_selected_profile(
     caller = home / "skills" / "caller" / "SKILL.md"
     caller.parent.mkdir(parents=True)
     caller.write_text("Caller skill")
+    # A profile skill named like a supplied one: main's install replaced it.
+    same = home / "skills" / "example" / "SKILL.md"
+    same.parent.mkdir()
+    same.write_text("Caller example")
 
     def write_file(file: str, contents: str, *, user: str | None = None) -> None:
         path = Path(file)
@@ -400,7 +404,7 @@ async def test_kimi_installs_skills_outside_the_selected_profile(
     ) -> ExecResult[str]:
         assert options.env is not None
         launch_home = options.env["KIMI_CODE_HOME"]
-        write_file(_journal(launch_home, _SAVED_ID), "Native journal")
+        write_file(_journal(launch_home, f"session_{uuid4()}"), "Native journal")
         return ExecResult(True, 0, "Fixture answer", "")
 
     monkeypatch.setattr(_KIMI_CODE_MODULE, "sandbox_env", lambda _: local_sandbox)
@@ -412,19 +416,25 @@ async def test_kimi_installs_skills_outside_the_selected_profile(
     env = {"HOME": str(tmp_path)}
     if selector == "KIMI_CODE_HOME":
         env[selector] = str(home)
-    await kimi_code(
+    agent = kimi_code(
         cwd=str(tmp_path),
         env=env,
         max_context_size=2000,
         skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
-    )(_kimi_turn())
+    )
+    # The second launch relinks the profile over the first launch's install.
+    for _ in range(2):
+        await agent(_kimi_turn())
 
     launch_dir = next(home.glob("inspect*"))
-    assert (launch_dir / "skills").resolve() == home / "skills"
-    assert list((home / "skills").iterdir()) == [caller.parent]
+    skills = launch_dir / "skills"
+    assert (skills / "caller").resolve() == caller.parent
+    assert not (skills / "example").is_symlink()
+    assert "Use tabs." in (skills / "example" / "SKILL.md").read_text()
+    assert sorted((home / "skills").iterdir()) == [caller.parent, same.parent]
+    assert [path.name for path in same.parent.iterdir()] == ["SKILL.md"]
     assert caller.read_text() == "Caller skill"
-    skills = launch_dir / "inspect-skills"
-    assert (skills / "example" / "SKILL.md").is_file()
+    assert same.read_text() == "Caller example"
     config = tomllib.loads((launch_dir / "config.toml").read_text())
     assert config["extra_skill_dirs"] == [str(skills)]
 
@@ -448,9 +458,11 @@ async def test_kimi_links_the_selected_profile(
     sandbox = local_sandbox
     home = str(tmp_path)
     launch = tmp_path / "inspect"
-    directories = ("hooks", "agents", "skills", "workspace-trust")
+    directories = ("hooks", "agents", "workspace-trust")
     for directory in directories:
         (tmp_path / directory).mkdir()
+    for skill in ("caller", "example"):
+        (tmp_path / "skills" / skill).mkdir(parents=True)
     (tmp_path / "AGENTS.md").write_text("Profile rules")
     (tmp_path / "SYSTEM.md").write_text("Profile system prompt")
     await _KIMI_CODE_MODULE._link_profile(
@@ -459,14 +471,36 @@ async def test_kimi_links_the_selected_profile(
     assert not (launch / "sessions").is_symlink()
     for entry in (*directories, "AGENTS.md", "SYSTEM.md"):
         assert (launch / entry).resolve() == tmp_path / entry
+    assert not (launch / "skills").is_symlink()
+    for skill in ("caller", "example"):
+        assert (launch / "skills" / skill).resolve() == tmp_path / "skills" / skill
+
+    # A supplied skill replaces the link to a profile skill of the same name.
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox,
+        home,
+        str(launch),
+        None,
+        link_sessions=False,
+        supplied_skills=["example"],
+    )
+    assert sorted(path.name for path in (launch / "skills").iterdir()) == ["caller"]
+    assert (tmp_path / "skills" / "example").is_dir()
+    # A later agent sharing the home without that skill sees the profile's again.
+    (launch / "skills" / "example").mkdir()
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox, home, str(launch), None, link_sessions=False
+    )
+    example = launch / "skills" / "example"
+    assert example.resolve() == tmp_path / "skills" / "example"
 
     (launch / "sessions").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="Cannot link Kimi sessions"):
         await _KIMI_CODE_MODULE._link_profile(
             sandbox, home, str(launch), None, link_sessions=True
         )
-    (launch / "skills").unlink()
-    (launch / "skills").mkdir()
+    (launch / "hooks").unlink()
+    (launch / "hooks").mkdir()
     with pytest.raises(RuntimeError, match="Cannot link Kimi profile"):
         await _KIMI_CODE_MODULE._link_profile(
             sandbox, home, str(launch), None, link_sessions=False

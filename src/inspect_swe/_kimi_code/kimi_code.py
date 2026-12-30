@@ -359,10 +359,10 @@ def kimi_code(
             elif (env or {}).get("HOME"):
                 profile_home = join_path(sandbox_home, ".kimi-code")
 
-            # Kimi discovers extra_skill_dirs separately from the profile's skills.
-            skills_dir = join_path(launch_home, "inspect-skills")
-            if resolved_skills is not None:
-                await install_skills(resolved_skills, sbox, user, skills_dir)
+            # Kimi ranks the launch home's skills/ above $HOME/.agents/skills and
+            # extra_skill_dirs, so a supplied skill still replaces a profile
+            # skill of the same name, as it did when main wrote into the profile.
+            skills_dir = join_path(launch_home, "skills")
 
             config = {}
             mcp = {}
@@ -373,6 +373,7 @@ def kimi_code(
                     launch_home,
                     user,
                     link_sessions=launch_home != kimi_home,
+                    supplied_skills=[skill.name for skill in resolved_skills or []],
                 )
                 try:
                     config = tomllib.loads(
@@ -392,6 +393,8 @@ def kimi_code(
                     # Kimi ignores malformed MCP files. Stripping comments here
                     # could activate servers the CLI itself would never start.
                     pass
+            if resolved_skills is not None:
+                await install_skills(resolved_skills, sbox, user, skills_dir)
             await sbox.write_file(
                 f"{launch_home}/config.toml",
                 _config_toml(
@@ -684,6 +687,7 @@ async def _link_profile(
     user: str | None,
     *,
     link_sessions: bool,
+    supplied_skills: Sequence[str] = (),
 ) -> None:
     await sandbox.exec(["mkdir", "-p", launch], user=user)
     if link_sessions:
@@ -700,15 +704,34 @@ async def _link_profile(
             "sh",
             "-ec",
             """
-        for name in skills hooks agents AGENTS.md SYSTEM.md workspace-trust; do
-            if [ -e "$1/$name" ]; then
-                ln -sfnT "$1/$name" "$2/$name"
+        home=$1 launch=$2
+        shift 2
+        for name in hooks agents AGENTS.md SYSTEM.md workspace-trust; do
+            if [ -e "$home/$name" ]; then
+                ln -sfnT "$home/$name" "$launch/$name"
             fi
         done
+        # Rebuild the launch home's skills/ from links to each profile skill,
+        # leaving out the supplied names, so the install that follows writes
+        # beside the profile's skills and never through a link into them.
+        rm -rf "$launch/skills"
+        if [ -d "$home/skills" ]; then
+            mkdir -p "$launch/skills"
+            for entry in "$home"/skills/*; do
+                name=${entry##*/}
+                for supplied in "$@"; do
+                    [ "$name" != "$supplied" ] || continue 2
+                done
+                if [ -e "$entry" ]; then
+                    ln -sfnT "$entry" "$launch/skills/$name"
+                fi
+            done
+        fi
         """,
             "sh",
             home,
             launch,
+            *supplied_skills,
         ],
         user=user,
     )
