@@ -1593,16 +1593,6 @@ async def test_gemini_reports_session_inspection_errors(
     assert not gemini_sandbox.launches
 
 
-async def test_gemini_lookup_requires_a_native_id(
-    gemini_sandbox: GeminiSandbox,
-) -> None:
-    with pytest.raises(RuntimeError, match="no owned session ID"):
-        await adapter._require_session(
-            gemini_sandbox.sandbox, "/bin/node", CALLER_HOME, None, WORKSPACE, "agent"
-        )
-    gemini_sandbox.sandbox.exec.assert_not_awaited()
-
-
 def test_gemini_rejects_invalid_or_interactive_attachment() -> None:
     with pytest.raises(ValueError, match="valid native session ID"):
         gemini_cli(resume_session_id="invalid")

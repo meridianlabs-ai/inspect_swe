@@ -803,14 +803,12 @@ async def _require_session(
     sandbox: SandboxEnvironment,
     node: str,
     home: str,
-    session_id: str | None,
+    session_id: str,
     cwd: str,
     user: str | None,
     *,
     discover: bool = False,
 ) -> str:
-    if not session_id:
-        raise missing_session_error("Gemini")
     # Only the first eight UUID characters appear in the filename. Inspect the
     # journal metadata because Gemini's session listing can dispatch a model call.
     find_session = """
