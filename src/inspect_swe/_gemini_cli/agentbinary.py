@@ -1,9 +1,10 @@
 from typing import Literal
 
 import anyio
-from inspect_ai.util import SandboxEnvironment, concurrency
+from inspect_ai.util import SandboxEnvironment, concurrency, store
 
 from .._util.node import (
+    _parse_npm_version,
     create_npm_bundle,
     ensure_node_available,
     install_npm_bundle,
@@ -34,6 +35,7 @@ async def ensure_gemini_cli_setup(
     user: str | None,
     *,
     runtime: tuple[SandboxPlatform, str] | None = None,
+    require_cli_home: bool = False,
 ) -> tuple[str, str]:
     """Install node and gemini-cli in the sandbox.
 
@@ -52,14 +54,45 @@ async def ensure_gemini_cli_setup(
     platform, node_binary = runtime or await ensure_gemini_runtime(sandbox, user)
 
     if sandbox_gemini is not None:
+        if require_cli_home:
+            key = f"gemini_cli_home_supported_{sandbox_gemini}"
+            if not store().get(key):
+                installed = await _installed_version(
+                    sandbox, node_binary, sandbox_gemini, user
+                )
+                _check_cli_home_version(installed)
+                store().set(key, True)
         trace(f"Using gemini cli installed in sandbox: {sandbox_gemini}")
         return sandbox_gemini, node_binary
 
     gemini_version = await resolve_gemini_version(version)
+    if require_cli_home:
+        _check_cli_home_version(gemini_version)
     gemini_binary = await ensure_gemini_cli_installed(
         sandbox, node_binary, gemini_version, platform, user
     )
     return gemini_binary, node_binary
+
+
+def _check_cli_home_version(version: str) -> None:
+    installed = _parse_npm_version(version.removeprefix("v"))
+    if installed is None or installed < (0, 25, 0):
+        raise RuntimeError(
+            f"GEMINI_CLI_HOME requires Gemini CLI >= 0.25.0 (found {version or 'unknown'}). "
+            "Pass version='latest' to gemini_cli()."
+        )
+
+
+async def _installed_version(
+    sandbox: SandboxEnvironment, node: str, binary: str, user: str | None
+) -> str:
+    # Even --version can write a project registry. Old releases ignore GEMINI_CLI_HOME.
+    result = await sandbox.exec(
+        cmd=[node, binary, "--version"],
+        env={"HOME": SANDBOX_INSTALL_DIR, "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR},
+        user=user,
+    )
+    return result.stdout.strip() if result.success else ""
 
 
 async def resolve_gemini_version(
@@ -104,16 +137,11 @@ async def ensure_gemini_cli_installed(
         user=user,
     )
     if result.success:
-        result = await sandbox.exec(
-            cmd=[node_path, gemini_binary, "--version"],
-            # Even --version starts writing a project registry in the CLI home.
-            env={"GEMINI_CLI_HOME": gemini_install_dir},
-            user=user,
+        installed_version = await _installed_version(
+            sandbox, node_path, gemini_binary, user
         )
-        if result.success:
-            installed_version = result.stdout.strip()
-            if installed_version == version:
-                return gemini_binary
+        if installed_version == version:
+            return gemini_binary
 
     async with concurrency("gemini-cli-install", 1, visible=False):
         bundle_data = create_npm_bundle(

@@ -277,7 +277,7 @@ def gemini_cli(
                 await install_skills(resolved_skills, sbox, user, skills_dir)
 
             gemini_binary, node_binary = await ensure_gemini_cli_setup(
-                sbox, version, user, runtime=runtime
+                sbox, version, user, runtime=runtime, require_cli_home=True
             )
             all_mcp_servers = list(mcp_servers or []) + list(bridge.mcp_server_configs)
 
@@ -299,12 +299,17 @@ def gemini_cli(
                     profile,
                     settings_dir,
                     user,
+                    cwd=agent_cwd,
                     link_sessions=launch_home != gemini_home,
                 )
                 settings_path = join_path(profile, "settings.json")
                 original = await _profile_file(sbox, settings_path, user)
                 if original is not None:
                     settings = _parse_settings(original, settings_path)
+                    # Before 0.44, a custom name replaces the default.
+                    names = _context_names(settings)
+                    if names and "GEMINI.md" not in names:
+                        settings["context"]["fileName"] = [*names, "GEMINI.md"]
             await sbox.write_file(
                 join_path(settings_dir, "settings.json"),
                 build_gemini_settings(all_mcp_servers, settings),
@@ -325,11 +330,13 @@ def gemini_cli(
                     memory = await _profile_file(
                         sbox, join_path(profile, "GEMINI.md"), user
                     )
-                    # Gemini adds context.fileName to GEMINI.md. Keep extra
-                    # memory files beside it without overwriting launch settings.
-                    names = settings.get("context", {}).get("fileName", [])
-                    for name in [names] if isinstance(names, str) else names:
-                        name = name.strip()
+                    # Workspace settings can select memory in the user's profile.
+                    names = _context_names(settings)
+                    workspace = join_path(agent_cwd, ".gemini/settings.json")
+                    config = await _profile_file(sbox, workspace, user)
+                    if config is not None:
+                        names.extend(_context_names(_parse_settings(config, workspace)))
+                    for name in dict.fromkeys(names):
                         if (
                             name == "GEMINI.md"
                             or "/" in name
@@ -429,7 +436,7 @@ def gemini_cli(
 
                     # Gemini omits commands and context records when rebuilding
                     # history. Keep those tasks visible to later turns too.
-                    text = agent_prompt.lstrip()
+                    text = re.sub(r"^[\s\ufeff]+", "", agent_prompt)
                     if not text or text.startswith(
                         ("/", "?", "<session_context>", "<hook_context>")
                     ):
@@ -592,6 +599,11 @@ def _parse_settings(text: str, path: str) -> dict[str, Any]:
     return settings
 
 
+def _context_names(settings: dict[str, Any]) -> list[str]:
+    names = settings.get("context", {}).get("fileName", [])
+    return [name.strip() for name in ([names] if isinstance(names, str) else names)]
+
+
 async def _profile_file(
     sandbox: SandboxEnvironment, path: str, user: str | None
 ) -> str | None:
@@ -607,6 +619,7 @@ async def _link_profile(
     settings: str,
     user: str | None,
     *,
+    cwd: str,
     link_sessions: bool,
 ) -> None:
     # The CLI resolves these paths relative to the generated settings. Never
@@ -634,18 +647,36 @@ async def _link_profile(
         if [ -d "$3" ]; then
             ln -sfnT "$3" "$2/../.agents"
         fi
-        # Gemini can update both decisions in interactive mode.
-        for name in mcp-server-enablement.json acknowledgments/agents.json; do
+        # The CLI can update these records. Keep private copies, including
+        # the keys it uses to verify installed extensions.
+        umask 077
+        for name in mcp-server-enablement.json acknowledgments/agents.json \\
+            extension_integrity.json gemini-credentials.json integrity.key; do
             if [ -f "$1/$name" ]; then
                 mkdir -p "$(dirname "$2/$name")"
                 cp "$1/$name" "$2/$name"
             fi
         done
+        # HOME selects a profile, but not its journals. Seed the private
+        # project once so a follow-up keeps any edits to its memory.
+        if [ ! -e "$2/tmp" ]; then
+            for project in "$1"/tmp/*; do
+                [ -d "$project/memory" ] && [ -f "$project/.project_root" ] || continue
+                [ "$(cat "$project/.project_root")" -ef "$4" ] || continue
+                target="$2/tmp/${project##*/}"
+                mkdir -p "$target"
+                cp -R "$project/.project_root" "$project/memory" "$target/"
+                if [ -f "$1/projects.json" ]; then
+                    cp "$1/projects.json" "$2/projects.json"
+                fi
+            done
+        fi
         """,
             "sh",
             profile,
             settings,
             str(PurePosixPath(profile).parent / ".agents"),
+            cwd,
         ],
         user=user,
     )

@@ -244,7 +244,11 @@ async def test_gemini_preserves_existing_profile(
 
 
 @pytest.mark.parametrize(
-    "names", [" AGENTS.md ", ["AGENTS.md", "GEMINI.md", "../other.md", "settings.json"]]
+    "names",
+    [
+        " AGENTS.md ",
+        ["MISSING.md", "GEMINI.md", "AGENTS.md", "../other.md", "settings.json"],
+    ],
 )
 async def test_gemini_stages_selected_context_files_once(
     gemini_sandbox: GeminiSandbox, names: str | list[str]
@@ -270,6 +274,11 @@ async def test_gemini_stages_selected_context_files_once(
     )
     assert gemini_sandbox.writes.count(f"{target}/GEMINI.md") == 1
     assert gemini_sandbox.writes.count(f"{target}/settings.json") == 2
+    assert f"{target}/MISSING.md" not in gemini_sandbox.files
+    settings = json.loads(gemini_sandbox.files[f"{target}/settings.json"])
+    assert settings["context"]["fileName"] == (
+        ["AGENTS.md", "GEMINI.md"] if isinstance(names, str) else names
+    )
     sandbox = gemini_sandbox.sandbox
     sandbox.read_file.assert_any_await(source, user="agent")
     sandbox.write_file.assert_any_await(
@@ -363,6 +372,37 @@ async def test_gemini_rechecks_code_spans_after_quoting(
     assert gemini_sandbox.files[f"{home}/.gemini/GEMINI.md"] == (
         "Caller rules\n\n`` `@a/b`` `@./f.md``"
     )
+
+
+async def test_gemini_cli_home_wins_over_home(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    gemini_sandbox.files[f"{CALLER_HOME}/.gemini/GEMINI.md"] = "From GEMINI_CLI_HOME"
+    gemini_sandbox.files["/other/.gemini/GEMINI.md"] = "From HOME"
+    await gemini_cli(
+        cwd=WORKSPACE, env={"HOME": "/other", "GEMINI_CLI_HOME": CALLER_HOME}
+    )(first_turn())
+    [(_, launch, _)] = gemini_sandbox.launches
+    assert launch == f"{CALLER_HOME}/.gemini/inspect"
+    assert gemini_sandbox.files[f"{launch}/.gemini/GEMINI.md"].startswith(
+        "From GEMINI_CLI_HOME"
+    )
+
+
+async def test_gemini_stages_memory_named_only_by_the_workspace(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    path = f"{WORKSPACE}/.gemini/settings.json"
+    workspace = '{"context":{"fileName":"TEAM.md"}} // user settings'
+    gemini_sandbox.files[path] = workspace
+    gemini_sandbox.files[f"{CALLER_HOME}/.gemini/TEAM.md"] = "Team memory"
+    await gemini_cli(cwd=WORKSPACE, env={"HOME": CALLER_HOME}, user="agent")(
+        first_turn()
+    )
+    [(_, launch, _)] = gemini_sandbox.launches
+    assert gemini_sandbox.files[f"{launch}/.gemini/TEAM.md"] == "Team memory"
+    assert gemini_sandbox.files[path] == workspace
+    gemini_sandbox.sandbox.read_file.assert_any_await(path, user="agent")
 
 
 @pytest.mark.parametrize("memory", ["", "Saved profile instructions"])
@@ -613,6 +653,8 @@ async def test_gemini_retries_the_owned_session(
         ("/src/calc.py is wrong", "User task\n/src/calc.py is wrong"),
         ("?Why", "User task\n?Why"),
         ("  /help", "User task\n  /help"),
+        ("\ufeff/help", "User task\n\ufeff/help"),
+        (" \ufeff ?Why", "User task\n \ufeff ?Why"),
         ("<session_context>foo", "User task\n<session_context>foo"),
         ("<hook_context>bar", "User task\n<hook_context>bar"),
         ("", "User task\n"),
@@ -651,6 +693,30 @@ async def test_gemini_delivers_caller_rules_in_the_home_instruction_file(
     assert gemini_sandbox.writes.count(carrier) == 1
     assert gemini_sandbox.files[carrier] == "Caller rules\n\nAdditional rules"
     assert gemini_sandbox.files[f"{WORKSPACE}/GEMINI.md"] == "Workspace rules"
+
+
+async def test_gemini_attachment_is_owned_once_the_process_starts(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    await gemini_cli(cwd=WORKSPACE)(first_turn())
+    [(_, _, sid)] = gemini_sandbox.launches
+    agent = gemini_cli(cwd=WORKSPACE, resume_session_id=sid)
+    process = MagicMock(spec=ExecRemoteProcess)
+    process.__aiter__.side_effect = lambda: process
+    process.__anext__.side_effect = [TimeoutError("sandbox poll timed out")]
+    remote = gemini_sandbox.sandbox.exec_remote
+    remote.side_effect = None
+    remote.return_value = process
+
+    with pytest.raises(TimeoutError):
+        await agent(first_turn())
+
+    owners = [
+        key
+        for key in store().keys()
+        if key.startswith("gemini_cli_session_id_") and store().get(key) == sid
+    ]
+    assert len(owners) == 2
 
 
 async def test_gemini_poll_timeout_kills_process_and_keeps_reported_id(
@@ -831,6 +897,7 @@ async def test_gemini_attaches_to_an_existing_native_session(
         gemini_sandbox.sandbox, "agent"
     )
     assert adapter.ensure_gemini_cli_setup.await_args.args[2] == "agent"
+    assert adapter.ensure_gemini_cli_setup.await_args.kwargs["require_cli_home"] is True
     assert adapter.ensure_gemini_cli_setup.await_args.kwargs["runtime"] == (
         "linux-x64",
         "/bin/node",
@@ -1023,6 +1090,9 @@ async def test_gemini_copies_profile_decisions(
     decisions = {
         "mcp-server-enablement.json": '{"server": {"enabled": false}}',
         "acknowledgments/agents.json": '{"/project": {"agent": "digest"}}',
+        "extension_integrity.json": '{"store": {}, "signature": "00"}',
+        "gemini-credentials.json": "encrypted",
+        "integrity.key": "key",
     }
     for name, contents in decisions.items():
         original = home / ".gemini" / name
@@ -1033,8 +1103,48 @@ async def test_gemini_copies_profile_decisions(
     for name, contents in decisions.items():
         staged = Path(launch) / ".gemini" / name
         assert staged.read_text() == contents
+        assert staged.stat().st_mode & 0o077 == 0
         staged.write_text("{}")
         assert (home / ".gemini" / name).read_text() == contents
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_gemini_private_home_keeps_only_this_projects_memory(
+    local_gemini: GeminiSandbox, tmp_path: Path
+) -> None:
+    home = tmp_path / "selected home"
+    profile = home / ".gemini"
+    project = profile / "tmp/workspace-2"
+    (project / "memory").mkdir(parents=True)
+    (project / "chats").mkdir()
+    (project / ".project_root").write_text(str(tmp_path))
+    (project / "memory/MEMORY.md").write_text("Project memory")
+    (profile / "projects.json").write_text(
+        json.dumps({"projects": {str(tmp_path): project.name}})
+    )
+    other = profile / "tmp/other"
+    (other / "memory").mkdir(parents=True)
+    (other / ".project_root").write_text("/other")
+    agent = gemini_cli(cwd=str(tmp_path), env={"HOME": str(home)})
+    await agent(first_turn())
+    [(_, launch, sid)] = local_gemini.launches
+    target = Path(launch) / ".gemini"
+    staged = target / "tmp" / project.name
+    assert (staged / "memory/MEMORY.md").read_text() == "Project memory"
+    assert (staged / ".project_root").read_text() == str(tmp_path)
+    assert (target / "projects.json").read_text() == (
+        profile / "projects.json"
+    ).read_text()
+    assert not (target / "tmp/other").exists()
+    assert not (staged / "chats").exists()
+    (staged / "memory/MEMORY.md").write_text("Updated in conversation")
+    assert (project / "memory/MEMORY.md").read_text() == "Project memory"
+    (staged / "chats").mkdir()
+    (staged / "chats" / f"session-test-{sid[:8]}.jsonl").write_text(
+        json.dumps({"sessionId": sid}) + "\n"
+    )
+    await agent(followup_turn())
+    assert (staged / "memory/MEMORY.md").read_text() == "Updated in conversation"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
