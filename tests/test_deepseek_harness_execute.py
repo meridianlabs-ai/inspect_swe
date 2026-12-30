@@ -415,6 +415,24 @@ def test_deepseek_applies_explicit_resume_in_each_store(run: Run) -> None:
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
 
 
+@pytest.mark.parametrize("omit_id", [False, True])
+def test_failed_fresh_launch_preserves_owner(run: Run, omit_id: bool) -> None:
+    agent = run.agent()
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    run.sbox.next_session = OTHER_SESSION_ID
+    run.sbox.omit_session_event = omit_id
+    run.sbox.on_run = lambda _: FakeResult(success=False, stderr="Launch failed")
+    with pytest.raises(RuntimeError, match="Launch failed"):
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content="New task")]))
+    run.sbox.on_run = None
+    run.sbox.omit_session_event = False
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(agent, followup)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+
+
 def test_agents_use_separate_launch_files(run: Run) -> None:
     run([ChatMessageUser(content="Alice's task")])
     run([ChatMessageUser(content="Bob's task")])

@@ -418,8 +418,6 @@ def deepseek_harness(
                         "DeepSeek", session_id, reported_session_id
                     )
                     session_id = session_id or reported_session_id
-                    if session_id is not None:
-                        store().set(session_key, session_id)
 
                     _apply_root_generation(bridge.state, consumer)
 
@@ -432,7 +430,9 @@ def deepseek_harness(
                             f"turn_end: {_turn_end_reason(events)}\n"
                             f"stderr: {result.stderr}"
                         )
-                    if result.success and session_id is None:
+                    if session_id is not None:
+                        store().set(session_key, session_id)
+                    elif result.success:
                         raise RuntimeError(
                             "DeepSeek did not report its native session ID."
                         )
