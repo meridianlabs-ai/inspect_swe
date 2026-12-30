@@ -2,6 +2,7 @@ import importlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,7 @@ import pytest
 from inspect_ai.agent import AgentState
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 from inspect_ai.scorer import Score
-from inspect_ai.util import ExecResult, Store
+from inspect_ai.util import ExecResult, Store, store
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe._mini_swe_agent.resumable_agent import ResumableAgent
 
@@ -99,6 +100,57 @@ async def test_mini_refuses_trajectory_removed_between_attempts(
     with pytest.raises(RuntimeError, match="Cannot resume mini-swe-agent:.*missing"):
         await agent(AgentState(messages=[ChatMessageUser(content="First task")]))
     assert len(mini_sandbox.exec_remote_calls) == 1
+
+
+async def test_mini_isolates_one_agent_across_stores(mini_sandbox: FakeSandbox) -> None:
+    agent = mini_module.mini_swe_agent(model="mockllm/model")
+    samples = [Store(), Store()]
+    paths = []
+    for sample in samples:
+        init_subtask_store(sample)
+        await agent(AgentState(messages=[ChatMessageUser(content="Task")]))
+        paths.append(output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]))
+    assert paths[0] != paths[1]
+    for sample, path in zip(samples, paths, strict=True):
+        init_subtask_store(sample)
+        await agent(
+            AgentState(
+                messages=[
+                    ChatMessageAssistant(content="Done"),
+                    ChatMessageUser(content="Next"),
+                ]
+            )
+        )
+        call = mini_sandbox.exec_remote_calls[-1]
+        assert output_trajectory(call["cmd"]) == path
+        assert call["env"]["MSWEA_RESUME"] == "true"
+
+
+async def test_mini_applies_explicit_resume_in_each_store(
+    mini_sandbox: FakeSandbox,
+) -> None:
+    sid = str(uuid4())
+    path = f"/var/tmp/.mini-swe-trajectory-{sid}.json"
+    mini_sandbox.trajectories.add(path)
+    agent = mini_module.mini_swe_agent(model="mockllm/model", resume_session_id=sid)
+    fresh = AgentState(messages=[ChatMessageUser(content="Task")])
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    await agent(fresh)
+    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    await agent(followup)
+    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
+    await agent(fresh)
+    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) != path
+    init_subtask_store(parent)
+    await agent(followup)
+    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
+    init_subtask_store(Store())
+    await agent(fresh)
+    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
 
 
 async def test_mini_resumes_only_its_own_trajectory(mini_sandbox: FakeSandbox) -> None:
