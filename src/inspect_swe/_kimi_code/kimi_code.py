@@ -349,11 +349,6 @@ def kimi_code(
 
             await sbox.exec(["mkdir", "-p", kimi_home], user=user)
 
-            # install skills (kimi discovers them via extra_skill_dirs)
-            skills_dir = f"{kimi_home}/skills"
-            if resolved_skills is not None:
-                await install_skills(resolved_skills, sbox, user, skills_dir)
-
             # Kimi reads both files from KIMI_CODE_HOME. Keep the same launch
             # path even when the caller's home starts empty.
             launch_home = kimi_home
@@ -363,6 +358,11 @@ def kimi_code(
                 launch_home = join_path(kimi_home, "inspect")
             elif (env or {}).get("HOME"):
                 profile_home = join_path(sandbox_home, ".kimi-code")
+
+            # Kimi discovers extra_skill_dirs separately from the profile's skills.
+            skills_dir = join_path(launch_home, "inspect-skills")
+            if resolved_skills is not None:
+                await install_skills(resolved_skills, sbox, user, skills_dir)
 
             config = {}
             mcp = {}
@@ -700,7 +700,7 @@ async def _link_profile(
             "sh",
             "-ec",
             """
-        for name in skills hooks agents AGENTS.md; do
+        for name in skills hooks agents AGENTS.md SYSTEM.md workspace-trust; do
             if [ -e "$1/$name" ]; then
                 ln -sfnT "$1/$name" "$2/$name"
             fi

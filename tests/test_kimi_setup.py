@@ -277,7 +277,7 @@ async def test_kimi_default_homes_isolate_bridge_config(
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
     for home, call in zip((alice, ben), install.await_args_list, strict=True):
         assert f"{home}/mcp.json" in kimi_sandbox.files
-        assert call.args[-1] == f"{home}/skills"
+        assert call.args[-1] == f"{home}/inspect-skills"
 
 
 async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
@@ -376,6 +376,60 @@ async def test_kimi_checks_the_native_journal(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("selector", ["HOME", "KIMI_CODE_HOME"])
+async def test_kimi_installs_skills_outside_the_selected_profile(
+    tmp_path: Path,
+    kimi_sandbox: KimiSandbox,
+    local_sandbox: SandboxEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+) -> None:
+    home = tmp_path / ".kimi-code"
+    caller = home / "skills" / "caller" / "SKILL.md"
+    caller.parent.mkdir(parents=True)
+    caller.write_text("Caller skill")
+
+    def write_file(file: str, contents: str, *, user: str | None = None) -> None:
+        path = Path(file)
+        assert path.is_relative_to(tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    async def launch(
+        *, options: ExecRemoteAwaitableOptions, **kwargs: Any
+    ) -> ExecResult[str]:
+        assert options.env is not None
+        launch_home = options.env["KIMI_CODE_HOME"]
+        write_file(_journal(launch_home, _SAVED_ID), "Native journal")
+        return ExecResult(True, 0, "Fixture answer", "")
+
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "sandbox_env", lambda _: local_sandbox)
+    monkeypatch.setattr(local_sandbox, "write_file", AsyncMock(side_effect=write_file))
+    monkeypatch.setattr(
+        local_sandbox, "read_file", AsyncMock(side_effect=FileNotFoundError)
+    )
+    monkeypatch.setattr(local_sandbox, "exec_remote", AsyncMock(side_effect=launch))
+    env = {"HOME": str(tmp_path)}
+    if selector == "KIMI_CODE_HOME":
+        env[selector] = str(home)
+    await kimi_code(
+        cwd=str(tmp_path),
+        env=env,
+        max_context_size=2000,
+        skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
+    )(_kimi_turn())
+
+    launch_dir = next(home.glob("inspect*"))
+    assert (launch_dir / "skills").resolve() == home / "skills"
+    assert list((home / "skills").iterdir()) == [caller.parent]
+    assert caller.read_text() == "Caller skill"
+    skills = launch_dir / "inspect-skills"
+    assert (skills / "example" / "SKILL.md").is_file()
+    config = tomllib.loads((launch_dir / "config.toml").read_text())
+    assert config["extra_skill_dirs"] == [str(skills)]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 async def test_kimi_links_sessions_from_an_empty_home(
     tmp_path: Path, local_sandbox: SandboxEnvironment
 ) -> None:
@@ -394,14 +448,16 @@ async def test_kimi_links_the_selected_profile(
     sandbox = local_sandbox
     home = str(tmp_path)
     launch = tmp_path / "inspect"
-    for directory in ("hooks", "agents", "skills"):
+    directories = ("hooks", "agents", "skills", "workspace-trust")
+    for directory in directories:
         (tmp_path / directory).mkdir()
     (tmp_path / "AGENTS.md").write_text("Profile rules")
+    (tmp_path / "SYSTEM.md").write_text("Profile system prompt")
     await _KIMI_CODE_MODULE._link_profile(
         sandbox, home, str(launch), None, link_sessions=False
     )
     assert not (launch / "sessions").is_symlink()
-    for entry in ("hooks", "agents", "skills", "AGENTS.md"):
+    for entry in (*directories, "AGENTS.md", "SYSTEM.md"):
         assert (launch / entry).resolve() == tmp_path / entry
 
     (launch / "sessions").mkdir(parents=True)
