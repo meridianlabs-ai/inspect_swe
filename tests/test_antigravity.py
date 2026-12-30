@@ -511,36 +511,27 @@ async def test_explicit_resume_uses_original_state(
     assert antigravity_sandbox.launches[-1][0]["conversation_id"] == fresh_id
 
 
-@pytest.mark.parametrize("duplicate", [False, True], ids=["missing", "ambiguous"])
-async def test_refuses_invalid_explicit_session_location(
-    antigravity_sandbox: AntigravitySandbox, duplicate: bool
-) -> None:
-    session_id = uuid4().hex
-    if duplicate:
-        for directory in ("first", "second"):
-            db = f"/home/model/.antigravity-state/session/{directory}/session/{session_id}.db"
-            antigravity_sandbox.files[db] = "SDK session"
-    attached = antigravity(cwd="/workspace", resume_session_id=session_id)
-    with pytest.raises(RuntimeError, match="ambiguous" if duplicate else "missing"):
-        await attached(_first_turn("New task"))
-    assert not antigravity_sandbox.launches
-
-
-@pytest.mark.parametrize("explicit", [False, True], ids=["unowned", "missing"])
+@pytest.mark.parametrize("case", ["unowned", "missing", "ambiguous"])
 async def test_refuses_missing_session_before_installing_the_sdk(
     antigravity_sandbox: AntigravitySandbox,
     monkeypatch: pytest.MonkeyPatch,
-    explicit: bool,
+    case: str,
 ) -> None:
     adapter = importlib.import_module("inspect_swe._antigravity.antigravity")
     install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
     monkeypatch.setattr(adapter, "ensure_antigravity_sdk", install)
-    if explicit:
-        agent = antigravity(cwd="/workspace", resume_session_id=uuid4().hex)
-        state, error = _first_turn("New task"), "session .* is missing"
-    else:
+    if case == "unowned":
         agent = antigravity(cwd="/workspace")
         state, error = _followup_turn("Follow-up"), "no owned session ID"
+    else:
+        session_id = uuid4().hex
+        if case == "ambiguous":
+            for directory in ("first", "second"):
+                db = f"/home/model/.antigravity-state/session/{directory}/session/{session_id}.db"
+                antigravity_sandbox.files[db] = "SDK session"
+        agent = antigravity(cwd="/workspace", resume_session_id=session_id)
+        state = _first_turn("New task")
+        error = "ambiguous" if case == "ambiguous" else "session .* is missing"
     with pytest.raises(RuntimeError, match=error):
         await agent(state)
     install.assert_not_awaited()
