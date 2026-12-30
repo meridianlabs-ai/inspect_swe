@@ -548,6 +548,13 @@ async def test_pi_applies_explicit_resume_in_each_store(
     assert await launch() == journal
 
 
+def test_pi_validates_resume_session_id() -> None:
+    with pytest.raises(ValueError, match="valid native session ID"):
+        pi_module.pi(resume_session_id="../other")
+    with pytest.raises(ValueError, match="headless mode"):
+        pi_module.pi(centaur=True, resume_session_id=str(uuid4()))
+
+
 async def test_pi_attaches_by_native_uuid_and_preserves_carriers(
     pi_execution: PiExecution,
 ) -> None:
