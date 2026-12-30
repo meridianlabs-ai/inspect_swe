@@ -111,7 +111,8 @@ async def test_mini_isolates_one_agent_across_stores(mini_sandbox: FakeSandbox) 
         await agent(AgentState(messages=[ChatMessageUser(content="Task")]))
         paths.append(output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]))
     assert paths[0] != paths[1]
-    for sample, path in zip(samples, paths, strict=True):
+    sessions = list(zip(samples, paths, strict=True))
+    for sample, path in [*sessions, deepcopy(sessions[0])]:
         init_subtask_store(sample)
         await agent(
             AgentState(
@@ -141,8 +142,6 @@ async def test_mini_applies_explicit_resume_in_each_store(
     assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
     parent = store()
     init_subtask_store(deepcopy(parent))
-    await agent(followup)
-    assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) == path
     await agent(fresh)
     assert output_trajectory(mini_sandbox.exec_remote_calls[-1]["cmd"]) != path
     init_subtask_store(parent)
