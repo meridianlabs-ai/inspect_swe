@@ -29,6 +29,7 @@ import pytest
 from inspect_ai.agent import AgentAttempts, AgentState
 from inspect_ai.model import ChatMessageAssistant, ChatMessageSystem, ChatMessageUser
 from inspect_ai.scorer import Score
+from inspect_ai.tool import Skill
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.util import ExecResult, Store, store
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
@@ -282,18 +283,22 @@ def test_standalone_probe_runs_once_per_binary(
 
 
 def test_relative_profile_is_resolved_before_launch(
-    opencode_sandbox: FakeSandbox,
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    install = AsyncMock()
+    monkeypatch.setattr(opencode_module, "install_skills", install)
     sbox = opencode_sandbox
     run_opencode(
         sbox,
         [ChatMessageUser(content=PROMPT)],
         env={"HOME": "profile", "XDG_DATA_HOME": "data", "OPENCODE_CONFIG": ""},
+        skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
     env = sbox.exec_remote_calls[0]["options"].env
     assert env["HOME"] == "/root/profile"
     assert env["XDG_DATA_HOME"] == "/root/data"
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
+    assert install.await_args.args[-1] == "/root/profile/.config/opencode/skills"
 
 
 def test_opencode_isolates_one_agent_across_stores(
