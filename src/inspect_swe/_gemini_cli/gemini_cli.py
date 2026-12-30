@@ -532,12 +532,12 @@ def gemini_cli(
                         raise RuntimeError(
                             f"Error executing gemini cli agent {result.returncode}: {cli_error_msg}"
                         )
-                    if reported_session_id is None:
-                        raise RuntimeError(
-                            "Gemini did not report its native session ID."
-                        )
                     check_reported_session_id("Gemini", session_id, reported_session_id)
                     if session_id is None:
+                        if reported_session_id is None:
+                            raise RuntimeError(
+                                "Gemini did not report its native session ID."
+                            )
                         session_id = reported_session_id
                         save_session(session_id)
 

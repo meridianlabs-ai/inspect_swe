@@ -863,6 +863,14 @@ async def test_gemini_requires_matching_init(
     remote = gemini_sandbox.sandbox.exec_remote
     remote.side_effect = None
     remote.return_value = events()
+    if resume and reported is None:
+        [(_, home, owned)] = gemini_sandbox.launches
+        await agent(followup_turn())
+        remote.side_effect = gemini_sandbox.exec_remote
+        await agent(followup_turn())
+        assert gemini_sandbox.launches[-1][1:] == (home, owned)
+        return
+
     error = "expected session" if reported else "did not report its native session ID"
     with pytest.raises(RuntimeError, match=error):
         await agent(followup_turn() if resume else first_turn())
