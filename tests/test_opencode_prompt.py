@@ -204,10 +204,10 @@ def test_checks_limits_before_setup_and_dispatch(
 def test_failed_standalone_probe_is_retried(opencode_sandbox: FakeSandbox) -> None:
     sbox = opencode_sandbox
     sbox.help_success = False
+    sbox.run_help = "  --standalone    Run with a private server"
     messages = [ChatMessageUser(content=PROMPT)]
     run_opencode(sbox, messages)
     sbox.help_success = True
-    sbox.run_help = "  --standalone    Run with a private server"
     run_opencode(sbox, messages)
     assert "--standalone" not in sbox.exec_remote_calls[0]["cmd"]
     assert "--standalone" in sbox.exec_remote_calls[1]["cmd"]
@@ -658,6 +658,35 @@ def test_headless_config_preserves_caller_inline_settings(
         )
 
 
+async def test_resume_uses_the_session_selected_before_setup(
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = opencode_module.opencode()
+    first = ChatMessageUser(content=PROMPT)
+    await agent(AgentState(messages=[first]))
+
+    # Another call can finish during setup and record its own instruction file.
+    setup = opencode_module.ensure_opencode_setup
+
+    async def interleave(*args: Any) -> tuple[str, list[str]]:
+        monkeypatch.setattr(opencode_module, "ensure_opencode_setup", setup)
+        await agent(
+            AgentState(messages=[ChatMessageSystem(content="Other rules"), first])
+        )
+        return await setup(*args)
+
+    monkeypatch.setattr(opencode_module, "ensure_opencode_setup", interleave)
+    await agent(
+        AgentState(messages=[first, ChatMessageAssistant(content="Done"), first])
+    )
+    assert "instructions" in opencode_sandbox.config(1)
+    assert "instructions" not in opencode_sandbox.config(2)
+    assert opencode_sandbox.exec_remote_calls[2]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
+
+
 @pytest.mark.parametrize("removed", ["link", "file", "invalid-target"])
 def test_owned_resume_requires_original_instruction_carrier(
     opencode_sandbox: FakeSandbox, removed: str
@@ -818,6 +847,7 @@ def test_session_title_applies_in_centaur_mode(
         opencode_sandbox,
         [ChatMessageUser(content=PROMPT)],
         centaur=True,
+        env={"OPENCODE_CONFIG": "/workspace/operator.jsonc"},
         skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
 
@@ -827,6 +857,8 @@ def test_session_title_applies_in_centaur_mode(
     assert call.args[-1] == str(Path(path).with_suffix("") / "inspect-skills")
     assert json.loads(sbox.written[path])["skills"] == {"paths": [call.args[-1]]}
     assert sbox.exec_remote_calls == []
+    assert 'OPENCODE_CONFIG="/workspace/operator.jsonc"' in captured["bashrc"]
+    assert "OPENCODE_CONFIG_CONTENT" not in captured["bashrc"]
     assert "alias opencode=" in captured["bashrc"]
     assert "--title=Inspect eval" in captured["bashrc"]
     assert "--dangerously-skip-permissions" not in captured["bashrc"]
