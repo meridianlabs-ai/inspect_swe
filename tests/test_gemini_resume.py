@@ -1109,6 +1109,8 @@ async def test_gemini_copies_profile_decisions(
         original = home / ".gemini" / name
         original.parent.mkdir(parents=True, exist_ok=True)
         original.write_text(contents)
+        # A private source file would hide a copy that preserves group access.
+        original.chmod(0o640)
     await gemini_cli(cwd=str(tmp_path), env={variable: str(home)})(first_turn())
     [(_, launch, _)] = local_gemini.launches
     for name, contents in decisions.items():
