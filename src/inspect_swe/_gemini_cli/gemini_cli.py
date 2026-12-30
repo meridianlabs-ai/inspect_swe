@@ -318,22 +318,16 @@ def gemini_cli(
                 profile and await _profile_file(sbox, instructions, user) is None
             ):
                 messages = (
-                    []
-                    if resuming
-                    else [
-                        _literal_instructions(text)
-                        for text in system_texts(state.messages, system_prompt)
-                    ]
+                    [] if resuming else system_texts(state.messages, system_prompt)
                 )
+                memory = None
                 if profile:
                     memory = await _profile_file(
                         sbox, join_path(profile, "GEMINI.md"), user
                     )
-                    if memory:
-                        messages.insert(0, memory.rstrip("\n"))
                 if messages or profile:
                     await sbox.write_file(
-                        instructions, "\n\n".join(messages), user=user
+                        instructions, _literal_instructions(memory, messages), user=user
                     )
 
             # build base command
@@ -521,15 +515,28 @@ def gemini_cli(
     return agent_with(execute, name=name, description=description)
 
 
-def _literal_instructions(text: str) -> str:
-    # Gemini imports @paths in GEMINI.md. Preserve existing Markdown code spans
-    # and quote only import-like tokens from the task or agent.
-    return re.sub(
-        r"(`+).*?\1|(?<!\S)@[A-Za-z./][^\s`]*",
-        lambda match: f"`{match[0]}`" if match[0].startswith("@") else match[0],
-        text,
-        flags=re.DOTALL,
-    )
+def _literal_instructions(memory: str | None, texts: Sequence[str]) -> str:
+    # Gemini pairs backticks across all of GEMINI.md, including the profile's
+    # memory. Its own imports must still work, even when it leaves a span open.
+    profile = memory.rstrip("\n") if memory else ""
+    content = "\n\n".join([profile, *texts] if profile else texts)
+
+    def quote(match: re.Match[str]) -> str:
+        if match.start() < len(profile) or not match[0].startswith("@"):
+            return match[0]
+        return f"`{match[0]}`"
+
+    # Quoting one token can change which later tokens are inside code spans.
+    while True:
+        quoted = re.sub(
+            r"(`+).*?\1|(?<![^ \t\r\n])@[A-Za-z./][^ \t\r\n`]*",
+            quote,
+            content,
+            flags=re.DOTALL,
+        )
+        if quoted == content:
+            return content
+        content = quoted
 
 
 def _parse_settings(text: str, path: str) -> dict[str, Any]:

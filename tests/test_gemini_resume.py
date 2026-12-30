@@ -275,6 +275,55 @@ async def test_gemini_keeps_instruction_tokens_literal(
     assert gemini_sandbox.writes.count(path) == 1
 
 
+@pytest.mark.parametrize(
+    ("memory", "task", "package", "annotation"),
+    [
+        ("", "Never put the ` character in a file name.", "`@types/node`", "@Override"),
+        (
+            "Read @./rules.md and quote with `",
+            "Build it.",
+            "`@types/node`",
+            "@Override",
+        ),
+        ("", "Shell prompt:\n```\n$ make test", "@types/node", "`@Override`"),
+        ("", "Build it.", "@types/node", "@Override"),
+    ],
+    ids=["atpair", "memorypair", "atfence", "balanced"],
+)
+async def test_gemini_quotes_tokens_across_the_whole_instruction_file(
+    gemini_sandbox: GeminiSandbox,
+    memory: str,
+    task: str,
+    package: str,
+    annotation: str,
+) -> None:
+    profile = f"{CALLER_HOME}/.gemini"
+    if memory:
+        gemini_sandbox.files[f"{profile}/GEMINI.md"] = memory
+    state = first_turn()
+    state.messages[0] = ChatMessageSystem(content=task)
+    await gemini_cli(
+        cwd=WORKSPACE,
+        env={"GEMINI_CLI_HOME": CALLER_HOME},
+        system_prompt="Install with `npm install @types/node`.\n\n```java\n@Override\nvoid start();\n```",
+    )(state)
+    prefix = f"{memory}\n\n" if memory else ""
+    assert gemini_sandbox.files[f"{profile}/inspect/.gemini/GEMINI.md"] == (
+        f"{prefix}{task}\n\nInstall with `npm install {package}`.\n\n"
+        f"```java\n{annotation}\nvoid start();\n```"
+    )
+
+
+async def test_gemini_rechecks_code_spans_after_quoting(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    await gemini_cli(cwd=WORKSPACE, system_prompt="`` @a/b` @./f.md`")(first_turn())
+    [(_, home, _)] = gemini_sandbox.launches
+    assert gemini_sandbox.files[f"{home}/.gemini/GEMINI.md"] == (
+        "Caller rules\n\n`` `@a/b`` `@./f.md``"
+    )
+
+
 @pytest.mark.parametrize("memory", ["", "Saved profile instructions"])
 async def test_gemini_stages_only_profile_memory_for_an_external_journal(
     gemini_sandbox: GeminiSandbox, memory: str
