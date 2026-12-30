@@ -299,7 +299,9 @@ def test_relative_profile_is_resolved_before_launch(
     assert env["XDG_DATA_HOME"] == "/root/data"
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
     [call] = install.await_args_list
-    assert call.args[-1] == "/root/profile/.config/opencode/skills"
+    skills_dir = str(Path(sbox.config_path(0)).with_suffix("") / "skills")
+    assert call.args[-1] == skills_dir
+    assert sbox.config(0)["skills"] == {"paths": [skills_dir]}
 
 
 def test_opencode_isolates_one_agent_across_stores(
@@ -503,13 +505,18 @@ def test_headless_session_keeps_caller_config_and_saved_instructions(
     assert env == {"OPENCODE_CONFIG": custom_config, **overrides}
 
 
+@pytest.mark.parametrize("config_home", [None, "/profile/config"])
 def test_headless_config_preserves_caller_inline_settings(
     opencode_sandbox: FakeSandbox,
+    config_home: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = {
         "OPENCODE_CONFIG": "/workspace/profile.json",
         "OPENCODE_CONFIG_CONTENT": '{"permission":{"bash":"deny"}}',
     }
+    if config_home:
+        env["XDG_CONFIG_HOME"] = config_home
     opencode_sandbox.written[env["OPENCODE_CONFIG"]] = "{}"
     opencode_sandbox.user = "worker"
     sbox = run_opencode(
@@ -518,11 +525,24 @@ def test_headless_config_preserves_caller_inline_settings(
     launch_env = sbox.exec_remote_calls[0]["options"].env
     assert launch_env.items() >= env.items()
     directory = launch_env["OPENCODE_CONFIG_DIR"]
+    install = AsyncMock()
+    monkeypatch.setattr(opencode_module, "install_skills", install)
     run_opencode(
-        sbox, [ChatMessageUser(content="Another task")], env=env, user="worker"
+        sbox,
+        [ChatMessageUser(content="Another task")],
+        env=env,
+        user="worker",
+        skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
-    assert sbox.exec_remote_calls[-1]["options"].env["OPENCODE_CONFIG_DIR"] != directory
+    other = sbox.exec_remote_calls[-1]["options"].env["OPENCODE_CONFIG_DIR"]
+    assert other != directory
+    global_skills = f"{config_home or '/root/.config'}/opencode/skills"
     config = json.loads(sbox.written[f"{directory}/opencode.json"])
+    assert config["skills"]["paths"] == [global_skills]
+    other_config = json.loads(sbox.written[f"{other}/opencode.json"])
+    assert other_config["skills"]["paths"] == [f"{other}/skills", global_skills]
+    [call] = install.await_args_list
+    assert call.args[-1] == f"{other}/skills"
     assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
         "http://localhost:"
     )

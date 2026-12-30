@@ -620,9 +620,9 @@ def opencode(
             launch_id = uuid4().hex
             launch_config = f"{opencode_config_dir}/inspect-bridge-{launch_id}"
             if resolved_skills is not None:
-                await install_skills(
-                    resolved_skills, sbox, user, f"{opencode_config_dir}/skills"
-                )
+                skills_dir = f"{launch_config}/skills"
+                await install_skills(resolved_skills, sbox, user, skills_dir)
+                opencode_config["skills"] = {"paths": [skills_dir]}
             instruction_file: str | None = None
             if session_id is not None:
                 instruction_file = await _session_instructions(
@@ -645,16 +645,24 @@ def opencode(
                 opencode_config["instructions"] = [instruction_file]
             # Let OpenCode merge the caller's file (which can contain JSONC)
             # with the bridge settings and the saved session instructions.
-            config_json = json.dumps(opencode_config)
             launch_env = dict(env or {})
             if centaur is False and launch_env.get("OPENCODE_CONFIG"):
                 # OPENCODE_CONFIG_DIR replaces the global directory, hiding its
                 # settings, AGENTS.md and skills. Prefer the inline overlay.
                 if not launch_env.get("OPENCODE_CONFIG_CONTENT"):
-                    launch_env["OPENCODE_CONFIG_CONTENT"] = config_json
+                    launch_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config)
                 elif not launch_env.get("OPENCODE_CONFIG_DIR"):
+                    # Keep the caller's skills visible when the bridge has to
+                    # replace OpenCode's global configuration directory.
+                    config_home = (
+                        launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
+                    )
+                    skills = opencode_config.setdefault("skills", {"paths": []})
+                    skills["paths"].append(join_path(config_home, "opencode/skills"))
                     await sbox.write_file(
-                        f"{launch_config}/opencode.json", config_json, user=user
+                        f"{launch_config}/opencode.json",
+                        json.dumps(opencode_config),
+                        user=user,
                     )
                     launch_env["OPENCODE_CONFIG_DIR"] = launch_config
                 else:
@@ -664,7 +672,7 @@ def opencode(
                     )
             else:
                 path = f"{launch_config}.json"
-                await sbox.write_file(path, config_json, user=user)
+                await sbox.write_file(path, json.dumps(opencode_config), user=user)
                 if not launch_env.get("OPENCODE_CONFIG"):
                     launch_env["OPENCODE_CONFIG"] = path
 
