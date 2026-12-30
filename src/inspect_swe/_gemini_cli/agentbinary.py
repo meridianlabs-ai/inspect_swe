@@ -1,3 +1,4 @@
+import posixpath
 from typing import Literal
 
 import anyio
@@ -78,7 +79,7 @@ def _check_cli_home_version(version: str) -> None:
     installed = _parse_npm_version(version.removeprefix("v"))
     if installed is None or installed < (0, 25, 0):
         raise RuntimeError(
-            f"GEMINI_CLI_HOME requires Gemini CLI >= 0.25.0 (found {version or 'unknown'}). "
+            f"Gemini CLI >= 0.25.0 is required (found {version or 'unknown'}). "
             "Pass version='latest' to gemini_cli()."
         )
 
@@ -87,9 +88,14 @@ async def _installed_version(
     sandbox: SandboxEnvironment, node: str, binary: str, user: str | None
 ) -> str:
     # Even --version can write a project registry. Old releases ignore GEMINI_CLI_HOME.
+    # Invoke gemini directly because package managers may install a shell wrapper.
     result = await sandbox.exec(
-        cmd=[node, binary, "--version"],
-        env={"HOME": SANDBOX_INSTALL_DIR, "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR},
+        cmd=[binary, "--version"],
+        env={
+            "HOME": SANDBOX_INSTALL_DIR,
+            "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
+            "PATH": f"{posixpath.dirname(node)}:/usr/local/bin:/usr/bin:/bin",
+        },
         user=user,
     )
     return result.stdout.strip() if result.success else ""

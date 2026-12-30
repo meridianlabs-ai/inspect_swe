@@ -22,12 +22,16 @@ async def test_version_probe_keeps_registry_files_out_of_the_user_profile() -> N
         ExecResult(True, 0, "0.74.1\n", ""),
     ]
     binary = await agentbinary.ensure_gemini_cli_installed(
-        sandbox, "/bin/node", "0.74.1", "linux-x64", "agent"
+        sandbox, "/opt/node/bin/node", "0.74.1", "linux-x64", "agent"
     )
     sandbox.exec.assert_awaited_with(
-        cmd=["/bin/node", binary, "--version"],
+        cmd=[binary, "--version"],
         user="agent",
-        env={"HOME": SANDBOX_INSTALL_DIR, "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR},
+        env={
+            "HOME": SANDBOX_INSTALL_DIR,
+            "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
+            "PATH": "/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
+        },
     )
 
 
@@ -76,11 +80,12 @@ async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> 
             with pytest.raises(RuntimeError, match="Gemini CLI >= 0.25.0"):
                 await setup()
     probe = sandbox.exec.await_args_list[1]
-    assert probe.kwargs["cmd"] == ["/bin/node", SANDBOX_GEMINI, "--version"]
+    assert probe.kwargs["cmd"] == [SANDBOX_GEMINI, "--version"]
     assert probe.kwargs["user"] == "agent"
     assert probe.kwargs["env"] == {
         "HOME": SANDBOX_INSTALL_DIR,
         "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
+        "PATH": "/bin:/usr/local/bin:/usr/bin:/bin",
     }
 
 
