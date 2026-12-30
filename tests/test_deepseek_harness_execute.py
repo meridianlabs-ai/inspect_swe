@@ -11,6 +11,7 @@ import shlex
 import subprocess
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -43,7 +44,7 @@ from inspect_ai.tool import (
     ToolDef,
     tool,
 )
-from inspect_ai.util import ExecResult, SandboxEnvironment, Store
+from inspect_ai.util import ExecResult, SandboxEnvironment, Store, store
 from inspect_ai.util._store import init_subtask_store
 from inspect_swe import deepseek_harness
 from inspect_swe._deepseek_harness._events.consumer import DshConsumer
@@ -369,6 +370,49 @@ def test_agents_resume_their_own_sessions(run: Run) -> None:
             ),
         )
         assert run.dsh_argv[-2:] == ["--session-id", session_id]
+
+
+def test_deepseek_isolates_one_agent_across_stores(run: Run) -> None:
+    agent = run.agent()
+    samples = [(Store(), SESSION_ID), (Store(), OTHER_SESSION_ID)]
+    for sample, sid in samples:
+        init_subtask_store(sample)
+        run.sbox.next_session = sid
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    for sample, sid in samples:
+        init_subtask_store(sample)
+        followup = AgentState(
+            messages=[
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Next"),
+            ]
+        )
+        anyio.run(agent, followup)
+        assert run.dsh_argv[-2:] == ["--session-id", sid]
+
+
+def test_deepseek_applies_explicit_resume_in_each_store(run: Run) -> None:
+    fresh = AgentState(messages=[ChatMessageUser(content=PROMPT)])
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(run.agent(), fresh)
+    agent = run.agent(resume_session_id=SESSION_ID)
+    anyio.run(agent, fresh)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    anyio.run(agent, followup)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    run.sbox.next_session = OTHER_SESSION_ID
+    anyio.run(agent, fresh)
+    assert "--session-id" not in run.dsh_argv
+    init_subtask_store(parent)
+    anyio.run(agent, followup)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    init_subtask_store(Store())
+    anyio.run(agent, fresh)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
 
 
 def test_agents_use_separate_launch_files(run: Run) -> None:
