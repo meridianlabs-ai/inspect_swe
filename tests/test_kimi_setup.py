@@ -548,20 +548,16 @@ async def test_kimi_follow_up_selects_the_owned_journal(
 async def test_kimi_uses_effective_home_for_fresh_and_resumed_state(
     kimi_sandbox: KimiSandbox, home: str, expected: str
 ) -> None:
-    if home:
-        kimi_sandbox.files[f"{expected}/.kimi-code/config.toml"] = (
-            '[[permission.rules]]\ndecision = "deny"\npattern = "Shell"'
-        )
+    kimi_sandbox.files[f"{expected}/.kimi-code/config.toml"] = (
+        '[[permission.rules]]\ndecision = "deny"\npattern = "Shell"'
+    )
     agent = kimi_code(cwd="/workspace", env={"HOME": home}, max_context_size=2000)
     await agent(_kimi_turn())
     await agent(_kimi_turn(follow_up=True))
     [(_, fresh), (command, resumed)] = kimi_sandbox.launches
     assert resumed == fresh and fresh.startswith(f"{expected}/.kimi-code/")
-    if home:
-        settings = tomllib.loads(kimi_sandbox.files[f"{fresh}/config.toml"])
-        assert {"decision": "deny", "pattern": "Shell"} in settings["permission"][
-            "rules"
-        ]
+    settings = tomllib.loads(kimi_sandbox.files[f"{fresh}/config.toml"])
+    assert {"decision": "deny", "pattern": "Shell"} in settings["permission"]["rules"]
     assert "--session" in command
     assert [env["HOME"] for env in kimi_sandbox.launch_envs] == [expected, expected]
 
