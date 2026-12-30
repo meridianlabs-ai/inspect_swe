@@ -508,7 +508,8 @@ async def test_pi_isolates_one_agent_across_stores(pi_execution: PiExecution) ->
         cmd, _, _ = pi_execution.sbox.remote[-1]
         journals.append(cmd[cmd.index("--session") + 1])
     assert journals[0] != journals[1]
-    for sample, journal in zip(samples, journals, strict=True):
+    sessions = list(zip(samples, journals, strict=True))
+    for sample, journal in [*sessions, deepcopy(sessions[0])]:
         init_subtask_store(sample)
         followup = pi_state()
         followup.messages.extend(
@@ -540,7 +541,6 @@ async def test_pi_applies_explicit_resume_in_each_store(
     assert await launch() == journal
     parent = store()
     init_subtask_store(deepcopy(parent))
-    assert await launch(follow_up=True) == journal
     assert await launch() != journal
     init_subtask_store(parent)
     assert await launch(follow_up=True) == journal
