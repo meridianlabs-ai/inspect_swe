@@ -5,6 +5,7 @@ import shlex
 import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, create_autospec
@@ -495,6 +496,56 @@ async def test_pi_retries_attachment_after_interrupted_setup(
     assert len(sbox.remote) == 2
     cmd, _, _ = sbox.remote[-1]
     assert cmd[cmd.index("--session") + 1] == journal
+
+
+async def test_pi_isolates_one_agent_across_stores(pi_execution: PiExecution) -> None:
+    agent = pi_module.pi()
+    samples = [Store(), Store()]
+    journals = []
+    for sample in samples:
+        init_subtask_store(sample)
+        await agent(pi_state())
+        cmd, _, _ = pi_execution.sbox.remote[-1]
+        journals.append(cmd[cmd.index("--session") + 1])
+    assert journals[0] != journals[1]
+    for sample, journal in zip(samples, journals, strict=True):
+        init_subtask_store(sample)
+        followup = pi_state()
+        followup.messages.extend(
+            [ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+        )
+        await agent(followup)
+        cmd, _, _ = pi_execution.sbox.remote[-1]
+        assert cmd[cmd.index("--session") + 1] == journal
+
+
+async def test_pi_applies_explicit_resume_in_each_store(
+    pi_execution: PiExecution,
+) -> None:
+    sbox = pi_execution.sbox
+    await pi_module.pi()(pi_state())
+    journal = sbox.journal_path()
+    agent = pi_module.pi(resume_session_id=json.loads(sbox.files[journal])["id"])
+
+    async def launch(follow_up: bool = False) -> str:
+        state = pi_state()
+        if follow_up:
+            state.messages.extend(
+                [ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+            )
+        await agent(state)
+        cmd, _, _ = sbox.remote[-1]
+        return cmd[cmd.index("--session") + 1]
+
+    assert await launch() == journal
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    assert await launch(follow_up=True) == journal
+    assert await launch() != journal
+    init_subtask_store(parent)
+    assert await launch(follow_up=True) == journal
+    init_subtask_store(Store())
+    assert await launch() == journal
 
 
 async def test_pi_attaches_by_native_uuid_and_preserves_carriers(
