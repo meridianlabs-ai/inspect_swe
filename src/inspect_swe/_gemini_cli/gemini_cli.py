@@ -478,8 +478,7 @@ def gemini_cli(
                         )
                     check_agent_launch_limits()
                     proc = await sbox.exec_remote(
-                        cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"]
-                        + agent_cmd,
+                        cmd=_headless_command(agent_cmd, skills_dir, resolved_skills),
                         options=ExecRemoteStreamingOptions(
                             cwd=agent_cwd,
                             env=agent_env,
@@ -564,6 +563,62 @@ def gemini_cli(
         return bridge.state
 
     return agent_with(execute, name=name, description=description)
+
+
+def _headless_command(
+    command: list[str], skills_dir: str | None, skills: Sequence[Skill] | None
+) -> list[str]:
+    if not skills_dir or not skills:
+        return ["bash", "-c", 'exec 0</dev/null; "$@"', "bash", *command]
+
+    # When the profile is also the workspace, Gemini reads workspace .gemini
+    # skills after our private install. Expose only collisions in the last
+    # scope it reads, preserving any existing .agents skill there.
+    script = """
+        exec 0</dev/null
+        set -e
+        root=$1 count=$2
+        shift 2
+        links=() dirs=()
+        cleanup() {
+            for name in "${links[@]}"; do
+                path=.agents/skills/$name
+                if [[ $(readlink "$path") == "$root/$name" ]]; then
+                    unlink "$path"
+                fi
+            done
+            for dir in "${dirs[@]}"; do
+                rmdir "$dir" 2>/dev/null || true
+            done
+        }
+        trap cleanup EXIT
+        for ((i=0; i<count; i++)); do
+            name=$1
+            shift
+            path=.agents/skills/$name
+            [[ -f .gemini/skills/$name/SKILL.md ]] || continue
+            [[ ! -e "$path" && ! -L "$path" ]] || continue
+            for dir in .agents .agents/skills; do
+                if [[ ! -d "$dir" ]]; then
+                    mkdir "$dir"
+                    dirs=("$dir" "${dirs[@]}")
+                fi
+            done
+            ln -sT "$root/$name" "$path"
+            links+=("$name")
+        done
+        "$@"
+    """
+    return [
+        "bash",
+        "-c",
+        script,
+        "bash",
+        skills_dir,
+        str(len(skills)),
+        *(skill.name for skill in skills),
+        *command,
+    ]
 
 
 def _literal_instructions(memory: str | None, texts: Sequence[str]) -> str:

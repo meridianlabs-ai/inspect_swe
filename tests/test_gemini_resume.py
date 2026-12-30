@@ -1111,6 +1111,72 @@ async def test_gemini_keeps_supplied_skills_out_of_the_profile(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize(
+    "alias", ["absent", "empty", "occupied", "dangling", "replaced"]
+)
+async def test_gemini_workspace_skill_collision(
+    local_gemini: GeminiSandbox, tmp_path: Path, exit_code: int, alias: str
+) -> None:
+    workspace = tmp_path / "shared home"
+    caller = workspace / ".gemini/skills/example/SKILL.md"
+    caller.parent.mkdir(parents=True)
+    caller.write_text("Caller")
+    shared = workspace / ".agents/skills/example/SKILL.md"
+    if alias == "occupied":
+        shared.parent.mkdir(parents=True)
+        shared.write_text("Workspace")
+    elif alias in ("empty", "dangling"):
+        shared.parents[1].mkdir(parents=True)
+        if alias == "dangling":
+            shared.parent.symlink_to("missing")
+
+    await gemini_cli(
+        cwd=str(workspace),
+        env={"HOME": str(workspace)},
+        skills=[
+            Skill(name=name, description="Example", instructions="Use tabs.")
+            for name in ("other", "example")
+        ],
+    )(first_turn())
+    [(cmd, _, _)] = local_gemini.launches
+    [supplied] = [
+        Path(f) for f in local_gemini.writes if f.endswith("example/SKILL.md")
+    ]
+    supplied.parent.mkdir(parents=True)
+    supplied.write_text("Supplied")
+    # Run the launch wrapper with a stand-in for the CLI. Gemini loads
+    # workspace .agents skills last, even after workspace .gemini skills.
+    probe = """
+        test ! -L .agents/skills/other || exit 2
+        if [ -f .agents/skills/example/SKILL.md ]; then
+            cat .agents/skills/example/SKILL.md
+        fi
+    """
+    if alias == "replaced":
+        probe += "ln -sfnT replacement .agents/skills/example\n"
+    result = await anyio.run_process(
+        [*cmd[: cmd.index("/bin/gemini")], "bash", "-c", probe + f"exit {exit_code}"],
+        cwd=workspace,
+        check=False,
+    )
+    assert result.returncode == exit_code
+    expected = {"occupied": b"Workspace", "dangling": b""}
+    assert result.stdout == expected.get(alias, b"Supplied")
+    assert caller.read_text() == "Caller"
+    if alias == "occupied":
+        assert shared.read_text() == "Workspace"
+    elif alias == "dangling":
+        assert shared.parent.readlink() == Path("missing")
+    elif alias == "replaced":
+        assert shared.parent.readlink() == Path("replacement")
+    elif alias == "empty":
+        assert list(shared.parents[1].iterdir()) == []
+    else:
+        assert not (workspace / ".agents").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 @pytest.mark.parametrize("variable", ["HOME", "GEMINI_CLI_HOME"])
 async def test_gemini_links_skills_without_existing_settings(
     local_gemini: GeminiSandbox, tmp_path: Path, variable: str
