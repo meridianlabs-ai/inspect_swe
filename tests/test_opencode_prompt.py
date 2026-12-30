@@ -287,7 +287,7 @@ def test_relative_profile_is_resolved_before_launch(
     run_opencode(
         sbox,
         [ChatMessageUser(content=PROMPT)],
-        env={"HOME": "profile", "XDG_DATA_HOME": "data"},
+        env={"HOME": "profile", "XDG_DATA_HOME": "data", "OPENCODE_CONFIG": ""},
     )
     env = sbox.exec_remote_calls[0]["options"].env
     assert env["HOME"] == "/root/profile"
@@ -365,18 +365,23 @@ def test_explicit_session_id_is_eligible_until_launch(
     assert continued["cmd"][-2:] == ["--session", "ses_fake3"]
 
 
-@pytest.mark.parametrize("config_dir", [None, "/workspace/profile"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"OPENCODE_CONFIG_DIR": "/workspace/profile"},
+        {"OPENCODE_CONFIG_CONTENT": ""},
+    ],
+)
 def test_headless_session_keeps_caller_config_and_saved_instructions(
-    opencode_sandbox: FakeSandbox, config_dir: str | None
+    opencode_sandbox: FakeSandbox, overrides: dict[str, str]
 ) -> None:
     sbox = opencode_sandbox
     sbox.user = "worker"
     custom_config = "/workspace/profile.json"
     settings = '{"permission": {"bash": "deny"}}'
     sbox.written[custom_config] = settings
-    env = {"OPENCODE_CONFIG": custom_config}
-    if config_dir:
-        env["OPENCODE_CONFIG_DIR"] = config_dir
+    env = {"OPENCODE_CONFIG": custom_config, **overrides}
     run_opencode(
         sbox,
         [ChatMessageUser(content=PROMPT)],
@@ -395,12 +400,11 @@ def test_headless_session_keeps_caller_config_and_saved_instructions(
     for call in sbox.exec_remote_calls:
         launch_env = call["options"].env
         assert launch_env["OPENCODE_CONFIG"] == custom_config
-        if config_dir:
-            assert launch_env["OPENCODE_CONFIG_DIR"] == config_dir
-            config = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
-        else:
-            directory = launch_env["OPENCODE_CONFIG_DIR"]
-            config = json.loads(sbox.written[f"{directory}/opencode.json"])
+        # A new config directory would hide global instructions and skills.
+        assert launch_env.get("OPENCODE_CONFIG_DIR") == overrides.get(
+            "OPENCODE_CONFIG_DIR"
+        )
+        config = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
         assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
             "http://localhost:"
         )
@@ -409,6 +413,7 @@ def test_headless_session_keeps_caller_config_and_saved_instructions(
         instructions.append(path)
     assert instructions[0] == instructions[1]
     assert sbox.written[custom_config] == settings
+    assert env == {"OPENCODE_CONFIG": custom_config, **overrides}
 
 
 def test_headless_config_preserves_caller_inline_settings(
@@ -422,6 +427,11 @@ def test_headless_config_preserves_caller_inline_settings(
     sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)], env=env)
     launch_env = sbox.exec_remote_calls[0]["options"].env
     assert launch_env.items() >= env.items()
+    directory = launch_env["OPENCODE_CONFIG_DIR"]
+    config = json.loads(sbox.written[f"{directory}/opencode.json"])
+    assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
+        "http://localhost:"
+    )
     with pytest.raises(ValueError, match="OPENCODE_CONFIG_DIR"):
         run_opencode(
             sbox,

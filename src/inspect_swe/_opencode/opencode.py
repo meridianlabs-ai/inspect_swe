@@ -646,14 +646,17 @@ def opencode(
             # Let OpenCode merge the caller's file (which can contain JSONC)
             # with the bridge settings and the saved session instructions.
             config_json = json.dumps(opencode_config)
-            if centaur is False and env and env.get("OPENCODE_CONFIG"):
-                if not env.get("OPENCODE_CONFIG_DIR"):
+            launch_env = dict(env or {})
+            if centaur is False and launch_env.get("OPENCODE_CONFIG"):
+                # OPENCODE_CONFIG_DIR replaces the global directory, hiding its
+                # settings, AGENTS.md and skills. Prefer the inline overlay.
+                if not launch_env.get("OPENCODE_CONFIG_CONTENT"):
+                    launch_env["OPENCODE_CONFIG_CONTENT"] = config_json
+                elif not launch_env.get("OPENCODE_CONFIG_DIR"):
                     await sbox.write_file(
                         f"{launch_config}/opencode.json", config_json, user=user
                     )
-                    config_env = {"OPENCODE_CONFIG_DIR": launch_config}
-                elif not env.get("OPENCODE_CONFIG_CONTENT"):
-                    config_env = {"OPENCODE_CONFIG_CONTENT": config_json}
+                    launch_env["OPENCODE_CONFIG_DIR"] = launch_config
                 else:
                     raise ValueError(
                         "OpenCode needs one of OPENCODE_CONFIG, OPENCODE_CONFIG_DIR "
@@ -662,7 +665,8 @@ def opencode(
             else:
                 path = f"{launch_config}.json"
                 await sbox.write_file(path, config_json, user=user)
-                config_env = {"OPENCODE_CONFIG": path}
+                if not launch_env.get("OPENCODE_CONFIG"):
+                    launch_env["OPENCODE_CONFIG"] = path
 
             # base command
             cmd = [
@@ -704,8 +708,7 @@ def opencode(
                     "OPENAI_API_KEY": "sk-none",
                     "PATH": path,
                 }
-                | config_env
-                | (env or {})
+                | launch_env
                 | storage_env
             )
 
