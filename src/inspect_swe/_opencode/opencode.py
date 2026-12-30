@@ -658,7 +658,8 @@ def opencode(
                         launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
                     )
                     skills = opencode_config.setdefault("skills", {"paths": []})
-                    skills["paths"].append(join_path(config_home, "opencode/skills"))
+                    # OpenCode prefers the last path for a given skill name.
+                    skills["paths"].insert(0, join_path(config_home, "opencode/skills"))
                     await sbox.write_file(
                         f"{launch_config}/opencode.json",
                         json.dumps(opencode_config),

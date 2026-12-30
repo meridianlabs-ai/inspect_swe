@@ -540,7 +540,7 @@ def test_headless_config_preserves_caller_inline_settings(
     config = json.loads(sbox.written[f"{directory}/opencode.json"])
     assert config["skills"]["paths"] == [global_skills]
     other_config = json.loads(sbox.written[f"{other}/opencode.json"])
-    assert other_config["skills"]["paths"] == [f"{other}/skills", global_skills]
+    assert other_config["skills"]["paths"] == [global_skills, f"{other}/skills"]
     [call] = install.await_args_list
     assert call.args[-1] == f"{other}/skills"
     assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
