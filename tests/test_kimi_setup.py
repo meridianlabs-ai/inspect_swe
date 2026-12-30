@@ -447,8 +447,17 @@ async def test_kimi_links_sessions_from_an_empty_home(
     await _KIMI_CODE_MODULE._link_profile(
         local_sandbox, str(tmp_path), str(launch), None, link_sessions=True
     )
+    assert list(launch.iterdir()) == [launch / "sessions"]
+
+    # An empty skills/ must not leave links to profile entries that do not exist.
+    (tmp_path / "skills").mkdir()
+    await _KIMI_CODE_MODULE._link_profile(
+        local_sandbox, str(tmp_path), str(launch), None, link_sessions=True
+    )
     assert (launch / "sessions").is_symlink()
     assert (launch / "sessions").samefile(tmp_path / "sessions")
+    assert sorted(path.name for path in launch.iterdir()) == ["sessions", "skills"]
+    assert list((launch / "skills").iterdir()) == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
