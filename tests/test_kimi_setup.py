@@ -493,16 +493,22 @@ provider = "original"
     assert servers["bridge"]["command"] == "serve"
 
 
-@pytest.mark.parametrize(
-    "delete_journal", [False, True], ids=["missing-id", "missing-journal"]
-)
-async def test_kimi_refuses_a_missing_owned_session(
-    kimi_sandbox: KimiSandbox, delete_journal: bool
+@pytest.mark.parametrize("case", ["unowned", "deleted", "explicit"])
+async def test_kimi_refuses_a_missing_session_before_install(
+    kimi_sandbox: KimiSandbox, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agent = kimi_code(cwd="/workspace", max_context_size=2000)
-    match = "no owned session ID"
-    kimi_sandbox.lookup_error = not delete_journal
-    if delete_journal:
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        resume_session_id=_SAVED_ID if case == "explicit" else None,
+    )
+    match = (
+        "no owned session ID"
+        if case == "unowned"
+        else f"session {_SAVED_ID} is missing"
+    )
+    kimi_sandbox.lookup_error = case == "unowned"
+    if case == "deleted":
         await agent(_kimi_turn())
         (journal,) = [
             file for file in kimi_sandbox.files if file.endswith("/wire.jsonl")
@@ -511,8 +517,11 @@ async def test_kimi_refuses_a_missing_owned_session(
         match = f"session {PurePosixPath(journal).parents[2].name} is missing"
 
     launch_count = len(kimi_sandbox.launches)
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "ensure_agent_binary_installed", install)
     with pytest.raises(RuntimeError, match=match):
-        await agent(_kimi_turn(follow_up=True))
+        await agent(_kimi_turn(follow_up=case != "explicit"))
+    install.assert_not_awaited()
     assert len(kimi_sandbox.launches) == launch_count
 
 
