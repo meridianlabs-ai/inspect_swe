@@ -626,7 +626,7 @@ provider = "original"
     monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
     agent = kimi_code(
         cwd="/workspace",
-        env={"KIMI_CODE_HOME": "existing kimi"},
+        env={"KIMI_CODE_HOME": "existing kimi", "KIMI_MCP_STARTUP_WAIT_MS": "15000"},
         disallowed_tools=["WebFetch"],
         mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
         max_context_size=2000,
@@ -641,6 +641,7 @@ provider = "original"
     assert all(
         kimi_sandbox.files[path] == contents for path, contents in original.items()
     )
+    assert env["KIMI_MCP_STARTUP_WAIT_MS"] == "15000"
     launch = env["KIMI_CODE_HOME"]
     assert kimi_sandbox.session_roots[f"{launch}/sessions"] == f"{home}/sessions"
     assert all(item["KIMI_CODE_HOME"] == launch for item in kimi_sandbox.launch_envs)
