@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
-from unittest.mock import AsyncMock, create_autospec
+from unittest.mock import AsyncMock, Mock, create_autospec
 from uuid import uuid4
 
 import pytest
@@ -176,8 +176,10 @@ def pi_execution(monkeypatch: pytest.MonkeyPatch) -> PiExecution:
 @pytest.mark.anyio
 @pytest.mark.parametrize("optional", [False, True])
 async def test_pi_executes_and_resumes(
-    pi_execution: PiExecution, optional: bool
+    pi_execution: PiExecution, optional: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read_skills = Mock(wraps=pi_module.read_skills)
+    monkeypatch.setattr(pi_module, "read_skills", read_skills)
     sbox, model, bridge_calls, installs, sandbox_names = pi_execution
     kwargs: dict[str, Any] = {}
     if optional:
@@ -217,6 +219,8 @@ async def test_pi_executes_and_resumes(
     )
     assert await agent(state) is state
     directory = str(PurePosixPath(sbox.journal_path()).parent)
+    if not optional:
+        sbox.files[f"{directory}/skills/other/SKILL.md"] = "Unrequested skill"
     state.messages.extend(
         [
             ChatMessageAssistant(content="First answer"),
@@ -291,6 +295,7 @@ async def test_pi_executes_and_resumes(
     )
     assert sum(cmd[-1].startswith("mktemp -d ") for cmd, _ in sbox.commands) == 1
     if optional:
+        read_skills.assert_called_once_with(skills=kwargs["skills"])
         assert sbox.files[f"{directory}/AGENTS.md"] == "Project rules."
         skill = sbox.files[f"{directory}/skills/example/SKILL.md"]
         assert (
@@ -448,6 +453,13 @@ async def test_pi_finds_only_the_requested_native_journal(tmp_path: Path) -> Non
         directory.mkdir()
         header = json.dumps({"type": kind, "id": native_id})
         (directory / "session.jsonl").write_text(header + "\n{}\n")
+    for suffix, header_text in [
+        ("array", "[]"),
+        ("number", '{"type": "session", "id": 42}'),
+    ]:
+        directory = tmp_path / f"inspect-pi-{suffix}"
+        directory.mkdir()
+        (directory / "session.jsonl").write_text(header_text + "\n")
     (tmp_path / "inspect-pi-empty").mkdir()
     (tmp_path / "inspect-pi-file").touch()
 
@@ -546,6 +558,25 @@ async def test_pi_applies_explicit_resume_in_each_store(
     assert await launch(follow_up=True) == journal
     init_subtask_store(Store())
     assert await launch() == journal
+    init_subtask_store(Store())
+    assert await launch(follow_up=True) == journal
+
+
+async def test_pi_centaur_continues_without_a_reported_id(
+    pi_execution: PiExecution, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    centaur = AsyncMock()
+    monkeypatch.setattr(pi_module, "run_centaur", centaur)
+    agent = pi_module.pi(centaur=True)
+    state = pi_state()
+    await agent(state)
+    state.messages.extend(
+        [ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    await agent(state)
+    assert centaur.await_count == 2
+    journal = pi_execution.sbox.journal_path()
+    assert all(journal in call.kwargs["bashrc"] for call in centaur.await_args_list)
 
 
 def test_pi_validates_resume_session_id() -> None:
@@ -572,6 +603,7 @@ async def test_pi_attaches_by_native_uuid_and_preserves_carriers(
     await agent(pi_state("Replacement instructions."))
     cmd, _, _ = sbox.remote[-1]
     assert cmd[cmd.index("--session") + 1] == journal
+    assert "--skill" not in cmd
     assert sbox.files[journal] == original_header
     assert sbox.files[f"{directory}/system.txt"] == "Original rules."
     assert sbox.files[f"{directory}/AGENTS.md"] == "Original project rules."
