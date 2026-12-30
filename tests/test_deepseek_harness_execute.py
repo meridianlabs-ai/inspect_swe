@@ -40,6 +40,7 @@ from inspect_ai.scorer import Score
 from inspect_ai.tool import (
     MCPServerConfigHTTP,
     MCPServerConfigStdio,
+    Skill,
     Tool,
     ToolDef,
     tool,
@@ -644,9 +645,12 @@ def test_explicit_session_id_reattaches_in_configured_home(run: Run) -> None:
     ],
 )
 def test_resumes_with_configured_home(
-    run: Run, configured_home: str, expected_home: str
+    run: Run, configured_home: str, expected_home: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agent = run.agent(env={"HOME": "", "DSH_HOME": configured_home})
+    install = AsyncMock()
+    monkeypatch.setattr(dsh_module, "install_skills", install)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    agent = run.agent(env={"HOME": "", "DSH_HOME": configured_home}, skills=[skill])
     anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
     anyio.run(
         agent,
@@ -658,6 +662,7 @@ def test_resumes_with_configured_home(
         ),
     )
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    assert install.await_args.args[-1] == f"{expected_home.rstrip('/')}/skills"
     for launch in run.sbox.exec_remote_calls:
         assert launch["options"].env["HOME"] == "/root"
         assert launch["options"].env["DSH_HOME"] == expected_home
