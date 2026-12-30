@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
-from unittest.mock import Mock, create_autospec
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import anyio
 import pytest
@@ -617,7 +617,9 @@ def test_rejects_invalid_session_id(session_id: str | bytes) -> None:
 
 
 @pytest.mark.parametrize("case", ["no-pointer", "deleted-journal", "explicit-id"])
-def test_refuses_to_resume_missing_session(run: Run, case: str) -> None:
+def test_refuses_to_resume_missing_session(
+    run: Run, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run.sbox.lookup_error = case == "no-pointer"
     agent = run.agent(resume_session_id=SESSION_ID if case == "explicit-id" else None)
     if case == "deleted-journal":
@@ -635,8 +637,11 @@ def test_refuses_to_resume_missing_session(run: Run, case: str) -> None:
         if case == "no-pointer"
         else f"session {SESSION_ID} is missing"
     )
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(dsh_module, "ensure_agent_binary_installed", install)
     with pytest.raises(RuntimeError, match=reason):
         anyio.run(agent, AgentState(messages=messages))
+    install.assert_not_awaited()
     assert len(run.sbox.exec_remote_calls) == count
 
 
