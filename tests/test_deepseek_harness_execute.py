@@ -379,7 +379,7 @@ def test_deepseek_isolates_one_agent_across_stores(run: Run) -> None:
         init_subtask_store(sample)
         run.sbox.next_session = sid
         anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
-    for sample, sid in samples:
+    for sample, sid in [*samples, deepcopy(samples[0])]:
         init_subtask_store(sample)
         followup = AgentState(
             messages=[
@@ -402,8 +402,6 @@ def test_deepseek_applies_explicit_resume_in_each_store(run: Run) -> None:
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
     parent = store()
     init_subtask_store(deepcopy(parent))
-    anyio.run(agent, followup)
-    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
     run.sbox.next_session = OTHER_SESSION_ID
     anyio.run(agent, fresh)
     assert "--session-id" not in run.dsh_argv
