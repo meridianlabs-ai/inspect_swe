@@ -304,7 +304,7 @@ def test_opencode_isolates_one_agent_across_stores(
     for sample, _ in samples:
         init_subtask_store(sample)
         anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
-    for sample, sid in samples:
+    for sample, sid in [*samples, deepcopy(samples[0])]:
         init_subtask_store(sample)
         followup = AgentState(
             messages=[
@@ -314,6 +314,26 @@ def test_opencode_isolates_one_agent_across_stores(
         )
         anyio.run(agent, followup)
         assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == ["--session", sid]
+
+
+def test_opencode_failed_fresh_launch_preserves_owner(
+    opencode_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = opencode_module.opencode()
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    failed = ExecResult(False, 1, "", "Launch failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(opencode_sandbox, "exec_remote", AsyncMock(return_value=failed))
+        with pytest.raises(RuntimeError, match="Launch failed"):
+            anyio.run(agent, AgentState(messages=[ChatMessageUser(content="New task")]))
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(agent, followup)
+    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
+        "--session",
+        "ses_fake1",
+    ]
 
 
 def test_opencode_applies_explicit_resume_in_each_store(
@@ -332,11 +352,6 @@ def test_opencode_applies_explicit_resume_in_each_store(
     ]
     parent = store()
     init_subtask_store(deepcopy(parent))
-    anyio.run(agent, followup)
-    assert opencode_sandbox.exec_remote_calls[-1]["cmd"][-2:] == [
-        "--session",
-        "ses_fake1",
-    ]
     anyio.run(agent, fresh)
     assert "--session" not in opencode_sandbox.exec_remote_calls[-1]["cmd"]
     init_subtask_store(parent)
@@ -364,7 +379,11 @@ def test_instructions_are_reused_across_owned_and_explicit_resumes(
         ]
     )
     anyio.run(agent, first)
-    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content="Start B.")])
+    sbox = run_opencode(
+        opencode_sandbox,
+        [ChatMessageUser(content="Start B.")],
+        system_prompt="Other rules.",
+    )
     assert sbox.sessions == {"ses_fake1", "ses_fake2"}
     (path,) = sbox.config(0)["instructions"]
     assert Path(path).parent == Path("/root/.config/opencode/inspect-instructions")
@@ -387,7 +406,10 @@ def test_instructions_are_reused_across_owned_and_explicit_resumes(
         assert sbox.config(index)["instructions"] == [path]
         assert sbox.exec_remote_calls[index]["cmd"][-2:] == ["--session", "ses_fake1"]
         assert sbox.exec_remote_calls[index]["options"].input == assignment
-    assert [p for p in sbox.written if Path(p).suffix == ".md"] == [path]
+    (other_path,) = sbox.config(1)["instructions"]
+    assert other_path != path
+    assert sbox.written[other_path] == "Other rules."
+    assert [p for p in sbox.written if Path(p).suffix == ".md"] == [path, other_path]
 
 
 def test_explicit_session_id_is_eligible_until_launch(
@@ -490,6 +512,10 @@ def test_headless_config_preserves_caller_inline_settings(
     launch_env = sbox.exec_remote_calls[0]["options"].env
     assert launch_env.items() >= env.items()
     directory = launch_env["OPENCODE_CONFIG_DIR"]
+    run_opencode(
+        sbox, [ChatMessageUser(content="Another task")], env=env, user="worker"
+    )
+    assert sbox.exec_remote_calls[-1]["options"].env["OPENCODE_CONFIG_DIR"] != directory
     config = json.loads(sbox.written[f"{directory}/opencode.json"])
     assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
         "http://localhost:"

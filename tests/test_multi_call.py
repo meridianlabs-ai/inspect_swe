@@ -297,6 +297,7 @@ def check_session_attachment(
     """Attach a new agent to a session located independently of Inspect's store."""
     first = "What is 12 plus 17?"
     second = "What is twice the previous answer?"
+    third = "What is the previous answer minus 8?"
     task_rules = "Use decimal notation for this calculation."
     agent_rules = "Give only the numeric result."
     new_rules = "Use hexadecimal notation instead."
@@ -311,16 +312,15 @@ def check_session_attachment(
             result = await sandbox_env().exec(["python3", "-c", journal])
             assert result.success, result.stderr
             [session_id] = result.stdout.splitlines()
-            attached = await run(
-                agent(
-                    **agent_options,
-                    resume_session_id=session_id,
-                    system_prompt=new_rules,
-                ),
-                [ChatMessageUser(content=second)],
+            attached = agent(
+                **agent_options, resume_session_id=session_id, system_prompt=new_rules
             )
-            state.messages = attached.messages
-            state.output = attached.output
+            turn = await run(attached, [ChatMessageUser(content=second)])
+            # Only the store can identify the conversation on this turn.
+            turn.messages.append(ChatMessageUser(content=third))
+            turn = await run(attached, turn)
+            state.messages = turn.messages
+            state.output = turn.output
             return state
 
         return solve
@@ -334,19 +334,21 @@ def check_session_attachment(
     [sample] = assert_eval_completed(log)
     assert_agent_turn(sample)
     sample = resolve_sample_attachments(sample, "full")
-    for event in sample.events:
-        if not isinstance(event, ModelEvent):
-            continue
-        users = [m.text for m in event.input if isinstance(m, ChatMessageUser)]
-        if not any(second in message for message in users):
-            continue
-        assert sum(message.count(first) for message in users) == 1
-        assert any(isinstance(m, ChatMessageAssistant) for m in event.input)
-        text = "\n".join(m.text for m in event.input)
+    requests = [event.input for event in sample.events if isinstance(event, ModelEvent)]
+    for asked in ([first, second], [first, second, third]):
+        for messages in requests:
+            users = [m.text for m in messages if isinstance(m, ChatMessageUser)]
+            if users and asked[-1] in users[-1]:
+                break
+        else:
+            pytest.fail(f"No model request contained the turn {asked[-1]!r}")
+        assert [sum(u.count(q) for u in users) for q in asked] == [1] * len(asked)
+        assert (
+            sum(isinstance(m, ChatMessageAssistant) for m in messages) >= len(asked) - 1
+        )
+        text = "\n".join(m.text for m in messages)
         assert text.count(task_rules) == text.count(agent_rules) == 1
         assert new_rules not in text
-        return
-    pytest.fail("No model request contained the attachment turn")
 
 
 def check_multi_call(
