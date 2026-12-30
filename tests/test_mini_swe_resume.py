@@ -310,7 +310,10 @@ def mini_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ResumableAgen
 def test_mini_renders_literal_system_text(
     mini_agent: ResumableAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    instructions = "Keep {{ missing }} and {% raw %} as written.\nSecond line."
+    instructions = (
+        "Show the closing tag {% endraw %} and a literal backtick `.\n\n"
+        "Keep {{ missing }} and {% raw %} as written.\nSecond line."
+    )
     monkeypatch.setenv("INSPECT_SWE_MINI_SYSTEM_PROMPT", instructions)
     monkeypatch.setenv("MSWEA_RESUME", "false")
     mini_agent.run("Write a file.")
