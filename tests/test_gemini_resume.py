@@ -814,23 +814,21 @@ async def test_gemini_journal_lookup(
         journal(selected, cwd, sid)
         journal(home / "other", cwd if case == "ambiguous" else cwd / "other", sid)
 
-    async def lookup() -> str:
-        return await adapter._require_session(
-            local_gemini.sandbox,
-            "/bin/node",
-            str(home),
-            sid,
-            str(cwd),
-            None,
-            discover=discover,
-        )
-
+    lookup = adapter._require_session(
+        local_gemini.sandbox,
+        "/bin/node",
+        str(home),
+        sid,
+        str(cwd),
+        None,
+        discover=discover,
+    )
     if case in ("managed", "legacy"):
-        assert await lookup() == str(selected)
+        assert await lookup == str(selected)
     else:
         reason = "ambiguous" if case == "ambiguous" else "missing"
         with pytest.raises(RuntimeError, match=f"session {sid} is {reason}"):
-            await lookup()
+            await lookup
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
