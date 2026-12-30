@@ -301,6 +301,18 @@ async def test_kimi_checks_the_native_journal(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_kimi_links_sessions_from_an_empty_home(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    launch = tmp_path / "inspect"
+    await _KIMI_CODE_MODULE._link_profile(
+        local_sandbox, str(tmp_path), str(launch), None, link_sessions=True
+    )
+    assert (launch / "sessions").is_symlink()
+    assert (launch / "sessions").samefile(tmp_path / "sessions")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 async def test_kimi_links_the_selected_profile(
     tmp_path: Path, local_sandbox: SandboxEnvironment
 ) -> None:
