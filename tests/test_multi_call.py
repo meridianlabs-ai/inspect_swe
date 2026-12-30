@@ -241,6 +241,26 @@ def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
 
 
 @pytest.mark.slow
+@skip_if_no_openai
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_kimi_code_attach(sandbox: str) -> None:
+    from inspect_swe import kimi_code
+
+    check_session_attachment(
+        kimi_code,
+        sandbox,
+        "openai/gpt-6-luna",
+        """\
+from pathlib import Path
+for path in Path('/tmp/kimi-attach/sessions').glob('*/session_*/agents/main/wire.jsonl'):
+    print(path.parents[2].name)
+""",
+        env={"KIMI_CODE_HOME": "/tmp/kimi-attach"},
+    )
+
+
+@pytest.mark.slow
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -262,26 +282,6 @@ def test_freehand_multi_call_openai(sandbox: str) -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_freehand_multi_call_google(sandbox: str) -> None:
     check_multi_call("freehand", "google/gemini-3.1-pro-preview", sandbox)
-
-
-@pytest.mark.slow
-@skip_if_no_openai
-@skip_if_no_docker
-@pytest.mark.parametrize("sandbox", get_available_sandboxes())
-def test_kimi_code_attach(sandbox: str) -> None:
-    from inspect_swe import kimi_code
-
-    check_session_attachment(
-        kimi_code,
-        sandbox,
-        "openai/gpt-6-luna",
-        """\
-from pathlib import Path
-for path in Path('/tmp/kimi-attach/sessions').glob('*/session_*/agents/main/wire.jsonl'):
-    print(path.parents[2].name)
-""",
-        env={"KIMI_CODE_HOME": "/tmp/kimi-attach"},
-    )
 
 
 def check_session_attachment(
