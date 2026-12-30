@@ -252,7 +252,7 @@ def gemini_cli(
             )
             gemini_home = gemini_home or saved_home
             runtime = None
-            if centaur is False and session_id is not None:
+            if session_id is not None:
                 # Only Node is needed to inspect the journal. A failed CLI
                 # install must not hide a missing or ambiguous session.
                 runtime = await ensure_gemini_runtime(sbox, user)
