@@ -502,7 +502,7 @@ def test_same_agent_concurrent_launches_keep_separate_files(
 def test_home_override_controls_fresh_and_resumed_storage(
     run: Run, home: str, expected: str
 ) -> None:
-    agent = run.agent(env={"HOME": home})
+    agent = run.agent(env={"HOME": home, "XDG_CACHE_HOME": "/custom-cache"})
     anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
     anyio.run(
         agent,
@@ -521,6 +521,8 @@ def test_home_override_controls_fresh_and_resumed_storage(
     assert [row["options"].env["DSH_HOME"] for row in run.sbox.exec_remote_calls] == [
         f"{expected}/.dsh-inspect"
     ] * 2
+    for launch in run.sbox.exec_remote_calls:
+        assert launch["options"].env["XDG_CACHE_HOME"] == "/custom-cache"
 
 
 @pytest.mark.parametrize("omitted", [False, True], ids=["mismatch", "omitted"])
