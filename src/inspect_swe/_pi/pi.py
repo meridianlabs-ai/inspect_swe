@@ -259,7 +259,7 @@ def pi(
             and (session is None or (not centaur and not session.get("id")))
         ):
             raise missing_session_error("Pi")
-        resuming = session is not None or attached_id is not None
+        has_stored_session = session is not None
         resolved_skills = configured_skills
         if attached_id is None and resume_session_id is not None and skills is not None:
             resolved_skills = read_skills(skills=skills)
@@ -368,7 +368,7 @@ def pi(
             # instructions, never the full Pi prompt captured by the bridge.
             if session["system_prompt"]:
                 system_file = f"{pi_dir}/system.txt"
-                if resuming and attached_id is None:
+                if has_stored_session and attached_id is None:
                     await sbox.write_file(
                         file=system_file, contents=session["system_prompt"], user=user
                     )
