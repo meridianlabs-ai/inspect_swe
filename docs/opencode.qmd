@@ -56,7 +56,11 @@ For this reason, `opencode()` sets `"codemode": false` on each bridged server wh
 
 Pass the previous turn's state back to the same `opencode()` agent to resume its native session. When starting a new headless session, Inspect saves the system messages and `system_prompt` in a file associated with that session. Each resumed call reuses those saved instructions and sends the new user turn. System messages added later are not applied. Inspect refuses to resume an owned session if it recorded saved instructions and the link or file is missing. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
+Give OpenCode user text on every turn. It rejects an empty message, including an image without text, before sending a model request.
+
 Inspect installs `skills=` in a separate directory for each launch. Supply the skills again when attaching from a new agent if you need them there.
+
+With `HOME`, `XDG_CONFIG_HOME` or `OPENCODE_CONFIG_DIR` pointing to a different profile, `skills=` now applies there too. In a two-turn check on OpenCode 2.7.0, a same-named caller skill used to appear once in the first request and twice in the second. The supplied skill never appeared. Now only the supplied description appears, once in each request. The caller's files stay unchanged.
 
 If you set both `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT`, Inspect uses a private `OPENCODE_CONFIG_DIR` for that launch. Inspect includes the global `opencode/skills/` directory in the search path. The global settings and `AGENTS.md` do not load. To keep them, put the inline settings in your config file and leave `OPENCODE_CONFIG_CONTENT` unset.
 
