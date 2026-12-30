@@ -298,7 +298,8 @@ def test_relative_profile_is_resolved_before_launch(
     assert env["HOME"] == "/root/profile"
     assert env["XDG_DATA_HOME"] == "/root/data"
     assert env["OPENCODE_CONFIG"].startswith("/root/profile/.config/opencode/")
-    assert install.await_args.args[-1] == "/root/profile/.config/opencode/skills"
+    [call] = install.await_args_list
+    assert call.args[-1] == "/root/profile/.config/opencode/skills"
 
 
 def test_opencode_isolates_one_agent_across_stores(
