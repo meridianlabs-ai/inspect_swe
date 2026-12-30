@@ -305,11 +305,10 @@ def deepseek_harness(
             launch_dir = join_path(dsh_home, f"inspect-{uuid4().hex}")
             await sbox.exec(["mkdir", "-p", launch_dir], user=user)
 
-            # install skills (dsh scans $DSH_HOME/skills)
+            skills_dir = None
             if resolved_skills is not None:
-                await install_skills(
-                    resolved_skills, sbox, user, join_path(dsh_home, "skills")
-                )
+                skills_dir = join_path(launch_dir, "skills")
+                await install_skills(resolved_skills, sbox, user, skills_dir)
 
             # per-run profile patch (model route, telemetry, mcp servers).
             # dsh's tools run as dsh's own user, so nothing dsh can read is
@@ -323,6 +322,7 @@ def deepseek_harness(
                     context_window=resolved_context_window,
                     max_tokens=resolved_max_tokens,
                     mcp_servers=all_mcp_servers,
+                    skills_dir=skills_dir,
                 ),
                 user=user,
             )
@@ -611,6 +611,7 @@ def _profile_patch(
     context_window: int | None,
     mcp_servers: Sequence[MCPServerConfig],
     max_tokens: int | None = None,
+    skills_dir: str | None = None,
 ) -> str:
     # JSON is valid YAML and keeps every value safely quoted
     rows: list[dict[str, Any]] = [
@@ -646,9 +647,22 @@ def _profile_patch(
         {"id": "session-telemetry-otel", "disabled": True},
     ]
 
-    mcp_rows = [_mcp_row(server) for server in mcp_servers]
-    if mcp_rows:
-        rows.append({"insert": mcp_rows})
+    plugins = [_mcp_row(server) for server in mcp_servers]
+    if skills_dir is not None:
+        # Patching the default provider would replace the caller's customSkillDirs.
+        plugins.append(
+            {
+                "id": "inspect-skills",
+                "name": "@deepseek-ai/dsh-skill-filesystem",
+                "config": {
+                    "providerName": "inspect",
+                    "includeDefaultRoots": False,
+                    "customSkillDirs": [skills_dir],
+                },
+            }
+        )
+    if plugins:
+        rows.append({"insert": plugins})
 
     return json.dumps(rows, indent=2) + "\n"
 

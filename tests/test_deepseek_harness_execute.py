@@ -662,10 +662,22 @@ def test_resumes_with_configured_home(
         ),
     )
     assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
-    assert [call.args[-1] for call in install.await_args_list] == [
-        f"{expected_home.rstrip('/')}/skills"
-    ] * 2
-    for launch in run.sbox.exec_remote_calls:
+    for launch, call in zip(
+        run.sbox.exec_remote_calls, install.await_args_list, strict=True
+    ):
+        cmd = launch["cmd"]
+        patch = cmd[cmd.index("--patch") + 1]
+        skills = str(PurePosixPath(patch).parent / "skills")
+        assert call.args[-1] == skills
+        rows = json.loads(run.sbox.written[patch])
+        [provider] = next(row["insert"] for row in rows if "insert" in row)
+        assert provider["id"] == "inspect-skills"
+        assert provider["name"] == "@deepseek-ai/dsh-skill-filesystem"
+        assert provider["config"] == {
+            "providerName": "inspect",
+            "includeDefaultRoots": False,
+            "customSkillDirs": [skills],
+        }
         assert launch["options"].env["HOME"] == "/root"
         assert launch["options"].env["DSH_HOME"] == expected_home
         assert shlex.split(launch["cmd"][2])[3].startswith(
