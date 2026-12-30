@@ -312,7 +312,7 @@ def check_session_attachment(
                 **agent_options, resume_session_id=session_id, system_prompt=new_rules
             )
             turn = await run(attached, [ChatMessageUser(content=second)])
-            # Only the store can identify the conversation on this turn.
+            # An ordinary follow-up by the attached agent.
             turn.messages.append(ChatMessageUser(content=third))
             turn = await run(attached, turn)
             state.messages = turn.messages
