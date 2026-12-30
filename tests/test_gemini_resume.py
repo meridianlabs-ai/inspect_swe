@@ -5,6 +5,7 @@ import shutil
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -491,6 +492,65 @@ async def test_gemini_resumes_the_owned_session_after_another_agent_runs(
     assert cmd[-3:] == ["--resume", alice_id, "--prompt=Second task"]
 
 
+async def test_gemini_starts_fresh_conversations_in_separate_homes(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    agent = gemini_cli(cwd=WORKSPACE)
+    await agent(first_turn())
+    other = first_turn()
+    other.messages[0] = ChatMessageSystem(content="Other rules")
+    await agent(other)
+    [(_, home, sid), (_, other_home, other_id)] = gemini_sandbox.launches
+    assert sid != other_id
+    assert home != other_home
+    for root, rules in [(home, "Caller rules"), (other_home, "Other rules")]:
+        assert PurePosixPath(root).parent == PurePosixPath("/home/user/.inspect-gemini")
+        assert gemini_sandbox.files[f"{root}/.gemini/GEMINI.md"] == rules
+
+
+@pytest.mark.parametrize("used_parent", [False, True])
+async def test_gemini_isolates_one_agent_across_stores(
+    gemini_sandbox: GeminiSandbox, used_parent: bool
+) -> None:
+    agent = gemini_cli(cwd=WORKSPACE)
+    if used_parent:
+        await agent(first_turn())
+    samples = [deepcopy(store()), deepcopy(store())]
+    for sample in samples:
+        init_subtask_store(sample)
+        await agent(first_turn())
+    homes = [home for _, home, _ in gemini_sandbox.launches]
+    assert len(set(homes)) == len(homes)
+    for sample, (_, home, sid) in zip(
+        samples, gemini_sandbox.launches[-2:], strict=True
+    ):
+        init_subtask_store(sample)
+        await agent(followup_turn())
+        assert gemini_sandbox.launches[-1][1:] == (home, sid)
+
+
+async def test_gemini_applies_explicit_resume_in_each_store(
+    gemini_sandbox: GeminiSandbox,
+) -> None:
+    await gemini_cli(cwd=WORKSPACE)(first_turn())
+    _, home, sid = gemini_sandbox.launches[-1]
+    agent = gemini_cli(cwd=WORKSPACE, resume_session_id=sid)
+    await agent(first_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
+    await agent(first_turn())
+    assert gemini_sandbox.launches[-1][2] != sid
+    init_subtask_store(parent)
+    await agent(followup_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
+    init_subtask_store(Store())
+    await agent(first_turn())
+    assert gemini_sandbox.launches[-1][1:] == (home, sid)
+
+
 async def test_gemini_refuses_session_removed_during_setup(
     gemini_sandbox: GeminiSandbox,
 ) -> None:
@@ -659,12 +719,16 @@ async def test_gemini_centaur_stages_rules_with_existing_transcript(
     assert gemini_sandbox.files[carrier] == "Instructions observed by the bridge"
 
 
-@pytest.mark.parametrize("reported", [None, "c1fc0750-7f66-48c2-839a-91b072197df0"])
-async def test_gemini_requires_matching_init_on_resume(
-    gemini_sandbox: GeminiSandbox, reported: str | None
+@pytest.mark.parametrize(
+    "resume, reported",
+    [(False, None), (True, None), (True, "c1fc0750-7f66-48c2-839a-91b072197df0")],
+)
+async def test_gemini_requires_matching_init(
+    gemini_sandbox: GeminiSandbox, resume: bool, reported: str | None
 ) -> None:
     agent = gemini_cli(cwd=WORKSPACE)
-    await agent(first_turn())
+    if resume:
+        await agent(first_turn())
 
     async def events() -> AsyncIterator[ExecOutput]:
         if reported:
@@ -678,7 +742,7 @@ async def test_gemini_requires_matching_init_on_resume(
     remote.return_value = events()
     error = "expected session" if reported else "did not report its native session ID"
     with pytest.raises(RuntimeError, match=error):
-        await agent(followup_turn())
+        await agent(followup_turn() if resume else first_turn())
 
 
 async def test_gemini_stream_failure_preserves_stderr(
@@ -756,6 +820,7 @@ async def test_gemini_attaches_to_an_existing_native_session(
     adapter.ensure_gemini_runtime.assert_awaited_once_with(
         gemini_sandbox.sandbox, "agent"
     )
+    assert adapter.ensure_gemini_cli_setup.await_args.args[2] == "agent"
     assert adapter.ensure_gemini_cli_setup.await_args.kwargs["runtime"] == (
         "linux-x64",
         "/bin/node",
@@ -848,6 +913,7 @@ def local_gemini(gemini_sandbox: GeminiSandbox, tmp_path: Path) -> GeminiSandbox
         "legacy",
         "foreign-legacy",
         "corrupt",
+        "unreadable",
         "missing",
         "managed",
         "ambiguous",
@@ -867,7 +933,7 @@ async def test_gemini_journal_lookup(
         directory = root / ".gemini/tmp" / project.name
         chats = directory / "chats"
         chats.mkdir(parents=True)
-        (directory / ".project_root").write_text(str(project))
+        (directory / ".project_root").write_text(f"{project}/.\n")
         path = chats / f"session-2026-01-01T00-00-{session[:8]}.jsonl"
         path.write_text(json.dumps({"sessionId": session}) + "\n")
         return path
@@ -885,6 +951,10 @@ async def test_gemini_journal_lookup(
         journal(home, cwd, sid[:8] + str(uuid4())[8:])
     elif case == "corrupt":
         journal(home, cwd, sid).write_text("{broken\n")
+    elif case == "unreadable":
+        path = journal(home, cwd, sid)
+        path.rename(path.with_suffix(".bak"))
+        path.with_suffix(".json").mkdir()
     elif case == "other-files":
         path = journal(home, cwd, sid)
         path.rename(path.with_name(f"backup-{sid[:8]}.jsonl"))
@@ -894,6 +964,7 @@ async def test_gemini_journal_lookup(
     elif discover and case != "missing":
         journal(selected, cwd, sid)
         journal(home / "other", cwd if case == "ambiguous" else cwd / "other", sid)
+        (home / "stray").touch()
 
     lookup = adapter._require_session(
         local_gemini.sandbox,
@@ -906,6 +977,9 @@ async def test_gemini_journal_lookup(
     )
     if case in ("managed", "legacy"):
         assert await lookup == str(selected)
+    elif case == "unreadable":
+        with pytest.raises(RuntimeError, match="failed to inspect sessions"):
+            await lookup
     else:
         reason = "ambiguous" if case == "ambiguous" else "missing"
         with pytest.raises(RuntimeError, match=f"session {sid} is {reason}"):
