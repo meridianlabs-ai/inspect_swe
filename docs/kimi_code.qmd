@@ -49,9 +49,9 @@ For example, here we specify a custom system prompt:
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries. System messages added later are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations. A fork inherits any session ID already in the parent’s store.
+Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries. System messages added later are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations. A fork inherits any session ID already in the parent's store.
 
-A private headless home skips the sandbox user’s own `.kimi-code/` profile by default, including `AGENTS.md`, skills and installed plugins. Set `env["HOME"]` to that user’s home to include the instructions and skills. Installed plugins stay in the original profile.
+A private headless home skips the sandbox user's own `.kimi-code/` profile by default, including `AGENTS.md`, skills and installed plugins. Set `env["HOME"]` to that user's home to include the instructions and skills. Installed plugins stay in the original profile.
 
 Relative home paths resolve against the agent's working directory. When you choose a Kimi home or use Centaur, Inspect runs from its `inspect/` subdirectory on every turn and links the original `sessions/` directory. With just a `HOME` override, the private headless directory uses the profile in `$HOME/.kimi-code/`.
 

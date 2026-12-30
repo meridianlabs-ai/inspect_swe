@@ -208,7 +208,7 @@ async def test_kimi_isolates_one_agent_across_stores(kimi_sandbox: KimiSandbox) 
         sessions.append((sample, PurePosixPath(path).parents[2].name))
 
     assert sessions[0][1] != sessions[1][1]
-    for sample, sid in sessions:
+    for sample, sid in [*sessions, deepcopy(sessions[0])]:
         init_subtask_store(sample)
         await agent(_kimi_turn(follow_up=True))
         assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
@@ -230,8 +230,6 @@ async def test_kimi_applies_explicit_resume_in_each_store(
     assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     parent = store()
     init_subtask_store(deepcopy(parent))
-    await agent(_kimi_turn(follow_up=True))
-    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     await agent(_kimi_turn())
     assert "--session" not in kimi_sandbox.launches[-1][0]
     init_subtask_store(parent)
@@ -239,6 +237,22 @@ async def test_kimi_applies_explicit_resume_in_each_store(
     assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
     init_subtask_store(Store())
     await agent(_kimi_turn())
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+
+
+async def test_kimi_failed_fresh_launch_preserves_owner(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    await agent(_kimi_turn())
+    [journal] = [p for p in kimi_sandbox.files if p.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
+    failed = ExecResult(False, 1, "", "Launch failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(kimi_sandbox, "exec_remote", AsyncMock(return_value=failed))
+        with pytest.raises(RuntimeError, match="Launch failed"):
+            await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
     assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
 
 
@@ -255,6 +269,8 @@ async def test_kimi_default_homes_isolate_bridge_config(
     )
     assert "http://localhost:3001/v1" in kimi_sandbox.files[f"{alice}/config.toml"]
     assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
+    for home in (alice, ben):
+        assert f"{home}/mcp.json" in kimi_sandbox.files
 
 
 async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
@@ -761,6 +777,7 @@ async def test_kimi_binds_profile_on_fresh_calls_only(
     assert fresh_home == home
     for cmd in (first, fresh):
         profile = cmd[cmd.index("--agent-file") + 1]
+        assert PurePosixPath(profile).parent == PurePosixPath(home, "profiles")
         assert kimi_sandbox.files[profile].endswith(
             "${base_prompt}\n\nCaller rules\n\n"
             "Appended rules for $${role_additional}{cwd} and $${role_additional}{base_prompt}\n"
