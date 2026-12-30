@@ -54,7 +54,7 @@ For this reason, `opencode()` sets `"codemode": false` on each bridged server wh
 
 ## Resuming Sessions
 
-Pass the previous turn's state back to the same `opencode()` agent to resume its native session. When starting a new headless session, Inspect saves the system messages and `system_prompt` in a file associated with that session. Each resumed call sends the new user turn. Inspect refuses to resume an owned session if it recorded saved instructions and the link or file is missing. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
+Pass the previous turn's state back to the same `opencode()` agent to resume its native session. When starting a new headless session, Inspect saves the system messages and `system_prompt` in a file associated with that session. Each resumed call reuses those saved instructions and sends the new user turn. System messages added later are not applied. Inspect refuses to resume an owned session if it recorded saved instructions and the link or file is missing. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
 
 If you set both `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT`, Inspect uses a private `OPENCODE_CONFIG_DIR` for that launch. This replaces OpenCode's global config directory, so its settings, `AGENTS.md` and skills do not load. To keep them, put the inline settings in your config file and leave `OPENCODE_CONFIG_CONTENT` unset.
 

@@ -21,7 +21,7 @@ import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -424,7 +424,10 @@ def test_headless_config_preserves_caller_inline_settings(
         "OPENCODE_CONFIG_CONTENT": '{"permission":{"bash":"deny"}}',
     }
     opencode_sandbox.written[env["OPENCODE_CONFIG"]] = "{}"
-    sbox = run_opencode(opencode_sandbox, [ChatMessageUser(content=PROMPT)], env=env)
+    opencode_sandbox.user = "worker"
+    sbox = run_opencode(
+        opencode_sandbox, [ChatMessageUser(content=PROMPT)], env=env, user="worker"
+    )
     launch_env = sbox.exec_remote_calls[0]["options"].env
     assert launch_env.items() >= env.items()
     directory = launch_env["OPENCODE_CONFIG_DIR"]
@@ -437,6 +440,7 @@ def test_headless_config_preserves_caller_inline_settings(
             sbox,
             [ChatMessageUser(content=PROMPT)],
             env=env | {"OPENCODE_CONFIG_DIR": "/workspace/config"},
+            user="worker",
         )
 
 
@@ -604,27 +608,33 @@ def test_session_title_applies_in_centaur_mode(
     assert "--dangerously-skip-permissions" not in captured["bashrc"]
 
 
-@pytest.mark.parametrize("deleted", [False, True], ids=["no-id", "deleted"])
-def test_missing_owned_session_fails_before_launch(
-    opencode_sandbox: FakeSandbox, deleted: bool
+@pytest.mark.parametrize("case", ["unowned", "deleted", "explicit"])
+def test_missing_session_fails_before_install(
+    opencode_sandbox: FakeSandbox, case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sbox = opencode_sandbox
-    agent = opencode_module.opencode()
-    if deleted:
+    agent = opencode_module.opencode(
+        resume_session_id="ses_fake1" if case == "explicit" else None
+    )
+    if case == "deleted":
         anyio.run(agent, AgentState(messages=[ChatMessageUser(content="first")]))
         sbox.sessions.clear()
         sbox.exec_remote_calls.clear()
-    state = AgentState(
-        messages=[
+    state = AgentState(messages=[ChatMessageUser(content=PROMPT)])
+    if case != "explicit":
+        state.messages[:0] = [
             ChatMessageUser(content="first"),
             ChatMessageAssistant(content="ok"),
-            ChatMessageUser(content=PROMPT),
-        ],
+        ]
+    error = (
+        "no owned session ID" if case == "unowned" else "session ses_fake1 is missing"
     )
-    error = "session ses_fake1 is missing" if deleted else "no owned session ID"
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(opencode_module, "ensure_opencode_setup", install)
     with pytest.raises(RuntimeError, match=error):
         anyio.run(agent, state)
-    assert sbox.session_queries == (["ses_fake1"] if deleted else [])
+    install.assert_not_awaited()
+    assert sbox.session_queries == ([] if case == "unowned" else ["ses_fake1"])
     assert sbox.exec_remote_calls == []
 
 
