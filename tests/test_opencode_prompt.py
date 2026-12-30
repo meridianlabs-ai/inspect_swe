@@ -595,6 +595,7 @@ def test_headless_config_preserves_caller_inline_settings(
     opencode_sandbox: FakeSandbox,
     config_home: str | None,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     env = {
         "OPENCODE_CONFIG": "/workspace/profile.json",
@@ -621,13 +622,30 @@ def test_headless_config_preserves_caller_inline_settings(
     )
     other = sbox.exec_remote_calls[-1]["options"].env["OPENCODE_CONFIG_DIR"]
     assert other != directory
-    global_skills = f"{config_home or '/root/.config'}/opencode/skills"
+    profile = f"{config_home or '/root/.config'}/opencode"
+    first, second = sbox.profile_links
+    assert first[-2:] == [profile, directory]
+    assert second[-2:] == [profile, other]
     config = json.loads(sbox.written[f"{directory}/opencode.json"])
-    assert config["skills"]["paths"] == [global_skills]
-    other_config = json.loads(sbox.written[f"{other}/opencode.json"])
-    assert other_config["skills"]["paths"] == [global_skills, f"{other}/inspect-skills"]
+    assert "skills" not in config
+    assert "skills" not in json.loads(sbox.written[f"{other}/opencode.json"])
     [call] = install.await_args_list
-    assert call.args[-1] == f"{other}/inspect-skills"
+    assert call.args[-1] == f"{other}/skills"
+
+    caller = tmp_path / "profile"
+    (caller / "skills/original").mkdir(parents=True)
+    (caller / "opencode.json").write_text("original")
+    (caller / "opencode.jsonc").write_text("// settings")
+    (caller / "AGENTS.md").write_text("Use tabs.")
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    (launch / "opencode.json").write_text("bridge")
+    subprocess.run([*first[:-2], str(caller), str(launch)], check=True)
+    assert (launch / "opencode.json").read_text() == "bridge"
+    assert (caller / "opencode.json").read_text() == "original"
+    for name in ("opencode.jsonc", "AGENTS.md", "skills/original"):
+        assert (launch / name).resolve() == caller / name
+    assert not (launch / "skills").is_symlink()
     assert config["provider"]["anthropic"]["options"]["baseURL"].startswith(
         "http://localhost:"
     )
@@ -794,10 +812,20 @@ def test_session_title_applies_in_centaur_mode(
         captured["bashrc"] = bashrc
 
     monkeypatch.setattr(opencode_module, "run_centaur", fake_run_centaur)
+    install = AsyncMock()
+    monkeypatch.setattr(opencode_module, "install_skills", install)
     sbox = run_opencode(
-        opencode_sandbox, [ChatMessageUser(content=PROMPT)], centaur=True
+        opencode_sandbox,
+        [ChatMessageUser(content=PROMPT)],
+        centaur=True,
+        skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
     )
 
+    assert not sbox.profile_links
+    [call] = install.await_args_list
+    [path] = sbox.written
+    assert call.args[-1] == str(Path(path).with_suffix("") / "inspect-skills")
+    assert json.loads(sbox.written[path])["skills"] == {"paths": [call.args[-1]]}
     assert sbox.exec_remote_calls == []
     assert "alias opencode=" in captured["bashrc"]
     assert "--title=Inspect eval" in captured["bashrc"]

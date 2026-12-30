@@ -620,31 +620,16 @@ def opencode(
             launch_id = uuid4().hex
             launch_config = f"{opencode_config_dir}/inspect-bridge-{launch_id}"
             launch_env = dict(env or {})
-            config_home = launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
+            private_profile = False
             if resolved_skills:
-                if centaur is False and not (
-                    launch_env.get("OPENCODE_CONFIG")
-                    and launch_env.get("OPENCODE_CONFIG_CONTENT")
-                ):
-                    # Explicit skills.paths override the global skill directory.
-                    # Keep supplied skills at their original priority, while
-                    # letting OpenCode load the profile's own JSONC and paths.
-                    profile = launch_env.get("OPENCODE_CONFIG_DIR") or join_path(
-                        config_home, "opencode"
-                    )
-                    await install_skills(
-                        resolved_skills, sbox, user, f"{launch_config}/skills"
-                    )
-                    await _link_profile(
-                        sbox, join_path(agent_cwd, profile), launch_config, user
-                    )
-                    launch_env["OPENCODE_CONFIG_DIR"] = launch_config
+                if centaur is False:
+                    # Keep the original priority below explicit skills.paths.
+                    private_profile = True
+                    skills_dir = f"{launch_config}/skills"
                 else:
-                    # The bridge occupies the global config when the caller
-                    # supplies both file and inline settings.
                     skills_dir = f"{launch_config}/inspect-skills"
-                    await install_skills(resolved_skills, sbox, user, skills_dir)
                     opencode_config["skills"] = {"paths": [skills_dir]}
+                await install_skills(resolved_skills, sbox, user, skills_dir)
             instruction_file: str | None = None
             if session_id is not None:
                 instruction_file = await _session_instructions(
@@ -673,17 +658,12 @@ def opencode(
                 if not launch_env.get("OPENCODE_CONFIG_CONTENT"):
                     launch_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config)
                 elif not launch_env.get("OPENCODE_CONFIG_DIR"):
-                    # Keep the caller's skills visible when the bridge has to
-                    # replace OpenCode's global configuration directory.
-                    skills = opencode_config.setdefault("skills", {"paths": []})
-                    # OpenCode prefers the last path for a given skill name.
-                    skills["paths"].insert(0, join_path(config_home, "opencode/skills"))
+                    private_profile = True
                     await sbox.write_file(
                         f"{launch_config}/opencode.json",
                         json.dumps(opencode_config),
                         user=user,
                     )
-                    launch_env["OPENCODE_CONFIG_DIR"] = launch_config
                 else:
                     raise ValueError(
                         "OpenCode needs one of OPENCODE_CONFIG, OPENCODE_CONFIG_DIR "
@@ -694,6 +674,18 @@ def opencode(
                 await sbox.write_file(path, json.dumps(opencode_config), user=user)
                 if not launch_env.get("OPENCODE_CONFIG"):
                     launch_env["OPENCODE_CONFIG"] = path
+
+            if private_profile:
+                config_home = (
+                    launch_env.get("XDG_CONFIG_HOME") or f"{sandbox_home}/.config"
+                )
+                profile = launch_env.get("OPENCODE_CONFIG_DIR") or join_path(
+                    config_home, "opencode"
+                )
+                await _link_profile(
+                    sbox, join_path(agent_cwd, profile), launch_config, user
+                )
+                launch_env["OPENCODE_CONFIG_DIR"] = launch_config
 
             # base command
             cmd = [
@@ -968,15 +960,16 @@ _CHECK_SESSION = dedent("""\
 async def _link_profile(
     sbox: SandboxEnvironment, profile: str, directory: str, user: str | None
 ) -> None:
+    # Leave the launch's bridge file and supplied skills in place. Linking
+    # sibling launches would make the profile recursive when it holds both.
     script = dedent("""\
         shopt -s nullglob dotglob
-        for file in "$1"/*; do
-            case ${file##*/} in skills|inspect-bridge-*) continue ;; esac
-            ln -s -- "$file" "$2/"
-        done
-        for skill in "$1"/skills/*; do
-            if [[ ! -e "$2/skills/${skill##*/}" ]]; then
-                ln -s -- "$skill" "$2/skills/"
+        mkdir -p "$2/skills"
+        for file in "$1"/* "$1"/skills/*; do
+            name=${file#"$1"/}
+            case $name in inspect-bridge-*) continue ;; esac
+            if [[ ! -e "$2/$name" ]]; then
+                ln -s -- "$file" "$2/$name"
             fi
         done
         """)
