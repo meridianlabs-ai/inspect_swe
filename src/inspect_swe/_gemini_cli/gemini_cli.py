@@ -272,10 +272,6 @@ def gemini_cli(
                     else sandbox_home
                 )
 
-            if resolved_skills is not None:
-                skills_dir = join_path(agent_cwd, ".gemini/skills")
-                await install_skills(resolved_skills, sbox, user, skills_dir)
-
             gemini_binary, node_binary = await ensure_gemini_cli_setup(
                 sbox,
                 version,
@@ -298,14 +294,16 @@ def gemini_cli(
 
             settings_dir = join_path(launch_home, ".gemini")
             settings = {}
+            skills_dir = None
             if profile:
-                await _link_profile(
+                skills_dir = await _link_profile(
                     sbox,
                     profile,
                     settings_dir,
                     user,
                     cwd=agent_cwd,
                     link_sessions=launch_home != gemini_home,
+                    with_skills=bool(resolved_skills),
                 )
                 settings_path = join_path(profile, "settings.json")
                 original = await _profile_file(sbox, settings_path, user)
@@ -315,6 +313,14 @@ def gemini_cli(
                     names = _context_names(settings)
                     if names and "GEMINI.md" not in names:
                         settings["context"]["fileName"] = [*names, "GEMINI.md"]
+            if resolved_skills:
+                await install_skills(
+                    resolved_skills,
+                    sbox,
+                    user,
+                    skills_dir or join_path(agent_cwd, ".gemini/skills"),
+                )
+
             await sbox.write_file(
                 join_path(settings_dir, "settings.json"),
                 build_gemini_settings(all_mcp_servers, settings),
@@ -626,7 +632,9 @@ async def _link_profile(
     *,
     cwd: str,
     link_sessions: bool,
-) -> None:
+    with_skills: bool,
+) -> str | None:
+    """Link the profile and return a private skill location if it is the workspace."""
     # The CLI resolves these paths relative to the generated settings. Never
     # write bridge configuration or instructions into the caller's profile.
     await sandbox.exec(["mkdir", "-p", settings], user=user)
@@ -645,7 +653,12 @@ async def _link_profile(
             "-ec",
             """
         for name in skills policies extensions hooks commands agents; do
-            if [ -d "$1/$name" ]; then
+            # When the profile is the workspace, Gemini already reads its skills.
+            # Keep the supplied skills in the generated home, even through an alias.
+            if [ "$name" = skills ] && [ -n "$5" ] && [ "${1%/.gemini}" -ef "$4" ]; then
+                ln -sfnT "$5" "$2/skills"
+                printf '%s' "$5"
+            elif [ -d "$1/$name" ]; then
                 ln -sfnT "$1/$name" "$2/$name"
             fi
         done
@@ -682,11 +695,13 @@ async def _link_profile(
             settings,
             str(PurePosixPath(profile).parent / ".agents"),
             cwd,
+            join_path(settings, "inspect-skills") if with_skills else "",
         ],
         user=user,
     )
     if not result.success:
         raise RuntimeError(f"Cannot link Gemini profile: {result.stderr.strip()}")
+    return result.stdout or None
 
 
 async def _require_session(

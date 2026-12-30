@@ -1078,6 +1078,40 @@ async def test_gemini_journal_lookup(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
 @pytest.mark.parametrize("variable", ["HOME", "GEMINI_CLI_HOME"])
+@pytest.mark.parametrize("location", [".", "../alias", "../other home"])
+async def test_gemini_keeps_supplied_skills_out_of_the_profile(
+    local_gemini: GeminiSandbox, tmp_path: Path, variable: str, location: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "alias").symlink_to(workspace, target_is_directory=True)
+    profile = (workspace / location).resolve() / ".gemini"
+    (profile / "skills/caller").mkdir(parents=True)
+    (profile / "hooks").mkdir()
+
+    options = {variable: location}
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    await gemini_cli(cwd=str(workspace), env=options, skills=[skill])(first_turn())
+
+    [(_, launch, _)] = local_gemini.launches
+    generated = Path(launch) / ".gemini"
+    assert (generated / "hooks").samefile(profile / "hooks")
+    if profile.parent == workspace:
+        installed = generated / "skills/example/SKILL.md"
+    else:
+        assert (generated / "skills").samefile(profile / "skills")
+        installed = workspace / ".gemini/skills/example/SKILL.md"
+    writes = [Path(f).resolve() for f in local_gemini.writes if f.endswith("SKILL.md")]
+    assert writes == [installed.resolve()]
+    assert not writes[0].is_relative_to(profile / "skills")
+
+    await gemini_cli(cwd=str(workspace), env=options)(first_turn())
+    _, launch, _ = local_gemini.launches[-1]
+    assert (Path(launch) / ".gemini/skills").samefile(profile / "skills")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("variable", ["HOME", "GEMINI_CLI_HOME"])
 async def test_gemini_links_skills_without_existing_settings(
     local_gemini: GeminiSandbox, tmp_path: Path, variable: str
 ) -> None:
