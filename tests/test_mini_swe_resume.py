@@ -119,23 +119,28 @@ async def test_mini_resumes_only_its_own_trajectory(mini_sandbox: FakeSandbox) -
     assert mini_sandbox.exec_remote_calls[-1]["env"]["MSWEA_RESUME"] == "true"
 
 
-@pytest.mark.parametrize("deleted", [False, True], ids=["unowned", "deleted"])
+@pytest.mark.parametrize("case", ["unowned", "deleted", "explicit"])
 async def test_mini_refuses_missing_trajectory_before_launch(
-    mini_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch, deleted: bool
+    mini_sandbox: FakeSandbox, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    alice = mini_module.mini_swe_agent(model="mockllm/model")
+    alice = mini_module.mini_swe_agent(
+        model="mockllm/model",
+        resume_session_id=str(uuid4()) if case == "explicit" else None,
+    )
     first = ChatMessageUser(content="First task")
-    if deleted:
+    state = AgentState(messages=[first])
+    if case == "deleted":
         await alice(AgentState(messages=[first]))
         mini_sandbox.trajectories.clear()
+    if case != "explicit":
+        state.messages.extend([ChatMessageAssistant(content="Done"), first])
     launches = len(mini_sandbox.exec_remote_calls)
     install = AsyncMock(side_effect=RuntimeError("Mini installation failed"))
     monkeypatch.setattr(mini_module, "ensure_agent_wheel_installed", install)
 
-    with pytest.raises(RuntimeError, match="Cannot resume mini-swe-agent:"):
-        await alice(
-            AgentState(messages=[first, ChatMessageAssistant(content="Done"), first])
-        )
+    reason = "no owned session ID" if case == "unowned" else "is missing"
+    with pytest.raises(RuntimeError, match=reason):
+        await alice(state)
     assert len(mini_sandbox.exec_remote_calls) == launches
     install.assert_not_awaited()
 
