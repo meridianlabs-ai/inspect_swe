@@ -13,12 +13,11 @@ module to keep credentials out of what it writes there:
 
 import contextlib
 import re
-import traceback
 from collections.abc import AsyncIterator, Sequence
 from fnmatch import fnmatch
 from types import TracebackType
 from typing import Any, NamedTuple
-from urllib.parse import SplitResult, unquote, unquote_plus, urlsplit
+from urllib.parse import SplitResult, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from inspect_ai.agent import BridgedToolsSpec
 from inspect_ai.tool import (
@@ -28,7 +27,6 @@ from inspect_ai.tool import (
     MCPServerConfigStdio,
     Tool,
     ToolDef,
-    ToolError,
     mcp_server_http,
     mcp_server_sse,
 )
@@ -117,6 +115,9 @@ _SHELL_ASSIGNMENT_RE = re.compile(
 # a parameter's name in a URL's query or fragment, wherever the URL sits in a
 # value (alone, in a JSON blob, one of a list)
 _URL_PARAMETER_RE = re.compile(r"[?&;#]([^=&;#?\s]+)=")
+
+# a URL in an error's text: what comes before its path, and the rest
+_URL_RE = re.compile(r"://([^/?#\s'\"]*)([^\s'\"]*)")
 
 
 class HostMCPServer(NamedTuple):
@@ -255,8 +256,8 @@ def _disconnect(server: HostMCPServer) -> Any:
 def _redacting(tool: Tool, config: MCPServerConfigHTTP) -> Tool:
     """`tool`, with the server's credentials taken out of the errors it raises.
 
-    An error that shows none is raised as it is, since its type decides whether
-    the model sees it or the sample ends.
+    The error keeps its type, which decides whether the model sees it or the
+    sample ends. One that shows no credential is raised as it is.
     """
     definition = ToolDef(tool)
 
@@ -264,18 +265,117 @@ def _redacting(tool: Tool, config: MCPServerConfigHTTP) -> Tool:
         try:
             return await tool(**kwargs)
         except Exception as ex:
-            # with its causes, which the log shows too
-            shown = "".join(traceback.format_exception(ex))
-            if not any(secret in shown for secret in _secrets(config)):
-                raise
-            if isinstance(ex, ToolError):
-                raise ToolError(_redact(str(ex), config)) from None
-            raise RuntimeError(
-                f"MCP server {config.name!r} failed: {_redacted_error(ex, config)}"
-            ) from None
+            error = ex
+        # raised out here so that an error replaced by another isn't its context
+        raise _redact_exception(error, config, {})
 
     definition.tool = execute
     return definition.as_tool()
+
+
+def _redact_exception(
+    ex: BaseException, config: MCPServerConfigHTTP, done: dict[int, BaseException]
+) -> BaseException:
+    """`ex` with credentials taken out of its text, and of the errors it leads to.
+
+    That is its causes, its context and a group's members, each found in `done`
+    if already seen. They are changed in place, which keeps everything else about
+    them (a limit error's `source` says who handles it). One whose text can't be
+    changed is replaced by another of its type.
+    """
+    if id(ex) in done:
+        return done[id(ex)]
+    done[id(ex)] = new = _redact_text(ex, config)
+    if isinstance(new, BaseExceptionGroup):
+        members = [_redact_exception(e, config, done) for e in new.exceptions]
+        message = _redact(new.message, config)
+        if message != new.message or any(
+            member is not e for member, e in zip(members, new.exceptions, strict=True)
+        ):
+            # both are read-only
+            done[id(ex)] = new = _like(ex, _new_group(type(new), message, members))
+    if new.__cause__ is not None:
+        suppressed = new.__suppress_context__
+        new.__cause__ = _redact_exception(new.__cause__, config, done)
+        new.__suppress_context__ = suppressed
+    if new.__context__ is not None:
+        new.__context__ = _redact_exception(new.__context__, config, done)
+    return new
+
+
+def _redact_text(ex: BaseException, config: MCPServerConfigHTTP) -> BaseException:
+    """`ex` with credentials taken out of its own text, or a replacement for it."""
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact(value, config)
+        shown = repr(value)
+        return value if _redact(shown, config) == shown else _redact(shown, config)
+
+    attributes = vars(ex)
+    for name, value in attributes.items():
+        # such as the `message` of a ToolError, which is what the model is shown
+        if isinstance(value, str):
+            attributes[name] = clean(value)
+    if "__notes__" in attributes:
+        attributes["__notes__"] = [clean(note) for note in ex.__notes__]
+    if isinstance(ex, BaseExceptionGroup):
+        return ex
+    args = tuple(clean(arg) for arg in ex.args)
+    if args != ex.args:
+        ex.args = args
+    text = str(ex)
+    redacted = _redact(text, config)
+    if redacted == text:
+        return ex
+    # the text comes from somewhere else, such as an OSError's `filename`
+    return _like(ex, _new_error(type(ex), redacted))
+
+
+def _like(ex: BaseException, new: BaseException) -> BaseException:
+    """`new`, with the attributes, history and traceback of `ex`."""
+    vars(new).update(vars(ex))
+    new.__cause__ = ex.__cause__
+    new.__context__ = ex.__context__
+    new.__suppress_context__ = ex.__suppress_context__
+    return new.with_traceback(ex.__traceback__)
+
+
+def _new_error(error_type: type[BaseException], text: str) -> BaseException:
+    """An error that shows `text`, of a subclass of `error_type`.
+
+    Made without `__init__`, whose arguments aren't known. A type that can't be
+    subclassed (pydantic's `ValidationError`) gives way to its nearest base.
+    """
+    for base in error_type.__mro__:
+        if not issubclass(base, BaseException):
+            continue
+        members = {
+            "__module__": base.__module__,
+            "__qualname__": base.__qualname__,
+            "__str__": lambda self: text,
+            "__repr__": BaseException.__repr__,
+        }
+        try:
+            subclass: Any = type(base.__name__, (base,), members)
+            new: BaseException = subclass.__new__(subclass, text)
+        except Exception:
+            continue
+        new.args = (text,)
+        return new
+    return RuntimeError(text)
+
+
+def _new_group(
+    group_type: type[BaseExceptionGroup[Any]],
+    message: str,
+    members: list[BaseException],
+) -> BaseException:
+    try:
+        return group_type.__new__(group_type, message, members)
+    except Exception:
+        # a subclass with arguments of its own
+        return BaseExceptionGroup(message, members)
 
 
 def _allowed(tools: list[Tool], config: MCPServerConfigHTTP) -> list[Tool]:
@@ -319,12 +419,50 @@ def _redacted_error(error: BaseException, config: MCPServerConfigHTTP) -> str:
 
 
 def _redact(text: str, config: MCPServerConfigHTTP) -> str:
-    # URLs first, however the client re-encoded them: all but the host may be secret
-    text = re.sub(r"(://)[^/\s'\"@]+@", r"\1***@", text)
-    text = re.sub(r"(://[^/?#\s'\"]*)[/?#][^\s'\"]+", r"\1/***", text)
+    # before the URLs, whose end can't be told if one holds a space
     for secret in sorted(_secrets(config), key=len, reverse=True):
         text = text.replace(secret, "***")
-    return text
+    return _redact_urls(text, config)
+
+
+def _redact_urls(text: str, config: MCPServerConfigHTTP) -> str:
+    """`text`, with what may be secret taken out of the URLs in it.
+
+    A credential in a URL is found here however short it is and however the
+    client encoded it. For a URL on the server's host, or one that shares a part
+    with the server's (a redirect), that is everything after the host. Another
+    URL keeps its path, which may be what the error is about.
+    """
+    parts = _split_url(config.url)
+    host = parts.hostname if parts is not None else None
+    own_words = (
+        _url_words("/".join([parts.path, parts.query, parts.fragment]))
+        if parts is not None
+        else set()
+    )
+
+    def redact(match: re.Match[str]) -> str:
+        netloc, rest = match.groups()
+        _, at, location = netloc.rpartition("@")
+        shown = f"://{'***@' if at else ''}{location}"
+        path = re.split(r"[?#]", rest, maxsplit=1)[0]
+        found = _split_url(f"http://{location}")
+        if len(rest) > 1 and (
+            found is None
+            or found.hostname == host
+            or "***" in path
+            or _url_words(rest) & own_words
+        ):
+            return f"{shown}/***"
+        return shown + path + ("?***" if len(rest) > len(path) + 1 else "")
+
+    return _URL_RE.sub(redact, text)
+
+
+def _url_words(rest: str) -> set[str]:
+    """The decoded parts of a URL's path, query and fragment."""
+    words = (unquote_plus(w).strip(".,:;()<>[]") for w in re.split(r"[/?#&=]", rest))
+    return {word for word in words if word}
 
 
 def _secrets(config: MCPServerConfigHTTP) -> set[str]:
@@ -332,8 +470,8 @@ def _secrets(config: MCPServerConfigHTTP) -> set[str]:
 
     Whole header values and each word of them (`Bearer <token>` quoted as
     the token alone), the URL's user, password, query and fragment, each value
-    in those two, and long parts of its path, percent-encoded or not, each also
-    as Python would escape it (a trailing newline quoted as a
+    in those two, and parts of its path that aren't short words, percent-encoded
+    or not, each also as Python would escape it (a trailing newline quoted as a
     backslash and `n` in an HTTP client's complaint about a header value).
     """
     pieces: list[str] = []
@@ -342,17 +480,28 @@ def _secrets(config: MCPServerConfigHTTP) -> set[str]:
     parts = _split_url(config.url)
     if parts is not None:
         in_url = [parts.username or "", parts.password or ""]
+        in_url.append(parts.netloc.rpartition("@")[0])
         for parameters in (parts.query, parts.fragment):
             in_url.append(parameters)
             for parameter in parameters.split("&"):
                 in_url += parameter.split("=", 1)[1:]
-        # a shorter part is more likely an ordinary word (`/mcp`)
-        in_url += [part for part in parts.path.split("/") if len(part) >= 16]
-        pieces += [
-            form
-            for piece in in_url
-            for form in (piece, unquote(piece), unquote_plus(piece))
+        # a short part without a digit is more likely an ordinary word (`/tools`)
+        in_url += [
+            part
+            for part in parts.path.split("/")
+            if len(part) >= 6 or re.search(r"\d", part)
         ]
+        for piece in in_url:
+            decoded = unquote(piece)
+            pieces += [
+                piece,
+                decoded,
+                unquote_plus(piece),
+                quote(decoded, safe=""),
+                quote_plus(decoded),
+                # what HTTP clients leave alone in a query
+                quote(decoded, safe="!$&'()*+,;=:/?@"),
+            ]
     secrets: set[str] = set()
     for piece in pieces:
         # too short to be a credential, and would garble the text

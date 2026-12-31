@@ -1,3 +1,4 @@
+import importlib
 import subprocess
 import tomllib
 from pathlib import Path
@@ -12,6 +13,7 @@ from inspect_ai.tool import (
     Tool,
     tool,
 )
+from inspect_ai.util import OutputLimitExceededError
 from inspect_swe import grok_build
 from inspect_swe._grok_build import host_mcp
 from inspect_swe._grok_build.config import (
@@ -94,6 +96,11 @@ def test_side_effects_are_off() -> None:
     for sources in config["compat"].values():
         assert sources and not any(sources.values())
     assert "skills" not in config and "mcp_servers" not in config
+
+    # a project's .cursor/cli.json could otherwise block every tool call
+    requirements = tomllib.loads(grok_requirements_toml([]))
+    for written in (config, requirements):
+        assert written["features"]["cursor_project_policy"] is False
 
 
 MCP_SERVERS: list[MCPServerConfig] = [
@@ -264,6 +271,7 @@ def test_environment_isolates_state_and_holds_no_credentials(
             "GROK_AGENT_HOST_RUNTIME_DIR": "/root/.grok/runtime",
             "GROK_DISABLE_AUTOUPDATER": "0",
             "GROK_GOAL": "1",
+            "GROK_CURSOR_PROJECT_POLICY": "true",
             BRIDGE_KEY_ENV: "real-key",
         },
     )
@@ -275,6 +283,7 @@ def test_environment_isolates_state_and_holds_no_credentials(
             "GROK_HOME": "/tmp/g/home",
             "GROK_AGENT_HOST_RUNTIME_DIR": "/tmp/g/runtime",
             "GROK_DISABLE_AUTOUPDATER": "1",
+            "GROK_CURSOR_PROJECT_POLICY": "0",
             "DISABLE_TELEMETRY": "1",
             "DISABLE_ERROR_REPORTING": "1",
             BRIDGE_KEY_ENV: "sk-none",
@@ -290,6 +299,7 @@ def test_environment_keeps_the_sandbox_image_from_undoing_the_config() -> None:
     for harness in ("CLAUDE", "CURSOR", "CODEX"):
         for source in ("SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS", "SESSIONS"):
             assert env[f"GROK_{harness}_{source}_ENABLED"] == "0"
+    assert env["GROK_CURSOR_PROJECT_POLICY"] == "0"
     # without this the CLI deletes the policy files
     assert env["GROK_MANAGED_CONFIG"] == "0"
     assert env["GROK_CONFIG"] == env["GROK_CONFIG_PATH"] == env["GROK_AGENT"] == ""
@@ -385,3 +395,29 @@ def test_bad_options_fail_at_construction(kwargs: dict[str, Any], match: str) ->
 def test_unsupported_mcp_config_type_is_an_error() -> None:
     with pytest.raises(ValueError, match="Unsupported MCP server config type"):
         grok_build(mcp_servers=[MCPServerConfig(type="http", name="x")])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError(),
+        IsADirectoryError(),
+        OutputLimitExceededError("100 MiB", None),
+    ],
+)
+async def test_an_unreadable_policy_file_is_only_a_warning(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """The agent can replace the file with anything, after it has answered."""
+    # the package's own name for the module is the function in it
+    module = importlib.import_module("inspect_swe._grok_build.grok_build")
+    warnings: list[str] = []
+    monkeypatch.setattr(module, "warn_once", lambda _, text: warnings.append(text))
+
+    class Sandbox:
+        async def read_file(self, path: str, user: str | None) -> str:
+            raise error
+
+    await module._check_requirements_kept(Sandbox(), "/r", "expected", None)
+    [warning] = warnings
+    assert "requirements.toml was changed or removed" in warning

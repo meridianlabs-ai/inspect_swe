@@ -33,7 +33,7 @@ from inspect_ai.tool import (
     install_skills,
     read_skills,
 )
-from inspect_ai.util import SandboxEnvironment, store
+from inspect_ai.util import OutputLimitExceededError, SandboxEnvironment, store
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox import ExecRemoteAwaitableOptions
 
@@ -491,7 +491,13 @@ async def _check_requirements_kept(
     """
     try:
         kept = await sandbox.read_file(path, user=user) == expected
-    except (FileNotFoundError, PermissionError, UnicodeDecodeError):
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        PermissionError,
+        UnicodeDecodeError,
+        OutputLimitExceededError,
+    ):
         kept = False
     if not kept:
         warn_once(

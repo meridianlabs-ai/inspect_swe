@@ -63,6 +63,8 @@ The model calls every MCP tool, including bridged tools, through one {{< meta ag
 
 Server names must be unique, including across `bridged_tools`, and may only contain ASCII letters, numbers, hyphens and underscores.
 
+{{< meta agent_name >}} expands `${VAR}` and `${VAR:-default}` in the `command`, `args`, `env` and `url` of a server it starts or connects to itself, using its own environment in the sandbox. This also applies to a shell snippet passed in `args`. Write `$VAR` there for a variable the shell should expand. Nothing is expanded for a server connected from the host.
+
 ### Credentials
 
 {{< meta agent_name >}}'s own tools run as the same user as the CLI, so the model can read anything the CLI is given inside the sandbox. Credentials for MCP servers are kept out of it as follows:

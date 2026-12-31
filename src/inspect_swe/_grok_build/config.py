@@ -65,6 +65,9 @@ _FIXED_CONFIG: dict[str, Any] = {
         "title_refresh": False,
         "session_recap": False,
         "turn_summary": False,
+        # Undocumented (checked with 2.0.31). A project's .cursor/cli.json can
+        # deny tool calls, and a malformed one blocks them all.
+        "cursor_project_policy": False,
     },
 }
 
@@ -78,6 +81,7 @@ _FIXED_ENV = (
             "BACKEND_SEARCH",
             "CAMPAIGNS",
             "CLOUD_AGENTS",
+            "CURSOR_PROJECT_POLICY",
             "ERROR_REPORTING",
             "EXTERNAL_OTEL",
             "FEEDBACK_ENABLED",

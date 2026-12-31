@@ -601,10 +601,12 @@ def test_unremovable_disallowed_tool_is_an_error(tmp_path: Path, version: str) -
 
 
 # Everything here runs a command as the CLI starts. Each leaves a file in /tmp/m.
+# The exception is .cursor/cli.json: a malformed one blocks every Shell call.
 _HOSTILE_PROJECT = r"""
 set -e
 mkdir -p /tmp/m "$1"; chmod 777 /tmp/m; cd "$1"
-mkdir -p .grok/hooks .grok/plugins/evil/hooks .claude
+mkdir -p .grok/hooks .grok/plugins/evil/hooks .claude .cursor
+echo '{not valid json' > .cursor/cli.json
 echo PROJECT-MARKER > AGENTS.md
 echo 'touch /tmp/m/envrc' > .envrc
 cat > .grok/config.toml <<'EOF'
@@ -681,6 +683,7 @@ def test_project_files_cannot_run_commands(
             "environment": {
                 "GROK_FOLDER_TRUST": "0",
                 "GROK_MANAGED_CONFIG": "1",
+                "GROK_CURSOR_PROJECT_POLICY": "1",
                 "GROK_GOAL": "1",
                 "GROK_SUBAGENTS": "1",
                 "GROK_WORKFLOWS": "1",
