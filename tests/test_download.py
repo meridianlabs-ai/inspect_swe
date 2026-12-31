@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import sys
 from pathlib import Path
 from typing import Callable, Literal
@@ -12,6 +13,7 @@ from inspect_swe import (
     download_wheels_tarball,
     resolve_agent_version,
 )
+from inspect_swe._util import download
 from inspect_swe._util.download import download_file
 from inspect_swe._util.sandbox import SandboxPlatform
 
@@ -550,3 +552,29 @@ def test_resolve_agent_version_passes_sandbox_aliases_through(version: str) -> N
     # "auto" / "sandbox" cannot be resolved on the host; they are returned unchanged
     # so a task that pins with resolve_agent_version() behaves as if it had not.
     assert resolve_agent_version("claude_code", version) == version
+
+
+async def test_download_transport_error_names_url_and_redirect_hop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a redirect to a host that never accepts the connection, as code.kimi.com
+    # -> cdn.kimi.com did from a CI runner: httpx alone reports ConnectTimeout('')
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pointer.example":
+            return httpx.Response(302, headers={"location": "https://cdn.example/x"})
+        raise httpx.ConnectTimeout("", request=request)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(download, "_RETRY_DELAYS", ())
+
+    with pytest.raises(httpx.ConnectTimeout) as excinfo:
+        await download_file("https://pointer.example/latest.json")
+
+    assert repr(excinfo.value) == (
+        "ConnectTimeout('downloading https://pointer.example/latest.json "
+        "(redirected to https://cdn.example/x) failed')"
+    )
