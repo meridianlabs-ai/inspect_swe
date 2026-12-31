@@ -68,8 +68,10 @@ async def download_file(url: str) -> bytes:
 
 
 def _transport_error_message(url: str, ex: httpx.TransportError) -> str:
+    # name only the redirect hop's host: GitHub release downloads redirect to
+    # a signed URL whose query must not reach logs
     failed = ex.request.url
-    target = url if failed == url else f"{url} (redirected to {failed})"
+    target = url if failed == url else f"{url} (redirected to {failed.host})"
     return f"downloading {target} failed" + (f": {ex}" if str(ex) else "")
 
 

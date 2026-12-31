@@ -561,7 +561,9 @@ async def test_download_transport_error_names_url_and_redirect_hop(
     # -> cdn.kimi.com did from a CI runner: httpx alone reports ConnectTimeout('')
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "pointer.example":
-            return httpx.Response(302, headers={"location": "https://cdn.example/x"})
+            return httpx.Response(
+                302, headers={"location": "https://cdn.example/x?sig=SECRET"}
+            )
         raise httpx.ConnectTimeout("", request=request)
 
     monkeypatch.setattr(
@@ -576,5 +578,6 @@ async def test_download_transport_error_names_url_and_redirect_hop(
 
     assert repr(excinfo.value) == (
         "ConnectTimeout('downloading https://pointer.example/latest.json "
-        "(redirected to https://cdn.example/x) failed')"
+        "(redirected to cdn.example) failed')"
     )
+    assert "SECRET" not in repr(excinfo.value)
