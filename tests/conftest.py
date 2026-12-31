@@ -294,6 +294,7 @@ def run_example(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "kimi_code",
         "mini_swe_agent",
         "opencode",

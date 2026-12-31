@@ -41,6 +41,7 @@ from inspect_swe import (
     codex_cli,
     deepseek_harness,
     gemini_cli,
+    grok_build,
     kimi_code,
     mini_swe_agent,
     opencode,
@@ -424,6 +425,7 @@ async def test_readiness_probe_connects_as_the_member() -> None:
     [
         (gemini_cli, "gemini_cli()"),
         (opencode, "opencode()"),
+        (grok_build, "grok_build()"),
         (kimi_code, "kimi_code()"),
         (deepseek_harness, "deepseek_harness()"),
         (mini_swe_agent, "mini_swe_agent()"),

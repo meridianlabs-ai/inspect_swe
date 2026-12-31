@@ -5,7 +5,7 @@ subtitle: Software Engineering Agents for Inspect AI
 
 ## Overview
 
-The `inspect_swe` package makes software engineering agents like [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview), [Codex CLI](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [Kimi Code](https://github.com/MoonshotAI/kimi-code), [OpenCode](https://github.com/anomalyco/opencode), [Mini SWE Agent](https://github.com/SWE-agent/mini-swe-agent), [Pi](https://github.com/earendil-works/pi), and [Freehand](https://pypi.org/project/freehand-ai/) available as standard Inspect agents. For example, here we use the `claude_code()` agent as the solver in an Inspect task:
+The `inspect_swe` package makes software engineering agents like [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview), [Codex CLI](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Grok Build](https://x.ai/cli), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [Kimi Code](https://github.com/MoonshotAI/kimi-code), [OpenCode](https://github.com/anomalyco/opencode), [Mini SWE Agent](https://github.com/SWE-agent/mini-swe-agent), [Pi](https://github.com/earendil-works/pi), and [Freehand](https://pypi.org/project/freehand-ai/) available as standard Inspect agents. For example, here we use the `claude_code()` agent as the solver in an Inspect task:
 
 ``` python
 from inspect_ai import Task, task
@@ -44,6 +44,7 @@ Then, try out one or more of the available agents:
 | [`codex_cli()`](codex_cli.qmd) | OpenAI's terminal-based coding agent [Codex CLI](https://github.com/openai/codex) |
 | [`deepseek_harness()`](deepseek_harness.qmd) | DeepSeek's open-source agent harness [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) |
 | [`gemini_cli()`](gemini_cli.qmd) | Google's open-source AI agent [Gemini CLI](https://github.com/google-gemini/gemini-cli) |
+| [`grok_build()`](grok_build.qmd) | SpaceXAI's terminal-based coding agent [Grok Build](https://x.ai/cli) |
 | [`kimi_code()`](kimi_code.qmd) | Moonshot AI's terminal-based coding agent [Kimi Code](https://github.com/MoonshotAI/kimi-code) |
 | [`opencode()`](opencode.qmd) | Provider-independent terminal-based coding agent. |
 | [`mini_swe_agent()`](mini_swe_agent.qmd) | SWE-agent's minimal 100-line agent. |
@@ -58,7 +59,7 @@ Then, try out one or more of the available agents:
 
 An adversarial model is one that may try to bypass controls, tamper with evidence, or manipulate the evaluation (for example, a model without safeguards in a cyber evaluation). Inspect SWE agents run inside the sandbox, so if you are evaluating one, keep the following in mind:
 
--   **Web search is on by default.** Most agents let the model use the provider's web search. It runs at the provider, so it works even when the sandbox has no network and is not reviewed by tool approval policies. Turn it off with `claude_code(disallowed_tools=["WebSearch"])`, `codex_cli(web_search="disabled")`, or `gemini_cli(web_search=False)`. `kimi_code()` and `opencode()` have no option to turn it off. `antigravity()` has no option either, but it only offers the model its MCP tools, so the model can't use web search.
+-   **Web search is on by default.** Most agents let the model use the provider's web search. It runs at the provider, so it works even when the sandbox has no network and is not reviewed by tool approval policies. Turn it off with `claude_code(disallowed_tools=["WebSearch"])`, `codex_cli(web_search="disabled")`, or `gemini_cli(web_search=False)`. `kimi_code()` and `opencode()` have no option to turn it off. `grok_build()` always turns it off. `antigravity()` has no option either, but it only offers the model its MCP tools, so the model can't use web search.
 
 -   **By default, any process in the sandbox can call the model bridge.** Inspect can't tell the agent apart from other processes in the sandbox. A framework that runs each agent as its own sandbox user (such as [Inspect Swarm](https://github.com/meridianlabs-ai/inspect_swarm)) can limit the bridge to that user. The bridge still can't tell apart processes running as that user, and root can act as any user.
 

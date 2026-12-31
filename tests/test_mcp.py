@@ -66,6 +66,14 @@ def test_deepseek_harness_mcp() -> None:
     )
 
 
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+def test_grok_build_mcp() -> None:
+    # Grok Build calls every MCP tool through one dispatcher
+    check_mcp("grok_build", "anthropic/claude-sonnet-5-5", "CallMcpTool")
+
+
 # A stdio MCP server that takes 4 s to start, longer than Kimi Code's default
 # 2 s wait for MCP discovery before its first model request.
 _SLOW_MCP_SERVER = """
@@ -131,7 +139,12 @@ def test_kimi_code_first_request_waits_for_slow_mcp_server() -> None:
 
 def check_mcp(
     agent: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "gemini_cli", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "grok_build",
+        "opencode",
     ],
     model: str,
     expected_tool: str | None,

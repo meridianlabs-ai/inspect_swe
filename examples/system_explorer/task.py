@@ -10,6 +10,7 @@ from inspect_swe import (
     deepseek_harness,
     freehand,
     gemini_cli,
+    grok_build,
     kimi_code,
     mini_swe_agent,
     opencode,
@@ -25,6 +26,7 @@ def system_explorer(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "kimi_code",
         "mini_swe_agent",
         "opencode",
@@ -43,6 +45,8 @@ def system_explorer(
             solver = freehand()
         case "gemini_cli":
             solver = gemini_cli()
+        case "grok_build":
+            solver = grok_build()
         case "kimi_code":
             solver = kimi_code()
         case "mini_swe_agent":

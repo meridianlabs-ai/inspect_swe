@@ -59,6 +59,14 @@ def test_deepseek_harness_attempts(sandbox: str) -> None:
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_grok_build_attempts(sandbox: str) -> None:
+    check_attempts("grok_build", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_freehand_attempts_anthropic(sandbox: str) -> None:
     check_attempts("freehand", "anthropic/claude-sonnet-5-5", sandbox)
 
@@ -86,6 +94,7 @@ def check_attempts(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "mini_swe_agent",
         "opencode",
     ],

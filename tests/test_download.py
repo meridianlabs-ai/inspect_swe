@@ -114,6 +114,20 @@ def test_cached_agent_binaries_lists_kimi_code(tmp_path: Path) -> None:
     assert [(b.agent, b.version) for b in cached] == [("kimi_code", "1.2.3")]
 
 
+def test_cached_agent_binaries_lists_grok_build(tmp_path: Path) -> None:
+    from inspect_swe._grok_build import agentbinary as grok_agentbinary
+
+    with patch.object(grok_agentbinary, "package_cache_dir", return_value=tmp_path):
+        (tmp_path / "grok-build-2.0.31-linux-arm64").write_bytes(b"x")
+        (tmp_path / "grok-build-2.1.0-linux-x64").write_bytes(b"x")
+        cached = cached_agent_binaries("grok_build")
+
+    assert [(b.agent, b.version) for b in cached] == [
+        ("grok_build", "2.1.0"),
+        ("grok_build", "2.0.31"),
+    ]
+
+
 def test_cached_agent_binaries_lists_deepseek_harness(tmp_path: Path) -> None:
     from inspect_swe._deepseek_harness import agentbinary as dsh_agentbinary
 
@@ -141,7 +155,8 @@ def test_resolve_agent_version_rejects_unknown_platform() -> None:
 @pytest.mark.parametrize("version", ["stable", "1.2.3"])
 def test_resolve_agent_version_rejects_unknown_agent(version: str) -> None:
     with pytest.raises(
-        ValueError, match="claude_code, codex_cli, deepseek_harness, kimi_code"
+        ValueError,
+        match="claude_code, codex_cli, deepseek_harness, grok_build, kimi_code",
     ):
         resolve_agent_version("gemini_cli", version)  # type: ignore[arg-type]
 

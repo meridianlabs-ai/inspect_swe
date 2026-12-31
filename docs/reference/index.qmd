@@ -10,6 +10,7 @@ reference: inspect_swe
 ### codex_cli
 ### deepseek_harness
 ### gemini_cli
+### grok_build
 ### opencode
 ### mini_swe_agent
 ### antigravity

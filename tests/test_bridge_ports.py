@@ -27,6 +27,7 @@ from inspect_swe import (
     codex_cli,
     deepseek_harness,
     gemini_cli,
+    grok_build,
     interactive_claude_code,
     interactive_codex_cli,
     interactive_gemini_cli,
@@ -46,6 +47,7 @@ _BRIDGED_AGENTS: list[tuple[str, Callable[[], Agent], str]] = [
         "inspect_swe._deepseek_harness.deepseek_harness",
     ),
     ("gemini_cli", gemini_cli, "inspect_swe._gemini_cli.gemini_cli"),
+    ("grok_build", grok_build, "inspect_swe._grok_build.grok_build"),
     ("kimi_code", kimi_code, "inspect_swe._kimi_code.kimi_code"),
     ("mini_swe_agent", mini_swe_agent, "inspect_swe._mini_swe_agent.mini_swe_agent"),
     ("opencode", opencode, "inspect_swe._opencode.opencode"),
@@ -88,6 +90,8 @@ class _StubSandbox(SandboxEnvironment):
     ) -> ExecResult[str]:
         if cmd and cmd[0] == "mktemp":
             return ExecResult(True, 0, "/tmp/pi-test\n", "")
+        if cmd[:2] == ["sh", "-c"] and "mktemp" in cmd[2]:
+            return ExecResult(True, 0, "/tmp/grok-build-test\n", "")
         if cmd == ["bash", "-c", "pwd"]:
             return ExecResult(True, 0, "/workspace\n", "")
         if cmd == ["bash", "-c", 'echo "$HOME"']:
@@ -259,6 +263,7 @@ def test_all_bridged_agents_allocate_distinct_ports_in_one_sample(
         monkeypatch.setattr(mod, "sandbox_agent_bridge", make_bridge(label))
 
     for mod_name in (
+        "inspect_swe._grok_build.grok_build",
         "inspect_swe._kimi_code.kimi_code",
         "inspect_swe._deepseek_harness.deepseek_harness",
         "inspect_swe._pi.pi",

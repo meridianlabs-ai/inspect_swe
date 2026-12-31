@@ -11,6 +11,7 @@ from inspect_swe import (
     deepseek_harness,
     freehand,
     gemini_cli,
+    grok_build,
     mini_swe_agent,
     opencode,
     pi,
@@ -25,6 +26,7 @@ def multiple_attempts(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "mini_swe_agent",
         "opencode",
         "pi",
@@ -48,6 +50,8 @@ def multiple_attempts(
             solver = freehand(system_prompt=system_prompt, attempts=attempts)
         case "gemini_cli":
             solver = gemini_cli(system_prompt=system_prompt, attempts=attempts)
+        case "grok_build":
+            solver = grok_build(system_prompt=system_prompt, attempts=attempts)
         case "mini_swe_agent":
             solver = mini_swe_agent(system_prompt=system_prompt, attempts=attempts)
         case "opencode":

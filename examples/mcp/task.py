@@ -4,13 +4,25 @@ from inspect_ai import Task, task
 from inspect_ai.dataset import Sample
 from inspect_ai.tool import MCPServerConfigStdio
 from inspect_ai.util import SandboxEnvironmentType
-from inspect_swe import claude_code, codex_cli, deepseek_harness, gemini_cli, opencode
+from inspect_swe import (
+    claude_code,
+    codex_cli,
+    deepseek_harness,
+    gemini_cli,
+    grok_build,
+    opencode,
+)
 
 
 @task
 def mcp_memory(
     agent: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "gemini_cli", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "grok_build",
+        "opencode",
     ] = "claude_code",
     sandbox: SandboxEnvironmentType | None = "docker",
 ) -> Task:
@@ -37,6 +49,8 @@ def mcp_memory(
             )
         case "gemini_cli":
             solver = gemini_cli(system_prompt=system_prompt, mcp_servers=mcp_servers)
+        case "grok_build":
+            solver = grok_build(system_prompt=system_prompt, mcp_servers=mcp_servers)
         case "opencode":
             solver = opencode(system_prompt=system_prompt, mcp_servers=mcp_servers)
 

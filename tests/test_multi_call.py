@@ -243,6 +243,14 @@ def check_deepseek_harness_resumed_turns(model: str, sandbox: str) -> None:
 @skip_if_no_anthropic
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
+def test_grok_build_multi_call(sandbox: str) -> None:
+    check_multi_call("grok_build", "anthropic/claude-sonnet-5-5", sandbox)
+
+
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+@pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_freehand_multi_call_anthropic(sandbox: str) -> None:
     check_multi_call("freehand", "anthropic/claude-sonnet-5-5", sandbox)
 
@@ -270,6 +278,7 @@ def check_multi_call(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "mini_swe_agent",
         "opencode",
     ],
@@ -302,6 +311,10 @@ def check_multi_call(
             assert len(user_messages) == 4
             assert len(assistant_messages) >= 4
         case "gemini_cli":
+            assert len(user_messages) >= 4
+            assert len(assistant_messages) >= 4
+        case "grok_build":
+            # each question is one user turn, after a context message of its own
             assert len(user_messages) >= 4
             assert len(assistant_messages) >= 4
         case "mini_swe_agent":

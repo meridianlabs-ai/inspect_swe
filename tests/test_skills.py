@@ -1,5 +1,7 @@
 from typing import Literal
 
+import pytest
+
 from tests.conftest import (
     run_example,
     skip_if_no_anthropic,
@@ -42,9 +44,21 @@ def test_deepseek_harness_skills() -> None:
     check_skills("deepseek_harness", "anthropic/claude-sonnet-5-5")
 
 
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+def test_grok_build_skills() -> None:
+    check_skills("grok_build", "anthropic/claude-sonnet-5-5")
+
+
 def check_skills(
     agent: Literal[
-        "claude_code", "codex_cli", "deepseek_harness", "gemini_cli", "opencode"
+        "claude_code",
+        "codex_cli",
+        "deepseek_harness",
+        "gemini_cli",
+        "grok_build",
+        "opencode",
     ],
     model: str,
 ) -> None:

@@ -1,0 +1,125 @@
+---
+title: Grok Build
+agent: grok_build
+agent_provider: "SpaceXAI's"
+agent_name: "Grok Build"
+agent_url: "https://x.ai/cli"
+---
+
+{{< include _snippets/agent_intro.md >}}
+
+## Options
+
+The following options are supported for customizing the behavior of the agent:
+
+| Option | Description |
+|------------------------------------|------------------------------------|
+| `system_prompt` | Additional system prompt to append to the default system prompt. |
+| `skills` | Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent. |
+| `mcp_servers` | MCP servers (see [MCP Servers](#mcp-servers) below for details). |
+| `bridged_tools` | Host-side Inspect tools to expose via MCP (see [Bridged Tools](#bridged-tools) below for details). |
+| `mcp_ready_timeout` | Seconds to wait for bridged MCP endpoints to serve tools before the agent launch errors. |
+| `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
+| `model` | Model name to use for agent (defaults to main model for task). |
+| `max_context_size` | Context window to configure for {{< meta agent_name >}}. Defaults to the model's context length from Inspect model metadata; required when that metadata is unavailable. |
+| `model_aliases` | Mapping of model names to models. |
+| `filter` | Filter for intercepting bridged model requests. |
+| `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
+| `disallowed_tools` | Built-in tools to remove (see [Tools](#tools) below for details). |
+| `cwd` | Working directory for the {{< meta agent_name >}} session. |
+| `env` | Environment variables to set for {{< meta agent_name >}}. These are visible to the agent. |
+| `user` | Sandbox user to run {{< meta agent_name >}} as. |
+| `sandbox` | Name of the sandbox environment to use. |
+| `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details). |
+| `debug` | Trace the CLI's output. |
+
+: {tbl-colwidths=\[25,75\]}
+
+For example, here we specify a custom system prompt:
+
+``` python
+{{< meta agent >}}(
+    system_prompt="You are an ace system researcher."
+)
+```
+
+## Tools {#tools}
+
+{{< meta agent_name >}} runs with its shell, file and search tools, without permission prompts. Sub-agents, workflows, goals, memory, web search and web fetch are turned off.
+
+Use `disallowed_tools` to remove built-in tools by the name shown to the model:
+
+``` python
+{{< meta agent >}}(disallowed_tools=["Shell"])
+```
+
+{{< meta agent_name >}} reports a name that removes nothing only when it exits, so a misspelled name raises an error after the first run ends. The file editing tools are linked: removing `EditNotebook` also removes `StrReplace`, `Write` and `Delete`.
+
+{{< include _snippets/agent_mcp_servers.md >}}
+
+Web search is turned off in {{< meta agent_name >}}, so leave that part of the example's system prompt out.
+
+The model calls every MCP tool, including bridged tools, through one {{< meta agent_name >}} tool named `CallMcpTool`. In the transcript the server and tool are in that call's arguments. Approval policies see a bridged tool under its own name, but see tools from `mcp_servers` as `CallMcpTool`.
+
+Server names must be unique, including across `bridged_tools`, and may only contain ASCII letters, numbers, hyphens and underscores.
+
+### Credentials
+
+{{< meta agent_name >}}'s own tools run as the same user as the CLI, so the model can read anything the CLI is given inside the sandbox. Credentials for MCP servers are kept out of it as follows:
+
+- **An HTTP server that carries a credential is connected from the host.** That is a server with `headers`, or with a user, password, query string or fragment in its URL. Inspect connects to it from the host process and serves its tools through the model bridge, under the same server and tool names. The server has to be reachable from the host, and the `mcp` package must be installed there. Approval policies see its tools under their own names, as for bridged tools.
+- **A token in the path of a URL is not detected.** The URL of a server such as `https://example.com/s/<token>/mcp` is written to the sandbox. Set `headers={}` on the server to have it connected from the host too.
+- **A stdio server with a credential is rejected.** It runs inside the sandbox, so there is nowhere to hide one. A server whose `command`, `env` or `args` look like they carry a credential raises an error that names the setting, never its value. Serve tools that need a credential from the host with `bridged_tools`.
+- **Everything else is visible to the model.** This includes the URL of a server without credentials, and a stdio server's command, arguments and `env`. The stdio check goes by name and shape and is not a guarantee, so keep secrets out of those fields.
+
+Servers connected from the host can be limited to some of their tools with `tools=[...]`. The others must expose all of their tools: {{< meta agent_name >}} has no tool allowlist per server, so a `tools` list on one is an error.
+
+{{< include _snippets/agent_bridged_tools.md >}}
+
+## How Grok Build Runs
+
+The agent sends OpenAI Chat Completions requests to the Inspect bridge. No xAI account or login is used, and only a dummy key is placed in the sandbox.
+
+The CLI's configuration, sessions and runtime are kept in a new directory under `/tmp`, readable only by the user the agent runs as. An existing `~/.grok` is neither read nor written. The configuration turns off auto-update, telemetry, error reporting, and the loading of Claude, Cursor and Codex settings. 
+{{< meta agent_name >}} reads the project's own `AGENTS.md`. It does not start MCP servers or run hooks that the project defines, including those in the project's plugins, and does not load `.envrc`. Only the servers from `mcp_servers` and `bridged_tools` are available. Other project settings still apply: skills and rules, and the `[env]` and `[permission]` sections of `.grok/config.toml`. If the sandbox image has an `/etc/grok/requirements.toml`, its settings apply too.
+
+If the model leaves a background shell running, such as a development server, {{< meta agent_name >}} waits up to 10 minutes after its answer and then stops the shell.
+
+A prompt that starts with one of {{< meta agent_name >}}'s own slash commands, such as `/context` or `/compact`, is run by the CLI and never reaches the model, so the sample ends without an answer. Text before the command avoids this. Other prompts that start with a slash, such as a file path, are sent as usual.
+
+Later turns and attempts resume the same session, so the agent keeps its history. An agent instance can't take over a conversation it didn't start: running a new instance on messages that already contain an assistant response is an error.
+
+{{< meta agent_name >}} makes one extra model call to name each session, and another when it compacts its context. These use the agent's model, count toward usage and limits, and are classified as utility calls (see [Sub-Agent Context](sub-agent-context.qmd)). In the transcript the naming call has a span of its own, `session title`.
+
+Centaur mode, Inspect checkpoints, sandbox identity scopes, stdio MCP servers with credentials, and an interactive (ACP) variant are not supported.
+
+## Installation
+
+{{< meta agent_name >}} 2.0.0 or later is required. The sandbox image must provide Bash and glibc 2.28 or later (e.g. Debian 10 or Ubuntu 20.04). Alpine and other musl-based images are not supported and fail when the version is resolved.
+
+By default, the agent will download the current version of {{< meta agent_name >}} and copy it to the sandbox. The sandbox needs no network access. The binary is large (over 300 MB) and unpacks its runtime into `/tmp` for each agent instance, so allow about 700 MB of disk per sample. You can override the version using the `version` option:
+
+| Option | Description |
+|------------------------------------|------------------------------------|
+| `"auto"` | Use any available version of {{< meta agent_name >}} in the sandbox, otherwise download the current version. |
+| `"sandbox"` | Use the version of {{< meta agent_name >}} in the sandbox (raises `RuntimeError` if not available in the sandbox). |
+| `"stable"`, `"latest"` | Download and use the current version. |
+| `"x.x.x"` | Download and use a specific version number. |
+
+: {tbl-colwidths=\[25,75\]}
+
+`cached_agent_binaries()` lists a downloaded prerelease such as `2.1.0-beta.1` under its release number, `2.1.0`.
+
+For offline evaluations, either pre-install `grok` in the sandbox image and use `version="sandbox"`, or download a specific version into the cache and then name it:
+
+``` python
+# download the agent binary during installation/configuration
+download_agent_binary("{{< meta agent >}}", "2.0.31", "linux-x64")
+
+# reference that version in your task (no download will occur)
+{{< meta agent >}}(version="2.0.31")
+```
+
+{{< include _snippets/agent_binary_provenance.md >}}
+
+{{< include _snippets/agent_troubleshooting.md >}}
