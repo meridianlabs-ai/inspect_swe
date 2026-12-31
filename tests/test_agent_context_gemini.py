@@ -20,6 +20,7 @@ from inspect_ai.agent import AgentBridgeContext, current_agent_bridge_context
 from inspect_ai.agent._bridge.context import bridged_request_scope
 from inspect_ai.model import (
     ChatMessage,
+    ChatMessageSystem,
     ChatMessageUser,
     GenerateConfig,
     get_model,
@@ -239,6 +240,22 @@ def test_gemini_primary_alias_targets_are_concrete_slugs() -> None:
 
 def _canonical(model: str) -> str:
     return get_model(model).canonical_name()
+
+
+@pytest.mark.parametrize("slug", ["model", "haiku"])
+async def test_claude_code_acp_flagged_subagent(slug: str) -> None:
+    models = resolve_claude_code_acp_models(
+        "mockllm/model", haiku_model="mockllm/haiku"
+    )
+    wrapped = build_claude_code_acp_filter(None, models)
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(
+            content="x-anthropic-billing-header: cc_version=2.1.358.694; "
+            "cc_entrypoint=sdk-cli; cc_is_subagent=true;"
+        ),
+        ChatMessageUser(content="Search the repository."),
+    ]
+    assert await _invoke(wrapped, slug, messages) == AgentBridgeContext("subagent")
 
 
 async def test_claude_code_acp_all_distinct_roles_classify_by_slug() -> None:

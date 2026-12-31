@@ -16,10 +16,11 @@ import pytest
 from inspect_ai.agent import AgentBridgeContext
 from inspect_ai.agent._bridge.context import bridged_request_scope
 from inspect_ai.event._model import ModelEvent
-from inspect_ai.model import GenerateConfig, ModelOutput, get_model
+from inspect_ai.model import ContentText, GenerateConfig, ModelOutput, get_model
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageUser,
 )
 from inspect_ai.tool import ToolCall
@@ -29,6 +30,8 @@ from inspect_swe._claude_code.model import resolve_claude_code_models
 
 # Long enough to clear _MIN_PROMPT_LENGTH's substring-match guard.
 _TASK_PROMPT = "Investigate the failing integration test and report the root cause."
+_BILLING = "x-anthropic-billing-header: cc_version=2.1.358.694; cc_entrypoint=sdk-cli;"
+_MARKED = f"{_BILLING} cc_is_subagent=true;"
 
 
 class _TranscriptStub:
@@ -268,6 +271,67 @@ def _classify_as_subagent_by_prompt(
         return _classify(consumer, text=text)
 
 
+@pytest.mark.parametrize("with_header", [True, False])
+@pytest.mark.parametrize("separate_block", [True, False])
+def test_classify_ignores_quoted_subagent_header(
+    monkeypatch: Any, with_header: bool, separate_block: bool
+) -> None:
+    consumer = _consumer(monkeypatch)
+    blocks = ["Example:", _MARKED] if separate_block else [f"Example:\n{_MARKED}"]
+    if with_header:
+        blocks.insert(0, _BILLING)
+    messages: list[ChatMessage] = [ChatMessageSystem(content=b) for b in blocks]
+    messages.append(ChatMessageUser(content="Explain the example."))
+    with bridged_request_scope(consumer._models.presented):
+        context = consumer.classify(get_model("mockllm/model"), messages, [])
+    assert context == AgentBridgeContext("root")
+
+
+@pytest.mark.parametrize("slug", ["model", "opus", "sonnet", "haiku"])
+def test_classify_flagged_subagent_on_main_or_small_fast_model(
+    monkeypatch: Any, caplog: Any, slug: str
+) -> None:
+    """Claude Code 2.1.358 Explore opening, also tried on the small-fast slug."""
+    consumer = _consumer(
+        monkeypatch,
+        opus_model="mockllm/opus",
+        sonnet_model="mockllm/sonnet",
+        haiku_model="mockllm/haiku",
+    )
+    _spawn_pending(consumer, "call_1", _TASK_PROMPT)
+    _spawn_pending(consumer, "call_2", "Summarize the project README.")
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content=_MARKED),
+        ChatMessageSystem(content="You are a file search specialist for Claude Code."),
+        ChatMessageUser(
+            content=[
+                ContentText(text="<system-reminder>...</system-reminder>"),
+                ContentText(text=_TASK_PROMPT),
+            ]
+        ),
+    ]
+    for _ in range(2):
+        with bridged_request_scope(slug):
+            context = consumer.classify(get_model("mockllm/model"), messages, [])
+            assert context == AgentBridgeContext("subagent", subagent_id="call_1")
+            assert consumer.on_start(messages) == "agent-call_1"
+    assert _warnings(caplog) == []
+
+
+def test_main_model_flag_preserves_later_prompt_matching(monkeypatch: Any) -> None:
+    consumer = _consumer(monkeypatch)
+    _spawn_pending(consumer, "call_1", _TASK_PROMPT)
+    model = get_model("mockllm/model")
+    user = ChatMessageUser(content=_TASK_PROMPT)
+    with bridged_request_scope(consumer._models.presented):
+        consumer.classify(model, [ChatMessageSystem(content=_MARKED), user], [])
+    messages: list[ChatMessage] = [ChatMessageSystem(content=_BILLING), user]
+    with bridged_request_scope("some-unrecognized-slug"):
+        context = consumer.classify(model, messages, [])
+        assert context == AgentBridgeContext("subagent", subagent_id="call_1")
+        assert consumer.on_start(messages) == "agent-call_1"
+
+
 def test_subagent_slug_drift_ignores_main_thread_requests(
     monkeypatch: Any, caplog: Any
 ) -> None:
@@ -497,6 +561,45 @@ def _spawn_typed(
             config=GenerateConfig(),
             output=ModelOutput.from_message(message),
         )
+    )
+
+
+@pytest.mark.parametrize("opening", [_TASK_PROMPT, f"Please delegate: {_TASK_PROMPT}"])
+def test_fork_does_not_borrow_another_subagents_identity(
+    monkeypatch: Any, opening: str
+) -> None:
+    consumer = _consumer(monkeypatch)
+    directive = "Summarize the project README."
+    _spawn_typed(consumer, "a", _TASK_PROMPT, "Explore")
+    _spawn_typed(consumer, "b", directive, "fork")
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content=_MARKED),
+        ChatMessageUser(content=opening),
+        ChatMessageAssistant(content="Starting a fork."),
+        ChatMessageUser(content=f"Your directive: {directive}"),
+    ]
+    with bridged_request_scope(consumer._models.presented):
+        context = consumer.classify(get_model("mockllm/model"), messages, [])
+        assert context == AgentBridgeContext("subagent")
+        assert consumer.on_start(messages) == consumer.outer_span_id
+
+
+def test_unmarked_subagent_keeps_its_id_when_later_text_quotes_another(
+    monkeypatch: Any,
+) -> None:
+    consumer = _consumer(monkeypatch)
+    other = "Summarize the project README."
+    _spawn_typed(consumer, "a", _TASK_PROMPT, "Explore")
+    _spawn_typed(consumer, "b", other, "general-purpose")
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content=_TASK_PROMPT),
+        ChatMessageAssistant(content="Looking."),
+        ChatMessageUser(content=f"Reminder: {other}"),
+    ]
+    with bridged_request_scope(consumer._models.subagent):
+        context = consumer.classify(get_model("mockllm/model"), messages, [])
+    assert context == AgentBridgeContext(
+        "subagent", subagent_id="a", subagent_type="Explore"
     )
 
 
