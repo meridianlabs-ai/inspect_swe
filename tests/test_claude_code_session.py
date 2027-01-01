@@ -47,6 +47,7 @@ class ClaudeSandbox:
         self.sandbox.exec.side_effect = self.exec
         self.sandbox.exec_remote.side_effect = self.exec_remote
         self.launches: list[list[str]] = []
+        self.launch_inputs: list[str | bytes | None] = []
         self.launch_envs: list[dict[str, str]] = []
         self.bridge_filter: ModelFilter
         self.claude_help = ""
@@ -60,15 +61,23 @@ class ClaudeSandbox:
         self,
         cmd: list[str],
         *,
-        cwd: str,
         user: str | None,
-        env: dict[str, str] | None,
+        input: str | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecResult[str]:
         if cmd[-1].endswith(" --help"):
             return ExecResult(True, 0, self.claude_help, "")
+        if cmd[-1] == "--version":
+            return ExecResult(True, 0, "2.1.351 (Claude Code)\n", "")
         sandbox_env = {"HOME": str(self.cwd / "default home")} | (env or {})
         result = subprocess.run(
-            cmd, cwd=cwd, env=sandbox_env, capture_output=True, text=True
+            cmd,
+            cwd=cwd,
+            env=sandbox_env,
+            input=input,
+            capture_output=True,
+            text=True,
         )
         return ExecResult(
             result.returncode == 0, result.returncode, result.stdout, result.stderr
@@ -80,9 +89,17 @@ class ClaudeSandbox:
         options: ExecRemoteStreamingOptions,
         stream: bool,
     ) -> AsyncIterator[ExecOutput]:
-        self.launches.append(cmd[5:])
+        # record the text of each system prompt file in place of its path, as
+        # the adapter deletes the files after the launch
+        self.launches.append(
+            [
+                Path(arg).read_text() if flag.endswith("-prompt-file") else arg
+                for flag, arg in zip(cmd, cmd[1:], strict=False)
+            ]
+        )
+        self.launch_inputs.append(options.input)
         self.launch_envs.append(options.env or {})
-        flag, session_id = cmd[5:7]
+        flag, session_id = cmd[1:3]
         if flag == "--session-id":
             env = self.launch_envs[-1]
             config_dir = env.get("CLAUDE_CONFIG_DIR") or str(
@@ -213,8 +230,8 @@ async def test_claude_code_resends_original_system_prompt_after_compaction(
         "--resume",
     ]
     for command in claude_sandbox.launches:
-        assert command.count("--append-system-prompt") == 1
-        index = command.index("--append-system-prompt")
+        assert command.count("--append-system-prompt-file") == 1
+        index = command.index("--append-system-prompt-file")
         assert command[index + 1] == "Caller rules\n\nAgent rules"
 
 
@@ -230,8 +247,8 @@ async def test_claude_code_restores_original_system_prompt_from_checkpoint(
 
     [command] = claude_sandbox.launches
     assert command[:2] == ["--resume", SAVED_ID]
-    assert command.count("--append-system-prompt") == 1
-    index = command.index("--append-system-prompt")
+    assert command.count("--append-system-prompt-file") == 1
+    index = command.index("--append-system-prompt-file")
     assert command[index + 1] == "Original rules"
 
 
@@ -371,7 +388,7 @@ async def test_claude_code_checkpoint_restore_preserves_another_samples_retry(
 
     first_b, restored_a, retry_b_launch, next_a = claude_sandbox.launches
     assert restored_a[:2] == next_a[:2] == ["--resume", SAVED_ID]
-    assert "--append-system-prompt" not in restored_a
+    assert "--append-system-prompt-file" not in restored_a
     assert retry_b_launch[:2] == ["--resume", first_b[1]]
 
 
@@ -394,13 +411,13 @@ async def test_claude_code_attaches_to_the_selected_session(
 
     launch, fresh, followup = claude_sandbox.launches
     assert launch[:2] == ["--resume", SAVED_ID]
-    assert launch[-2:] == ["--", "First task"]
+    assert claude_sandbox.launch_inputs[0] == "First task"
     assert fresh[0] == "--session-id"
     assert fresh[1] != SAVED_ID
     assert followup[:2] == ["--resume", fresh[1]]
     for command in claude_sandbox.launches:
-        assert command.count("--append-system-prompt") == 1
-        index = command.index("--append-system-prompt")
+        assert command.count("--append-system-prompt-file") == 1
+        index = command.index("--append-system-prompt-file")
         assert command[index + 1] == "Caller rules\n\nAgent rules"
 
 
@@ -420,13 +437,15 @@ async def test_claude_code_attachment_uses_the_new_callers_instructions(
 
     _, attach, original_turn, attached_turn = claude_sandbox.launches
     for command in (attach, attached_turn):
-        assert command[command.index("--append-system-prompt") + 1] == "Caller rules"
+        assert (
+            command[command.index("--append-system-prompt-file") + 1] == "Caller rules"
+        )
         if snapshot:
             assert command[command.index("--system-prompt-snapshot") + 1] == "off"
         else:
             assert "--system-prompt-snapshot" not in command
     assert "--system-prompt-snapshot" not in original_turn
-    index = original_turn.index("--append-system-prompt")
+    index = original_turn.index("--append-system-prompt-file")
     assert original_turn[index + 1] == "Caller rules\n\nOriginal rules"
 
 
