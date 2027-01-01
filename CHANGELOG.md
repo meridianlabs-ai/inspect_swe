@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.8](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.7...0.3.8) (2027-01-01)
+
+
+### Security
+
+* publish to PyPI only releases made from a merged Release Please PR ([#355](https://github.com/meridianlabs-ai/inspect_swe/issues/355)) ([2ab34a2](https://github.com/meridianlabs-ai/inspect_swe/commit/2ab34a2819bdd05c8990b395dc3e4f621fded631))
+
+
+### Bug Fixes
+
+* kimi_code() keeps tool call ids that are already unique ([#382](https://github.com/meridianlabs-ai/inspect_swe/issues/382)) ([cab9323](https://github.com/meridianlabs-ai/inspect_swe/commit/cab93231dfedfcddad63412cfd7a8dec7de3dea0))
+
 ## [0.3.7](https://github.com/meridianlabs-ai/inspect_swe/compare/0.3.6...0.3.7) (2026-12-29)
 
 
