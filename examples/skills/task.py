@@ -11,6 +11,7 @@ from inspect_swe import (
     codex_cli,
     deepseek_harness,
     gemini_cli,
+    grok_build,
     opencode,
     pi,
 )
@@ -23,6 +24,7 @@ def agent_skills(
         "codex_cli",
         "deepseek_harness",
         "gemini_cli",
+        "grok_build",
         "opencode",
         "pi",
     ] = "claude_code",
@@ -46,6 +48,8 @@ def agent_skills(
             )
         case "gemini_cli":
             solver = gemini_cli(system_prompt=system_prompt, skills=skills, attempts=2)
+        case "grok_build":
+            solver = grok_build(system_prompt=system_prompt, skills=skills, attempts=2)
         case "opencode":
             solver = opencode(system_prompt=system_prompt, skills=skills, attempts=2)
         case "pi":

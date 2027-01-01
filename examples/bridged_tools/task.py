@@ -10,6 +10,7 @@ from inspect_swe import (
     codex_cli,
     deepseek_harness,
     gemini_cli,
+    grok_build,
     kimi_code,
     opencode,
 )
@@ -40,6 +41,7 @@ def bridged_tools_test(
         "codex_cli",
         "deepseek_harness",
         "gemini_cli",
+        "grok_build",
         "kimi_code",
         "opencode",
     ] = "claude_code",
@@ -64,6 +66,10 @@ def bridged_tools_test(
             )
         case "gemini_cli":
             solver = gemini_cli(
+                system_prompt=system_prompt, bridged_tools=bridged_tools
+            )
+        case "grok_build":
+            solver = grok_build(
                 system_prompt=system_prompt, bridged_tools=bridged_tools
             )
         case "kimi_code":

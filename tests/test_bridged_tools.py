@@ -162,6 +162,14 @@ def test_kimi_code_bridged_tools() -> None:
     )
 
 
+@pytest.mark.slow
+@skip_if_no_anthropic
+@skip_if_no_docker
+def test_grok_build_bridged_tools() -> None:
+    # Grok Build calls every MCP tool through one dispatcher
+    check_bridged_tools("grok_build", "anthropic/claude-sonnet-5-5", "CallMcpTool")
+
+
 @skip_if_no_anthropic
 @skip_if_no_docker
 def test_opencode_bridged_tools() -> None:
@@ -234,6 +242,7 @@ def check_bridged_tools(
         "codex_cli",
         "deepseek_harness",
         "gemini_cli",
+        "grok_build",
         "kimi_code",
         "opencode",
     ],

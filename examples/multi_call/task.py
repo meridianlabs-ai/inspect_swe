@@ -12,6 +12,7 @@ from inspect_swe import (
     deepseek_harness,
     freehand,
     gemini_cli,
+    grok_build,
     mini_swe_agent,
     opencode,
     pi,
@@ -26,6 +27,7 @@ def multi_call_solver(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "mini_swe_agent",
         "opencode",
         "pi",
@@ -45,6 +47,8 @@ def multi_call_solver(
                 agent = freehand(system_prompt=system_prompt)
             case "gemini_cli":
                 agent = gemini_cli(system_prompt=system_prompt)
+            case "grok_build":
+                agent = grok_build(system_prompt=system_prompt)
             case "mini_swe_agent":
                 agent = mini_swe_agent(system_prompt=system_prompt)
             case "opencode":
@@ -83,6 +87,7 @@ def multi_call(
         "deepseek_harness",
         "freehand",
         "gemini_cli",
+        "grok_build",
         "mini_swe_agent",
         "opencode",
         "pi",
