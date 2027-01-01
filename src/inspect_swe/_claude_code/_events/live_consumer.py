@@ -484,11 +484,12 @@ class LiveConsumer(ModelEventSink):
             for prompt in self._detached_prompts.values()
         ):
             return None
-        # A fork can inherit one Task's opening and carry another's prompt later.
-        if len(self._pending_subagents) > 1 and self.read_subagent_flag(input_messages):
-            return self._match_pending_prompt(
-                [m for m in input_messages if isinstance(m, ChatMessageUser)]
-            )
+        # A fork inherits its parent's opening, which can quote another Task's prompt.
+        if self.read_subagent_flag(input_messages) and any(
+            isinstance(m, ChatMessageUser) and m.text.startswith("<fork-boilerplate>")
+            for m in input_messages
+        ):
+            return None
         return tool_use_id
 
     # ------------------------------------------------------------------

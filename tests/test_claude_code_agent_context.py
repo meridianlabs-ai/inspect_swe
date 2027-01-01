@@ -565,18 +565,20 @@ def _spawn_typed(
 
 
 @pytest.mark.parametrize("opening", [_TASK_PROMPT, f"Please delegate: {_TASK_PROMPT}"])
+@pytest.mark.parametrize("directive", ["Summarize the project README.", "Run tests."])
 def test_fork_does_not_borrow_another_subagents_identity(
-    monkeypatch: Any, opening: str
+    monkeypatch: Any, opening: str, directive: str
 ) -> None:
     consumer = _consumer(monkeypatch)
-    directive = "Summarize the project README."
     _spawn_typed(consumer, "a", _TASK_PROMPT, "Explore")
     _spawn_typed(consumer, "b", directive, "fork")
     messages: list[ChatMessage] = [
         ChatMessageSystem(content=_MARKED),
         ChatMessageUser(content=opening),
         ChatMessageAssistant(content="Starting a fork."),
-        ChatMessageUser(content=f"Your directive: {directive}"),
+        ChatMessageUser(
+            content=f"<fork-boilerplate>\nYou are a fork.\n</fork-boilerplate>\n{directive}"
+        ),
     ]
     with bridged_request_scope(consumer._models.presented):
         context = consumer.classify(get_model("mockllm/model"), messages, [])
@@ -584,14 +586,16 @@ def test_fork_does_not_borrow_another_subagents_identity(
         assert consumer.on_start(messages) == consumer.outer_span_id
 
 
-def test_unmarked_subagent_keeps_its_id_when_later_text_quotes_another(
-    monkeypatch: Any,
+@pytest.mark.parametrize("header", [[], [ChatMessageSystem(content=_MARKED)]])
+def test_subagent_keeps_its_id_when_later_text_quotes_another(
+    monkeypatch: Any, header: list[ChatMessage]
 ) -> None:
     consumer = _consumer(monkeypatch)
     other = "Summarize the project README."
     _spawn_typed(consumer, "a", _TASK_PROMPT, "Explore")
     _spawn_typed(consumer, "b", other, "general-purpose")
     messages: list[ChatMessage] = [
+        *header,
         ChatMessageUser(content=_TASK_PROMPT),
         ChatMessageAssistant(content="Looking."),
         ChatMessageUser(content=f"Reminder: {other}"),
