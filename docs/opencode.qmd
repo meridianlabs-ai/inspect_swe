@@ -27,9 +27,10 @@ The following options are supported for customizing the behavior of the agent:
 | `filter` | Filter for intercepting bridged model requests. |
 | `retry_refusals` | Should refusals be retried? (pass number of times to retry) |
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
-| `env` | Environment variables to set for {{< meta agent_name >}}. |
+| `env` | Environment variables to set for {{< meta agent_name >}} (see [Resuming Sessions](#resuming-sessions) for `OPENCODE_CONFIG*` precedence). |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
 | `session_title` | Fixed title for the {{< meta agent_name >}} session (default `"Inspect eval"`). A fixed title makes {{< meta agent_name >}} skip its automatic title-generation model call; pass `None` to restore it. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -50,6 +51,24 @@ For example, here we specify a custom system prompt:
 By default, OpenCode 2.x gives MCP tools to the model only through Code Mode. The model writes code for an `execute` tool, and that code calls the MCP tools. The bridge runs a bridged tool only for a call that the model proposed. In Code Mode, the model proposes only the `execute` call, so the bridge would deny every bridged tool call.
 
 For this reason, `opencode()` sets `"codemode": false` on each bridged server whose `BridgedToolsSpec` keeps `require_proposal=True`. The model then calls those tools directly. A `BridgedToolsSpec` with `require_proposal=False`, and each server in `mcp_servers`, keep the OpenCode default.
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `opencode()` agent to resume its native session. When starting a new headless session, Inspect saves the system messages and `system_prompt` in a file associated with that session. Each resumed call reuses those saved instructions and sends the new user turn. System messages added later are not applied. Inspect refuses to resume an owned session if it recorded saved instructions and the link or file is missing. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
+
+Give OpenCode user text on every turn. It rejects an empty message, including an image without text, before sending a model request.
+
+When you supply skills in headless or Centaur mode, Inspect installs `skills=` into a separate private directory per launch, sets `OPENCODE_CONFIG_DIR` to it and links the profile's settings and skills there. Supply the skills again when attaching from a new agent if you need them there. A supplied skill replaces a profile skill of the same name for this launch, while a skill in an explicit `skills.paths` directory still takes precedence.
+
+`skills=` also applies when `HOME`, `XDG_CONFIG_HOME` or `OPENCODE_CONFIG_DIR` selects another profile. The caller's skill files stay unchanged. Centaur keeps the human shell's `HOME`. With `skills=` and a different `HOME`, Inspect links the selected OpenCode profile, but the CLI still looks under the shell's home for `.agents/skills` and `.claude/skills`.
+
+Inspect saves bridge files under `$HOME/.config/opencode/`, even with a separate `XDG_CONFIG_HOME`. Each launch can create `inspect-bridge-<id>.json` for the bridge settings and `inspect-bridge-<id>/` for a private profile, with links to the caller's files, `skills/` and, when needed, `opencode.json`. For a new headless conversation with instructions, Inspect writes `inspect-instructions/<id>.md` and links `inspect-instructions/<session-id>` to it. Inspect leaves these paths in place.
+
+When a tool result exceeds OpenCode's inline limit, the model receives a preview and a path to the full output in `$XDG_DATA_HOME/opencode/tool-output/` (by default, `$HOME/.local/share/opencode/tool-output/`). Setting `OPENCODE_DB` moves the database only. Inspect leaves the output files in place.
+
+Both Centaur and headless runs use `OPENCODE_CONFIG_CONTENT` for the bridge settings when you select a file with `OPENCODE_CONFIG`. If you also set `OPENCODE_CONFIG_CONTENT`, leave `OPENCODE_CONFIG_DIR` unset so Inspect can use a private directory for that launch (setting all three raises an error). The bridge uses the private `opencode.json`. OpenCode still reads the profile's `opencode.jsonc`, `AGENTS.md` and skills. To apply the global `opencode.json` too, move the inline settings into your config file and leave `OPENCODE_CONFIG_CONTENT` unset.
+
+OpenCode uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. A fork inherits any session ID already in the parent's store. Use the saved `ses_` ID. Keep the original OpenCode database and `~/.config/opencode/inspect-instructions` directory. The sandbox needs `python3` with `sqlite3` to check the database. Set `env["OPENCODE_DB"]` for a non-default database filename. Relative `HOME` and `XDG_DATA_HOME` paths resolve against the agent's working directory. On attachment, OpenCode uses the session's saved instructions when present. The current task's system messages and the new agent's `system_prompt` are not applied. The agent raises before launch if it cannot find the session.
 
 ## Installation
 
