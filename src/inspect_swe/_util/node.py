@@ -202,6 +202,8 @@ def resolve_npm_package_version(package: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"Failed to resolve version of {package}: {result.stderr}")
     packument = json.loads(result.stdout)
+    if isinstance(packument, list):  # npm 12 wraps the object in an array
+        packument = packument[0]
     cutoff = npm_cooldown_cutoff()
     version = _latest_version_before(packument, cutoff)
     if version is None:

@@ -143,8 +143,8 @@ jobs:
           versions: locked
           python-version: ${{ matrix.python-version }}
           project-install: skip
-      # The build toolchain that publish.yml uses, pinned with hashes, in its
-      # own environment. To update the file, see publish.yml. The default
+      # The build toolchain that release.yaml uses, pinned with hashes, in its
+      # own environment. To update the file, see release.yaml. The default
       # actions-cache matches the setup-uv that the step above ran; the hashes
       # still pin every file.
       - name: Install build toolchain

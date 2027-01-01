@@ -388,10 +388,60 @@ def test_publish_jobs_only_upload_the_shared_build() -> None:
         or job["steps"][0].get("with") != DOWNLOAD_INPUTS
     ]
     assert unlinked == [], f"download only the shared build artifact in {unlinked}"
-    build = yaml.safe_load((WORKFLOWS / "publish.yml").read_text())["jobs"]["build"]
+    build = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]["build"]
     assert build["uses"].startswith(SHARED_BUILD), build["uses"]
     ref = build["uses"].split("@")[1].split()[0]
     assert re.fullmatch(r"[0-9a-f]{40}", ref), "pin a 40-character SHA"
+
+
+def test_releases_publish_only_from_the_release_run() -> None:
+    # PyPI and the docs site get only the release that the release-please job
+    # created and checked in the same run; its outputs are empty for any other
+    # release. No workflow starts on a release event.
+    on_release = [
+        path.name
+        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+        for workflow in [yaml.safe_load(path.read_text())]
+        # PyYAML reads the `on:` key as True.
+        for triggers in [workflow.get("on", workflow.get(True))]
+        if "release" in ([triggers] if isinstance(triggers, str) else triggers)
+    ]
+    assert on_release == [], f"publish from the release run, not {on_release}"
+    outputs = "needs.release-please.outputs"
+    gate = f"${{{{ {outputs}.release_created && {outputs}.tag_name != '' }}}}"
+    # A job that can publish to PyPI or deploy Pages is one of the gated
+    # release jobs.
+    publishing = {
+        where
+        for where, job, permissions in jobs()
+        if permissions == "write-all"
+        or (
+            isinstance(permissions, dict)
+            and "write" in (permissions.get("id-token"), permissions.get("pages"))
+        )
+    }
+    assert publishing == {"release.yaml:publish", "release.yaml:docs"}, publishing
+    release = yaml.safe_load((WORKFLOWS / "release.yaml").read_text())["jobs"]
+    ungated = [
+        name
+        for name in ("build", "publish", "docs")
+        if release[name].get("if") != gate
+        or "release-please" not in release[name]["needs"]
+    ]
+    assert ungated == [], f"gate {ungated} on {gate}"
+    # Without the tag, the build is of the run's commit, unchecked.
+    untagged = [
+        name
+        for name in ("build", "docs")
+        if release[name]["with"].get("tag") != f"${{{{ {outputs}.tag_name }}}}"
+    ]
+    assert untagged == [], f"pass the release tag to {untagged}"
+    # The checks behind the outputs and the tag inputs work together.
+    pins = {
+        release[name]["uses"].split("@")[1]
+        for name in ("release-please", "build", "docs")
+    }
+    assert len(pins) == 1, f"pin the shared release workflows together, not {pins}"
 
 
 def test_build_toolchain_keeps_the_hatchling_cap() -> None:

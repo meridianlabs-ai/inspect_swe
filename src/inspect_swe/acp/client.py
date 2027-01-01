@@ -163,6 +163,10 @@ class DefaultClient(Client):
     ) -> None:
         pass
 
+    # agent-client-protocol 1.2 adds quota_status_update; QuotaPool is new there.
+    async def quota_status_update(self, pools: list[Any], **kwargs: Any) -> None:
+        pass
+
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         raise _unsupported_capability_request(method)
 

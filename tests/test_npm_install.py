@@ -36,7 +36,9 @@ def _days_before_cutoff(days: float) -> str:
     return published.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _resolve(packument: dict[str, Any]) -> tuple[str, list[str]]:
+def _resolve(
+    packument: dict[str, Any] | list[dict[str, Any]],
+) -> tuple[str, list[str]]:
     """Run resolve_npm_package_version against a stubbed `npm view`."""
     run = MagicMock(
         return_value=subprocess.CompletedProcess(
@@ -68,6 +70,19 @@ def test_resolution_uses_latest_when_past_cooldown() -> None:
     )
     assert version == "1.2.0"
     assert cmd == ["npm", "view", "pkg", "time", "versions", "dist-tags", "--json"]
+
+
+def test_resolution_reads_npm_12_array_output() -> None:
+    version, _ = _resolve(
+        [
+            {
+                "dist-tags": {"latest": "1.0.0"},
+                "versions": ["1.0.0"],
+                "time": {"1.0.0": _days_before_cutoff(1)},
+            }
+        ]
+    )
+    assert version == "1.0.0"
 
 
 def test_resolution_falls_back_below_latest_inside_cooldown() -> None:
