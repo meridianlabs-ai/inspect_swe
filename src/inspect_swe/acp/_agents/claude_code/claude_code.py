@@ -7,13 +7,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from inspect_ai.agent import AgentState, SandboxAgentBridge, agent, sandbox_agent_bridge
+from inspect_ai.agent import (
+    AgentBridgeContext,
+    AgentState,
+    SandboxAgentBridge,
+    agent,
+    sandbox_agent_bridge,
+)
 from inspect_ai.model import GenerateFilter, Model, get_model
 from inspect_ai.tool import Skill, install_skills, read_skills
 from inspect_ai.util import ExecRemoteProcess, ExecRemoteStreamingOptions
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
 
+from inspect_swe._claude_code._events.live_consumer import LiveConsumer
 from inspect_swe._claude_code.env import DISABLE_AUTO_MEMORY_ENV
 from inspect_swe._claude_code.model import distinct_subagent_name
 from inspect_swe._util.agentcontext import (
@@ -174,15 +181,15 @@ def resolve_claude_code_acp_models(
 def build_claude_code_acp_filter(
     filter: GenerateFilter | None, models: ClaudeCodeAcpModels
 ) -> ModelFilter:
-    """Claude Code (ACP) bridge filter: agent-context classification by requested slug.
+    """Claude Code (ACP) bridge filter: check the billing flag before the slug.
 
     This ACP adapter (``claude-agent-acp``) has no JSONL/event stream for a
     `LiveConsumer` to parse, so there's no pending-subagent tracking or
-    prompt substring matching available -- just the per-role names Claude
-    Code was given (`_start_agent`), mirroring the structural (slug) half of
+    prompt substring matching available -- just the billing flag and the
+    per-role names (`_start_agent`), mirroring the structural half of
     `LiveConsumer.classify`'s truth table.
 
-    ``opus``/``sonnet`` are configured *tiers* of main-thread traffic
+    Without the flag, ``opus``/``sonnet`` are *tiers* of main-thread traffic
     (Claude Code's own role swap), not delegation, so they are root.
     ``subagent`` is always distinct (see `resolve_claude_code_acp_models`)
     and classifies "subagent". ``haiku`` classifies "utility" only when it
@@ -196,7 +203,15 @@ def build_claude_code_acp_filter(
     }
     if models.haiku not in root_slugs:
         kind_by_slug[models.haiku] = "utility"
-    return classify_filter(filter, slug_map_classifier(root_slugs, kind_by_slug))
+    by_slug = slug_map_classifier(root_slugs, kind_by_slug)
+    return classify_filter(
+        filter,
+        lambda model, messages, tools: (
+            AgentBridgeContext("subagent")
+            if LiveConsumer.read_subagent_flag(messages)
+            else by_slug(model, messages, tools)
+        ),
+    )
 
 
 class ClaudeCode(ACPAgent):

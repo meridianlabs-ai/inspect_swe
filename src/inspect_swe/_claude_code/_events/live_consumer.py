@@ -41,10 +41,11 @@ Three responsibilities, all driven from the same `LiveConsumer` instance:
    `<system-reminder>` text and the Task prompt can arrive in a later part.
 
    Two structural signals keep other threads out of sub-agent spans
-   whatever their text quotes: a main-thread model slug (see `classify`),
+   whatever their text quotes: an unflagged main-thread slug (see `classify`),
    and Claude Code's billing header (`x-anthropic-billing-header`, sent as
-   the first system block), which carries `cc_is_subagent=true` on every
-   sub-agent request. Once that flag has been seen, a request whose header
+   the first system block), which carries `cc_is_subagent=true` on nearly
+   every sub-agent request. Once that flag has been seen on a request that
+   isn't under a main-thread slug, a request whose header
    lacks it is not a sub-agent's (the main thread, or a side call such as
    the auto-mode permission classifier, whose input quotes the transcript).
    The header's `cc_version=<version>.<3 hex>` suffix is *not* used to tell
@@ -193,8 +194,8 @@ class LiveConsumer(ModelEventSink):
         # veto a sub-agent id, never attribute one.
         self._detached_prompts: dict[str, str] = {}
 
-        # Whether any request has carried `cc_is_subagent=true` in its billing
-        # header. Until then a header without the flag proves nothing (a
+        # Whether a request outside the main-thread slugs has carried
+        # `cc_is_subagent=true` in its billing header. Until then a header without the flag proves nothing (a
         # Claude Code version might not send the flag at all); after it, such
         # a request is not a sub-agent's. Kept across `reset()`: it describes
         # the Claude Code build, not one attempt.
@@ -414,7 +415,7 @@ class LiveConsumer(ModelEventSink):
     def _attribute(self, input_messages: list[ChatMessage]) -> str | None:
         """Resolve the span_id for an incoming bridge call.
 
-        A request under a main-thread slug is the root thread's regardless
+        An unflagged request under a main-thread slug is the root's regardless
         of prompt content (same reasoning as `classify` step 3), so it lands
         on the outer span, as does one whose billing header says it is not a
         sub-agent's (`_header_rules_out_subagent`; never under the subagent
@@ -426,8 +427,9 @@ class LiveConsumer(ModelEventSink):
         request = current_bridge_request()
         slug = request.model if request is not None else None
         if self._is_root_slug(slug):
-            return self.outer_span_id
-        if self._header_rules_out_subagent(input_messages, slug):
+            if not self.read_subagent_flag(input_messages):
+                return self.outer_span_id
+        elif self._header_rules_out_subagent(input_messages, slug):
             return self.outer_span_id
         tool_use_id = self._owner(input_messages)
         if tool_use_id is not None:
@@ -482,6 +484,12 @@ class LiveConsumer(ModelEventSink):
             for prompt in self._detached_prompts.values()
         ):
             return None
+        # A fork inherits its parent's opening, which can quote another Task's prompt.
+        if self.read_subagent_flag(input_messages) and any(
+            isinstance(m, ChatMessageUser) and m.text.startswith("<fork-boilerplate>")
+            for m in input_messages
+        ):
+            return None
         return tool_use_id
 
     # ------------------------------------------------------------------
@@ -495,8 +503,7 @@ class LiveConsumer(ModelEventSink):
 
         Two structural signals come from the requested model slug (probe P1
         of the agent-bridge-context plan, live-verified against CC 2.1.220):
-        every Task-tool subagent request — including custom agents with
-        their own `model:` front-matter — carries `CLAUDE_CODE_SUBAGENT_MODEL`'s
+        a subagent using its configured role carries `CLAUDE_CODE_SUBAGENT_MODEL`'s
         value as its raw requested slug; main-thread requests carry
         `ANTHROPIC_MODEL`'s value (`presented`), or `ANTHROPIC_DEFAULT_OPUS_MODEL`
         / `ANTHROPIC_DEFAULT_SONNET_MODEL`'s value (`opus`/`sonnet`) when
@@ -514,28 +521,26 @@ class LiveConsumer(ModelEventSink):
 
         Truth table (checked in this order):
 
-        1. slug == subagent slug → "subagent" (structural)
+        1. opening billing header carries `cc_is_subagent=true` or slug == subagent
+           slug → "subagent". Since Claude Code 2.1.251, agents such as
+           Explore and Plan can request the main model.
         2. slug == small-fast slug, and that slug is not also a main-thread
            slug → "utility" (structural)
-        3. slug in {presented, opus, sonnet} → "root" (structural: per P1,
-           subagent traffic never carries a main-thread slug, so such a
-           call with sub-agents open is still main-thread, not ambiguous).
+        3. slug in {presented, opus, sonnet} → "root" (even with sub-agents open).
            Checked BEFORE the prompt match below: the root thread's first
            user message is its task prompt, and a Task prompt is often a
            verbatim excerpt of it, so a content match alone would stamp the
            root thread "subagent" for the whole delegation window -- the
            harmful direction for an `is_root_agent()` gate.
-        4. billing header carries `cc_is_subagent=true` → "subagent"
-           (structural, from Claude Code itself; covers a sub-agent request
-           whose slug isn't recognized)
-        5. pending-subagent prompt match → "subagent" (inferred; only
+        4. pending-subagent prompt match → "subagent" (inferred; only
            reached for an unrecognized or missing slug, i.e. it covers
            slug-bypass drift rather than overriding a structural answer),
            unless the billing header rules a sub-agent out
            (`_header_rules_out_subagent`: the flag has been seen on other
            requests but this one lacks it -- e.g. the auto-mode permission
-           classifier, whose input quotes the transcript and so the prompt)
-        6. otherwise (unrecognized slug, or no request info available) →
+           classifier, whose input quotes the transcript and so the prompt).
+           Here a flagged header that isn't the opening block counts too.
+        5. otherwise (unrecognized slug, or no request info available) →
            "root" if no sub-agents are currently pending, else "unknown"
            (honest admission: an unmatched call could be main-thread or an
            unattributed sub-agent call; we can't tell)
@@ -556,7 +561,8 @@ class LiveConsumer(ModelEventSink):
         request = current_bridge_request()
         slug = request.model if request is not None else None
 
-        if slug == self._models.subagent:
+        flagged = self.read_subagent_flag(messages)
+        if flagged or slug == self._models.subagent:
             context = self._subagent_context(messages)
         elif slug == self._models.haiku and not self._is_root_slug(slug):
             context = AgentBridgeContext("utility")
@@ -574,7 +580,8 @@ class LiveConsumer(ModelEventSink):
                 "root" if not self._pending_subagents else "unknown"
             )
 
-        self._check_subagent_slug_drift(slug, context)
+        if not flagged or slug == self._models.subagent:
+            self._check_subagent_slug_drift(slug, context)
         self._check_subagent_flag_drift(slug, messages)
         # the generate this request leads to is placed by the same decision,
         # even if the user's filter rewrites its messages (see `_start`)
@@ -601,8 +608,7 @@ class LiveConsumer(ModelEventSink):
         """Whether `slug` is one Claude Code uses for main-thread traffic.
 
         `presented` plus the opus/sonnet tiers (env.py exports them as
-        ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL); per
-        probe P1, sub-agent traffic never carries any of them.
+        ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL).
         """
         return slug is not None and slug in (
             self._models.presented,
@@ -628,10 +634,8 @@ class LiveConsumer(ModelEventSink):
         reached. Any sighting of the subagent slug records that reality
         matches P1 and suppresses the canary for good. Otherwise the only
         event counted is the direct evidence of drift: a request `classify`
-        attributed to a sub-agent by its billing-header flag or the
-        pending-prompt match (its steps 4-5, reached only when the slug is
-        neither the subagent slug nor a main-thread slug) — i.e. a request
-        that should have carried the subagent slug and didn't. Main-thread,
+        attributed to a sub-agent by the pending-prompt match alone
+        (step 4). Flagged sub-agents can choose their own model. Main-thread,
         small-fast and unmatched unknown-slug requests are not evidence
         either way, so a Task run in
         the background while the main thread keeps working, or a refused
@@ -685,16 +689,24 @@ class LiveConsumer(ModelEventSink):
             return flagged
         return None
 
+    @staticmethod
+    def read_subagent_flag(input_messages: list[ChatMessage]) -> bool:
+        """Check the opening billing header without changing later prompt matching."""
+        if not input_messages or not isinstance(input_messages[0], ChatMessageSystem):
+            return False
+        header = _BILLING_HEADER.match(input_messages[0].text)
+        return bool(header and _SUBAGENT_FLAG.search(header.group(1)))
+
     def _header_rules_out_subagent(
         self, input_messages: list[ChatMessage], slug: str | None
     ) -> bool:
         """Whether the billing header says this request is not a sub-agent's.
 
         True only when the header is present without `cc_is_subagent=true`
-        and an earlier request carried that flag: before any sighting, a
+        and an earlier request outside the main-thread slugs carried that
+        flag: before any sighting, a
         missing flag may just mean this Claude Code doesn't send it. Never
-        under the subagent slug: the slug wins over the header in both
-        directions, as a main-thread slug does in `classify`, so the
+        under the subagent slug: that slug alone suffices, so the
         filter-time label and the span agree. The header is read first
         whatever the slug, so a flagged subagent-slug request still records
         that this Claude Code sends the flag.

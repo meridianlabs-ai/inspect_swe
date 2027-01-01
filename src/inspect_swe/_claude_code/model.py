@@ -146,10 +146,10 @@ def resolve_claude_code_models(
     sonnet = role_name(sonnet_model)
     haiku = role_name(haiku_model)
 
-    # Subagent traffic is structurally distinguishable at the wire (probe P1
+    # Requests for the subagent role are distinguishable at the wire (probe P1
     # of the agent-bridge-context plan, live-verified against CC 2.1.220):
-    # every Task-tool subagent request — including custom agents with their
-    # own `model:` front-matter — arrives carrying CLAUDE_CODE_SUBAGENT_MODEL's
+    # unless an agent chooses its own model, each Task-tool subagent
+    # request arrives carrying CLAUDE_CODE_SUBAGENT_MODEL's
     # value as its raw requested slug, while main-thread requests carry
     # ANTHROPIC_MODEL's value (`presented`), small-fast/utility traffic
     # (when distinguishable at all) carries ANTHROPIC_SMALL_FAST_MODEL's
