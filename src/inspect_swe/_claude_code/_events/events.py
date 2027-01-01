@@ -763,7 +763,7 @@ async def claude_code_events(
 
         # Skip non-conversation events
         event_type = raw_event.get("type")
-        if event_type not in ("user", "assistant", "system"):
+        if event_type not in ("user", "assistant", "system", "attachment"):
             continue
 
         # Parse to Pydantic model
