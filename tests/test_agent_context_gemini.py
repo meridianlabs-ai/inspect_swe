@@ -1,15 +1,14 @@
 """Tests for `slug_map_classifier` and its gemini-cli, claude_code (ACP), and codex_cli (ACP) wiring.
 
-The three ACP-adapter variants (gemini's `--experimental-acp`,
-`claude-agent-acp`, `codex-acp`) have no JSONL/event-stream consumer to
-drive attribution, so each wires `slug_map_classifier` directly rather than
-reusing a `LiveConsumer`/`CodexConsumer` instance -- see `build_gemini_filter`
-(shared with the non-ACP gemini variant), `build_claude_code_acp_filter`, and
-`build_codex_acp_filter` respectively. Constructing the real `ACPAgent`
-subclasses requires an active sample (`ACPAgent.__init__` calls
-`sample_active()`), so these tests exercise the extracted `build_*_filter`
-functions directly instead -- wiring is exercised structurally (by reading
-`_start_agent`) rather than through a live ACP session.
+Gemini's `--experimental-acp` and `claude-agent-acp` have no event-stream
+consumer to drive attribution, so they wire `slug_map_classifier` directly --
+see `build_gemini_filter` (shared with the non-ACP gemini variant) and
+`build_claude_code_acp_filter`. `codex-acp` classifies with a `CodexConsumer`,
+which needs only bridge traffic, and uses the slug map just to confirm "root"
+-- see `build_codex_acp_filter`. Constructing the real `ACPAgent` subclasses
+requires an active sample (`ACPAgent.__init__` calls `sample_active()`), so
+these tests exercise the extracted `build_*_filter` functions directly instead.
+`test_acp_codex_subagent_spans.py` runs the Codex agent itself.
 """
 
 import logging
@@ -24,6 +23,7 @@ from inspect_ai.model import (
     GenerateConfig,
     get_model,
 )
+from inspect_swe._codex_cli._events.consumer import CodexConsumer
 from inspect_swe._codex_cli.config import GUARDIAN_MODEL_SLUG
 from inspect_swe._gemini_cli.gemini_cli import build_gemini_filter
 from inspect_swe._gemini_cli.models import (
@@ -363,12 +363,12 @@ def test_claude_code_acp_model_instance_preserved_in_aliases() -> None:
 
 
 async def test_codex_acp_filter_stamps_root_for_default_model() -> None:
-    wrapped = build_codex_acp_filter(None, "openai/codex")
+    wrapped = build_codex_acp_filter(None, "openai/codex", CodexConsumer())
     assert await _invoke(wrapped, "openai/codex") == AgentBridgeContext("root")
 
 
 async def test_codex_acp_filter_stamps_utility_for_guardian_slug() -> None:
-    wrapped = build_codex_acp_filter(None, "openai/codex")
+    wrapped = build_codex_acp_filter(None, "openai/codex", CodexConsumer())
     assert await _invoke(wrapped, GUARDIAN_MODEL_SLUG) == AgentBridgeContext("utility")
 
 
@@ -378,7 +378,7 @@ async def test_codex_acp_filter_stamps_subagent_for_non_root_recipient() -> None
     A sub-agent requests the root slug, but its agent_message names it; the
     root's inbound messages name /root.
     """
-    wrapped = build_codex_acp_filter(None, "openai/codex")
+    wrapped = build_codex_acp_filter(None, "openai/codex", CodexConsumer())
     child = [_codex_agent_message("/root", "/root/worker")]
     assert await _invoke(wrapped, "openai/codex", child) == AgentBridgeContext(
         "subagent", subagent_id="/root/worker"
@@ -415,7 +415,7 @@ def _codex_agent_message(author: str, recipient: str) -> ChatMessage:
 
 
 async def test_codex_acp_filter_stamps_unknown_for_unrecognized_slug() -> None:
-    wrapped = build_codex_acp_filter(None, "openai/codex")
+    wrapped = build_codex_acp_filter(None, "openai/codex", CodexConsumer())
     assert await _invoke(wrapped, "some-unrecognized-slug") == AgentBridgeContext(
         "unknown"
     )

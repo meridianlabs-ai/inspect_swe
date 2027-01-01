@@ -24,9 +24,8 @@ from inspect_ai.util import (
 from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import Unpack
 
-from inspect_swe._codex_cli._events.detection import agent_message_recipients
+from inspect_swe._codex_cli._events.consumer import CodexConsumer
 from inspect_swe._codex_cli.config import (
-    GUARDIAN_MODEL_SLUG,
     CodexAutoReview,
     CodexDeprecatedArgs,
     CodexWebSearch,
@@ -62,38 +61,44 @@ def _config_override_line(key: str, value: str) -> str:
 
 
 def build_codex_acp_filter(
-    filter: GenerateFilter | None, default_model: str
+    filter: GenerateFilter | None, default_model: str, consumer: CodexConsumer
 ) -> ModelFilter:
-    """Codex CLI (ACP) bridge filter: agent-context classification by requested slug.
+    """Codex CLI (ACP) bridge filter: agent-context classification by `consumer`.
 
-    ``codex-acp`` has no JSONL/event stream for a `CodexConsumer` to parse,
-    so there's no spawn_agent thread tracking or compaction-marker detection
-    available here -- just the two stateless checks from
-    `CodexConsumer.classify` (see `_codex_cli/_events/consumer.py`): the
-    guardian slug, and under Multi-Agent V2 an inbound `agent_message`
-    addressed to a path other than "/root", which only a sub-agent's
-    request carries. Under V1 there is NO sub-agent detection: Codex's
-    `spawn_agent` takes no per-agent model, so a spawned sub-agent requests
-    the same ``default_model`` as the root thread and classifies "root". A
-    filter gated on `is_root_agent()` therefore also steers V1 codex-acp
-    sub-agents; the native `codex_cli` tracks spawned threads from model
-    outputs the bridge hands its event sink.
+    `consumer` is the bridge's `model_event_sink`. As for the native
+    `codex_cli`, it needs only bridge traffic: it tracks spawned sub-agents
+    from the model outputs the bridge hands it, so it names the sub-agent
+    behind each request (Multi-Agent V1 and V2) and places the request's
+    `ModelEvent` in that sub-agent's span by the same decision.
+
+    Unlike the native agent, a request the consumer takes as root's but made
+    under a slug other than ``default_model`` classifies "unknown": the agent
+    never configured that model, so nothing confirms the request is root's.
     """
-    by_slug = slug_map_classifier({default_model}, {GUARDIAN_MODEL_SLUG: "utility"})
+    by_slug = slug_map_classifier({default_model}, {})
 
     def classify(
         model: Model, messages: list[ChatMessage], tools: list[ToolInfo]
     ) -> AgentBridgeContext:
-        context = by_slug(model, messages, tools)
-        paths = agent_message_recipients(messages) - {"/root"}
-        if context.kind != "utility" and paths:
-            # the agent's path is its id, as for the native codex_cli
-            return AgentBridgeContext(
-                "subagent", subagent_id=paths.pop() if len(paths) == 1 else None
-            )
-        return context
+        context = consumer.classify(model, messages, tools)
+        return by_slug(model, messages, tools) if context.kind == "root" else context
 
-    return classify_filter(filter, classify)
+    return classify_filter(filter, classify, consumer.on_filter_output, consumer)
+
+
+@asynccontextmanager
+async def _subagent_spans() -> AsyncIterator[CodexConsumer]:
+    """A `CodexConsumer` for one ACP session; closes its open spans on exit.
+
+    Enter it before the bridge, so that it exits after: a session usually ends
+    by cancellation, and only once the bridge is down have the model calls in
+    flight completed and can no further request open a span.
+    """
+    consumer = CodexConsumer()
+    try:
+        yield consumer
+    finally:
+        consumer.reset()
 
 
 class CodexACPAgentParams(ACPAgentParams, CodexDeprecatedArgs, total=False):
@@ -143,21 +148,25 @@ class CodexCli(ACPAgent):
         # bridged agents in the same sandbox.
         port = next_bridge_port(sbox)
 
-        async with sandbox_agent_bridge(
-            state,
-            # Serve every name outside model_aliases with this agent's own
-            # Model instance (and its config, base URL and model args) rather
-            # than the eval's model.
-            model_resolver=lambda _name: model,
-            model_aliases=resolve_codex_auto_review_model_aliases(
-                self._auto_review, self.model_map
-            ),
-            filter=build_codex_acp_filter(self.filter, default_model),
-            retry_refusals=self.retry_refusals,
-            bridged_tools=self.bridged_tools or None,
-            web_search=self._web_search != "disabled",
-            port=port,
-        ) as bridge:
+        async with (
+            _subagent_spans() as consumer,
+            sandbox_agent_bridge(
+                state,
+                # Serve every name outside model_aliases with this agent's own
+                # Model instance (and its config, base URL and model args) rather
+                # than the eval's model.
+                model_resolver=lambda _name: model,
+                model_aliases=resolve_codex_auto_review_model_aliases(
+                    self._auto_review, self.model_map
+                ),
+                filter=build_codex_acp_filter(self.filter, default_model, consumer),
+                retry_refusals=self.retry_refusals,
+                bridged_tools=self.bridged_tools or None,
+                web_search=self._web_search != "disabled",
+                port=port,
+                model_event_sink=consumer,
+            ) as bridge,
+        ):
             # Install node and codex-acp in the sandbox.
             acp_binary, node_binary = await ensure_codex_acp_setup(sbox, self.user)
             node_dir = str(Path(node_binary).parent)

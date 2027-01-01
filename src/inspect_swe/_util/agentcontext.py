@@ -86,9 +86,9 @@ def slug_map_classifier(
 ) -> AgentContextClassifier:
     """Classifier keyed on the requested model slug (pre-alias-resolution).
 
-    For agents with no live consumer to drive attribution (ACP adapters
-    with no JSONL/event stream to parse, or delegation-free variants that
-    only need to pick out a handful of known utility/subagent slugs), this
+    For agents with no live consumer to drive attribution (the Claude Code
+    and Gemini ACP adapters, or delegation-free variants that only need to
+    pick out a handful of known utility/subagent slugs), this
     is the simplest thing that can work: read the raw slug the inner agent
     requested the model under from `current_bridge_request()` — the same
     structural signal `LiveConsumer.classify` and `CodexConsumer.classify`
