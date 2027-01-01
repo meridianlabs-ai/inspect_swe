@@ -30,6 +30,8 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `home_dir` | Sandbox directory for Kimi sessions and configuration. Headless mode defaults to a private directory under `$HOME/.kimi-code`, using a nonempty `HOME` from `env` when supplied. Centaur mode defaults to the sandbox user's `.kimi-code` directory. A nonempty `KIMI_CODE_HOME` in `env` takes precedence. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,6 +46,26 @@ For example, here we specify a custom system prompt:
 {{< include _snippets/agent_mcp_servers.md >}}
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+For headless runs with system instructions, use Kimi Code 0.31.0 or later. Inspect passes the instructions through `--agent-file`. Versions before 0.29.0 reject that option. Versions 0.29 and 0.30 require the experimental v2 engine to use it.
+
+Pass the previous turn's state back to the same `kimi_code()` agent to resume its session. Kimi binds the initial system messages and `system_prompt` through its native agent profile and reuses that profile across turns and scored retries. System messages added later are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations. A fork inherits any session ID already in the parent's store.
+
+In headless mode Kimi Code treats a prompt that begins with `/goal ` as a goal command. It removes the prefix and keeps working until the goal is complete or an Inspect limit ends the sample. This applies to first turns, follow-ups and scored retries. To send such a task as text, put other text before `/goal`.
+
+Include user text on every turn. Kimi Code rejects an empty prompt before sending a model request, even when you supply system instructions. An image alone counts as an empty prompt.
+
+A private headless home skips the sandbox user's own `.kimi-code/` profile by default, including `AGENTS.md`, `SYSTEM.md`, skills, workspace trust and installed plugins. Set `env["HOME"]` to that user's home to include the instructions and skills. The launch directory has its own plugin registry and cache, so installed plugins stay in the original profile. So does Kimi's project registry, `projects.json`, with the directories it adds to each project. To give a run more directories, list them under `additional_dir` in the `[workspace]` table of the working directory's `.kimi-code/local.toml`.
+
+Relative home paths resolve against the agent's working directory. With just a `HOME` override, the private headless directory uses the profile in `$HOME/.kimi-code/`. In headless mode the default Kimi home is `$HOME/.kimi-code/inspect-<id>/` for each agent. Inspect keeps instruction profiles in `profiles/<id>.md` under the Kimi home, and Kimi keeps its journals in `sessions/` there, including the full output of any tool result it shortens for the model. The launch directory is that home by default, or its `inspect/` subdirectory for a selected Kimi home or Centaur (with `sessions/` linked to the original home). It contains `config.toml`, `mcp.json`, `skills/`, links to profile files and Kimi's own logs, locks, device ID and project and session indexes. Inspect leaves these files in place between calls and after the run. When it links a profile, it rebuilds `skills/` on each launch.
+
+Inspect reads the profile's `config.toml` and `mcp.json` without changing them. TOML comments are supported. Like Kimi, Inspect skips the profile's MCP servers if `mcp.json` contains comments or other invalid JSON. It keeps permission rules, hooks and additional skill directories, adds the configured tool rules, disables telemetry and selects the bridge model and provider. Inspect's MCP servers take precedence by name. Inspect links existing hooks, agents, `AGENTS.md`, `SYSTEM.md` and each of the profile's skills into the launch directory. Kimi uses `SYSTEM.md` in place of its default system prompt. Inspect installs `skills=` into the launch directory's own `skills/`. A supplied skill takes precedence over a user skill with the same name. Inspect leaves the profile's skill files unchanged. It links the selected profile's `workspace-trust/` directory so Kimi can start the project's MCP servers in a trusted workspace. Kimi also reads skills and instructions directly from `$HOME/.agents/`, even without a `.kimi-code/` directory. Credentials stay in the original profile.
+
+Kimi gives workspace skills priority over `skills=`. This includes skills in additional directories listed in the project's `[workspace]` table in `.kimi-code/local.toml`. Inspect keeps automatic discovery enabled for those directories. If the working directory is the sandbox user's home, `.kimi-code/skills/` and `.agents/skills/` there also count as workspace skills. This can happen when `cwd` is unset and the sandbox starts in `/`. To give a supplied skill priority over the user's copy, set `cwd` to a separate project directory and select the user's home with `env["HOME"]`. Use a distinct skill name to avoid conflicts with the project's own skills.
+
+Kimi Code uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. Use the `session_<uuid>` directory name under `sessions/<workspace>/` and the original home and working directory. For a session created with an earlier version that stored its journal under the sandbox account's home despite a `HOME` override, set `home_dir` or `KIMI_CODE_HOME` to that original native directory. On attachment, Kimi restores the original agent profile and its saved instructions. The current task's system messages and the new agent's `system_prompt` are not applied. Give overlapping agents distinct homes when setting `home_dir` yourself. The agent raises before launch if it cannot find the session.
 
 ## Tool Repetition Reminders
 

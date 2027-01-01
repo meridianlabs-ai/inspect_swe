@@ -2,14 +2,27 @@
 
 import json
 import re
+import subprocess
+import sys
+import tomllib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from fnmatch import fnmatchcase
 from importlib import import_module
-from unittest.mock import AsyncMock, Mock, patch
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
+from uuid import uuid4
 
 import anyio
 import pytest
+from inspect_ai.agent import AgentAttempts, AgentState
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
@@ -17,13 +30,24 @@ from inspect_ai.model import (
     ModelInfo,
     ModelOutput,
 )
+from inspect_ai.scorer import Score
 from inspect_ai.tool import (
     MCPServerConfigHTTP,
     MCPServerConfigStdio,
+    Skill,
     ToolCall,
     ToolChoice,
     ToolInfo,
 )
+from inspect_ai.util import (
+    ExecRemoteAwaitableOptions,
+    ExecResult,
+    SandboxEnvironment,
+    Store,
+    store,
+)
+from inspect_ai.util._store import init_subtask_store
+from inspect_swe import kimi_code
 from inspect_swe._kimi_code import agentbinary
 from inspect_swe._kimi_code.kimi_code import (
     _COMPACTION_INSTRUCTION_MARKER,
@@ -51,6 +75,839 @@ _MANIFEST_JSON = json.dumps(
     }
 )
 _KIMI_CODE_MODULE = import_module("inspect_swe._kimi_code.kimi_code")
+_SAVED_ID = "session_18e430c0-c8b0-4370-bc9b-dc088173df61"
+
+
+def _journal(home: str, session_id: str) -> str:
+    return f"{home}/sessions/wd_workspace_fixture/{session_id}/agents/main/wire.jsonl"
+
+
+class KimiSandbox:
+    def __init__(self) -> None:
+        self.files: dict[str, str] = {}
+        self.session_roots: dict[str, str] = {}
+        self.launches: list[tuple[list[str], str]] = []
+        self.launch_envs: list[dict[str, str]] = []
+        self.lookup_error = False
+        self.user: str | None = None
+        self.mcp_server_configs: list[MCPServerConfigHTTP] = []
+
+    async def exec(self, cmd: list[str], **_kwargs: Any) -> ExecResult[str]:
+        assert _kwargs.get("user") == self.user
+        if cmd[0] == "ln":
+            self.session_roots[cmd[-1]] = cmd[-2]
+            return ExecResult(True, 0, "", "")
+        if cmd == ["bash", "-c", 'echo "$HOME"']:
+            return ExecResult(True, 0, "/root\n", "")
+        if cmd[:2] == ["sh", "-ec"]:
+            return ExecResult(True, 0, "", "")
+        if cmd[0] == "sh":
+            if self.lookup_error:
+                return ExecResult(False, 1, "", "Permission denied")
+            directory = cmd[4]
+            pattern = cmd[cmd.index("-path") + 1]
+            paths = [
+                path
+                for path in self.files
+                if path.startswith(f"{directory}/") and fnmatchcase(path, pattern)
+            ]
+            return ExecResult(True, 0, "\n".join(paths), "")
+        if cmd[:2] == ["test", "-f"]:
+            exists = cmd[2] in self.files
+            return ExecResult(exists, 0 if exists else 1, "", "")
+        assert cmd[:2] == ["mkdir", "-p"]
+        return ExecResult(True, 0, "", "")
+
+    async def read_file(self, path: str, *, user: str | None = None) -> str:
+        assert user == self.user
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[path]
+
+    async def write_file(
+        self, path: str, contents: str, *, user: str | None = None
+    ) -> None:
+        assert user == self.user
+        self.files[path] = contents
+
+    async def exec_remote(
+        self, cmd: list[str], options: ExecRemoteAwaitableOptions, *, stream: bool
+    ) -> ExecResult[str]:
+        assert not stream
+        assert options.user == self.user
+        assert options.env is not None
+        launch_home = options.env["KIMI_CODE_HOME"]
+        home = str(
+            PurePosixPath(
+                self.session_roots.get(
+                    f"{launch_home}/sessions", f"{launch_home}/sessions"
+                )
+            ).parent
+        )
+        self.launches.append((cmd, home))
+        self.launch_envs.append(dict(options.env))
+        if "--session" not in cmd:
+            journal = _journal(home, f"session_{uuid4()}")
+            self.files[journal] = "Native journal"
+            self.files[str(PurePosixPath(journal).parents[2] / "state.json")] = "{}"
+        return ExecResult(True, 0, "Fixture answer", "")
+
+
+@pytest.fixture
+def kimi_sandbox(monkeypatch: pytest.MonkeyPatch) -> KimiSandbox:
+    init_subtask_store(Store())
+    sandbox = KimiSandbox()
+
+    @asynccontextmanager
+    async def bridge(
+        state: AgentState, **kwargs: Any
+    ) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(
+            state=state,
+            port=kwargs["port"],
+            mcp_server_configs=sandbox.mcp_server_configs,
+        )
+
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "sandbox_env", lambda _: sandbox)
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "sandbox_agent_bridge", bridge)
+    monkeypatch.setattr(
+        _KIMI_CODE_MODULE, "_resolve_model", Mock(return_value=Mock(spec=Model))
+    )
+    monkeypatch.setattr(
+        _KIMI_CODE_MODULE,
+        "ensure_agent_binary_installed",
+        AsyncMock(return_value="/bin/kimi"),
+    )
+    return sandbox
+
+
+def _kimi_turn(follow_up: bool = False) -> AgentState:
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content="Bridge transcript" if follow_up else "Caller rules"),
+        ChatMessageUser(content="First task"),
+    ]
+    if follow_up:
+        messages.extend(
+            [
+                ChatMessageAssistant(content="First answer"),
+                ChatMessageUser(content="Next task"),
+            ]
+        )
+    return AgentState(messages=messages)
+
+
+async def test_kimi_isolates_one_agent_across_stores(kimi_sandbox: KimiSandbox) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    sessions = []
+    for sample in (Store(), Store()):
+        init_subtask_store(sample)
+        before = set(kimi_sandbox.files)
+        await agent(_kimi_turn())
+        [path] = [
+            p for p in kimi_sandbox.files.keys() - before if p.endswith("/wire.jsonl")
+        ]
+        sessions.append((sample, PurePosixPath(path).parents[2].name))
+
+    assert sessions[0][1] != sessions[1][1]
+    for sample, sid in [*sessions, deepcopy(sessions[0])]:
+        init_subtask_store(sample)
+        await agent(_kimi_turn(follow_up=True))
+        assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+
+
+async def test_kimi_applies_explicit_resume_in_each_store(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    home = "/workspace/kimi"
+    await kimi_code(cwd="/workspace", home_dir=home, max_context_size=2000)(
+        _kimi_turn()
+    )
+    [journal] = [p for p in kimi_sandbox.files if p.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
+    agent = kimi_code(
+        cwd="/workspace", home_dir=home, resume_session_id=sid, max_context_size=2000
+    )
+    await agent(_kimi_turn())
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    await agent(_kimi_turn())
+    assert "--session" not in kimi_sandbox.launches[-1][0]
+    init_subtask_store(parent)
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+    init_subtask_store(Store())
+    await agent(_kimi_turn())
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+
+
+async def test_kimi_failed_fresh_launch_preserves_owner(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    await agent(_kimi_turn())
+    [journal] = [p for p in kimi_sandbox.files if p.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
+    failed = ExecResult(False, 1, "", "Launch failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(kimi_sandbox, "exec_remote", AsyncMock(return_value=failed))
+        with pytest.raises(RuntimeError, match="Launch failed"):
+            await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-3:-1] == ["--session", sid]
+
+
+async def test_kimi_default_homes_isolate_bridge_config(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "install_skills", install)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    for _ in range(2):
+        await kimi_code(cwd="/workspace", max_context_size=2000, skills=[skill])(
+            _kimi_turn()
+        )
+
+    (_, alice), (_, ben) = kimi_sandbox.launches
+    assert alice != ben
+    assert all(
+        PurePosixPath(home).match("/root/.kimi-code/inspect-*") for home in (alice, ben)
+    )
+    assert "http://localhost:3001/v1" in kimi_sandbox.files[f"{alice}/config.toml"]
+    assert "http://localhost:3002/v1" in kimi_sandbox.files[f"{ben}/config.toml"]
+    for home, call in zip((alice, ben), install.await_args_list, strict=True):
+        assert f"{home}/mcp.json" in kimi_sandbox.files
+        assert call.args[-1] == f"{home}/skills"
+
+
+async def test_kimi_keeps_one_launch_home_for_an_empty_profile(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    env = {"KIMI_CODE_HOME": "existing kimi"}
+    agent = kimi_code(cwd="/workspace", env=env, max_context_size=2000)
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    [journal] = [path for path in kimi_sandbox.files if path.endswith("/wire.jsonl")]
+    sid = PurePosixPath(journal).parents[2].name
+    await kimi_code(
+        cwd="/workspace", env=env, resume_session_id=sid, max_context_size=2000
+    )(_kimi_turn())
+    home = "/workspace/existing kimi"
+    assert [e["KIMI_CODE_HOME"] for e in kimi_sandbox.launch_envs] == [
+        f"{home}/inspect"
+    ] * 3
+    assert f"{home}/config.toml" not in kimi_sandbox.files
+    assert (
+        "http://localhost:3003/v1" in kimi_sandbox.files[f"{home}/inspect/config.toml"]
+    )
+
+
+async def test_kimi_uses_the_agent_user_for_setup_and_resume(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    kimi_sandbox.user = "worker"
+    agent = kimi_code(
+        cwd="/workspace",
+        user="worker",
+        home_dir="/home/worker/kimi",
+        max_context_size=2000,
+    )
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    assert len(kimi_sandbox.launches) == 2
+
+
+@pytest.mark.parametrize("after_setup", [False, True])
+async def test_kimi_checks_launch_limits(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, after_setup: bool
+) -> None:
+    stop = RuntimeError("launch blocked")
+    check = Mock(side_effect=[None, stop] if after_setup else [stop])
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "check_agent_launch_limits", check)
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        await kimi_code(cwd="/workspace", max_context_size=2000)(_kimi_turn())
+    assert bool(kimi_sandbox.files) == after_setup
+    assert not kimi_sandbox.launches
+
+
+def test_kimi_rejects_invalid_attachment() -> None:
+    with pytest.raises(ValueError, match="valid native session ID"):
+        kimi_code(resume_session_id="../other")
+    with pytest.raises(ValueError, match="headless mode"):
+        kimi_code(centaur=True, resume_session_id=_SAVED_ID)
+
+
+@pytest.fixture
+def local_sandbox() -> SandboxEnvironment:
+    async def exec_local(cmd: list[str], *, user: str | None) -> ExecResult[str]:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return ExecResult(
+            result.returncode == 0, result.returncode, result.stdout, result.stderr
+        )
+
+    sandbox = create_autospec(SandboxEnvironment, instance=True)
+    sandbox.exec.side_effect = exec_local
+    return cast(SandboxEnvironment, sandbox)
+
+
+async def test_kimi_checks_the_native_journal(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    sandbox = local_sandbox
+    home = str(tmp_path)
+    journal = Path(_journal(home, _SAVED_ID))
+    journal.parent.mkdir(parents=True)
+    journal.touch()
+    (journal.parents[2] / "state.json").touch()
+    for path in (
+        journal.parents[2] / "agents/child/wire.jsonl",
+        tmp_path / "elsewhere" / _SAVED_ID / "agents/main/wire.jsonl",
+        Path(_journal(home, "session_other")),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    duplicate = tmp_path / "sessions/other" / _SAVED_ID / "agents/main/wire.jsonl"
+    duplicate.mkdir(parents=True)
+    await _KIMI_CODE_MODULE._require_session(sandbox, home, _SAVED_ID, None)
+    duplicate.rmdir()
+    duplicate.touch()
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        await _KIMI_CODE_MODULE._require_session(sandbox, home, _SAVED_ID, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+@pytest.mark.parametrize("selector", ["HOME", "KIMI_CODE_HOME"])
+async def test_kimi_installs_skills_outside_the_selected_profile(
+    tmp_path: Path,
+    kimi_sandbox: KimiSandbox,
+    local_sandbox: SandboxEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+) -> None:
+    home = tmp_path / ".kimi-code"
+    caller = home / "skills" / "caller" / "SKILL.md"
+    caller.parent.mkdir(parents=True)
+    caller.write_text("Caller skill")
+    # A profile skill named like a supplied one: main's install replaced it.
+    same = home / "skills" / "example" / "SKILL.md"
+    same.parent.mkdir()
+    same.write_text("Caller example")
+
+    def write_file(file: str, contents: str, *, user: str | None = None) -> None:
+        path = Path(file)
+        assert path.is_relative_to(tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    async def launch(
+        *, options: ExecRemoteAwaitableOptions, **kwargs: Any
+    ) -> ExecResult[str]:
+        assert options.env is not None
+        launch_home = options.env["KIMI_CODE_HOME"]
+        write_file(_journal(launch_home, f"session_{uuid4()}"), "Native journal")
+        return ExecResult(True, 0, "Fixture answer", "")
+
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "sandbox_env", lambda _: local_sandbox)
+    monkeypatch.setattr(local_sandbox, "write_file", AsyncMock(side_effect=write_file))
+    monkeypatch.setattr(
+        local_sandbox, "read_file", AsyncMock(side_effect=FileNotFoundError)
+    )
+    monkeypatch.setattr(local_sandbox, "exec_remote", AsyncMock(side_effect=launch))
+    env = {"HOME": str(tmp_path)}
+    if selector == "KIMI_CODE_HOME":
+        env[selector] = str(home)
+    agent = kimi_code(
+        cwd=str(tmp_path),
+        env=env,
+        max_context_size=2000,
+        skills=[Skill(name="example", description="Example", instructions="Use tabs.")],
+    )
+    # The second launch relinks the profile over the first launch's install.
+    for _ in range(2):
+        await agent(_kimi_turn())
+
+    launch_dir = next(home.glob("inspect*"))
+    skills = launch_dir / "skills"
+    assert (skills / "caller").resolve() == caller.parent
+    assert not (skills / "example").is_symlink()
+    assert "Use tabs." in (skills / "example" / "SKILL.md").read_text()
+    assert sorted((home / "skills").iterdir()) == [caller.parent, same.parent]
+    assert [path.name for path in same.parent.iterdir()] == ["SKILL.md"]
+    assert caller.read_text() == "Caller skill"
+    assert same.read_text() == "Caller example"
+    config = tomllib.loads((launch_dir / "config.toml").read_text())
+    assert config["extra_skill_dirs"] == [str(skills)]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_kimi_links_sessions_from_an_empty_home(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    launch = tmp_path / "inspect"
+    await _KIMI_CODE_MODULE._link_profile(
+        local_sandbox, str(tmp_path), str(launch), None, link_sessions=True
+    )
+    assert list(launch.iterdir()) == [launch / "sessions"]
+
+    # An empty skills/ must not leave links to profile entries that do not exist.
+    (tmp_path / "skills").mkdir()
+    await _KIMI_CODE_MODULE._link_profile(
+        local_sandbox, str(tmp_path), str(launch), None, link_sessions=True
+    )
+    assert (launch / "sessions").is_symlink()
+    assert (launch / "sessions").samefile(tmp_path / "sessions")
+    assert sorted(path.name for path in launch.iterdir()) == ["sessions", "skills"]
+    assert list((launch / "skills").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Sandbox links require ln -T")
+async def test_kimi_links_the_selected_profile(
+    tmp_path: Path, local_sandbox: SandboxEnvironment
+) -> None:
+    sandbox = local_sandbox
+    home = str(tmp_path)
+    launch = tmp_path / "inspect"
+    directories = ("hooks", "agents", "workspace-trust")
+    for directory in directories:
+        (tmp_path / directory).mkdir()
+    for skill in ("caller", "example"):
+        (tmp_path / "skills" / skill).mkdir(parents=True)
+    (tmp_path / "AGENTS.md").write_text("Profile rules")
+    (tmp_path / "SYSTEM.md").write_text("Profile system prompt")
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox, home, str(launch), None, link_sessions=False
+    )
+    assert not (launch / "sessions").is_symlink()
+    for entry in (*directories, "AGENTS.md", "SYSTEM.md"):
+        assert (launch / entry).resolve() == tmp_path / entry
+    assert not (launch / "skills").is_symlink()
+    for skill in ("caller", "example"):
+        assert (launch / "skills" / skill).resolve() == tmp_path / "skills" / skill
+
+    # A supplied skill replaces the link to a profile skill of the same name.
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox,
+        home,
+        str(launch),
+        None,
+        link_sessions=False,
+        supplied_skills=["example"],
+    )
+    assert sorted(path.name for path in (launch / "skills").iterdir()) == ["caller"]
+    assert (tmp_path / "skills" / "example").is_dir()
+    # A later agent sharing the home without that skill sees the profile's again.
+    (launch / "skills" / "example").mkdir()
+    await _KIMI_CODE_MODULE._link_profile(
+        sandbox, home, str(launch), None, link_sessions=False
+    )
+    example = launch / "skills" / "example"
+    assert example.resolve() == tmp_path / "skills" / "example"
+
+    (launch / "sessions").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Cannot link Kimi sessions"):
+        await _KIMI_CODE_MODULE._link_profile(
+            sandbox, home, str(launch), None, link_sessions=True
+        )
+    (launch / "hooks").unlink()
+    (launch / "hooks").mkdir()
+    with pytest.raises(RuntimeError, match="Cannot link Kimi profile"):
+        await _KIMI_CODE_MODULE._link_profile(
+            sandbox, home, str(launch), None, link_sessions=False
+        )
+
+
+async def test_kimi_requires_one_new_journal(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookup = AsyncMock(side_effect=[set(), {"first", "second"}])
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "_session_journals", lookup)
+    with pytest.raises(RuntimeError, match="Cannot identify Kimi"):
+        await kimi_code(cwd="/workspace", max_context_size=2000)(_kimi_turn())
+
+
+async def test_kimi_follow_up_selects_the_owned_journal(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    await agent(_kimi_turn())
+    (journal,) = [file for file in kimi_sandbox.files if file.endswith("/wire.jsonl")]
+    owned = PurePosixPath(journal).parents[2].name
+    _, home = kimi_sandbox.launches[0]
+    kimi_sandbox.files[_journal(home, _SAVED_ID)] = "Unrelated session"
+
+    await agent(_kimi_turn(follow_up=True))
+
+    cmd, resumed_home = kimi_sandbox.launches[1]
+    assert resumed_home == home
+    assert cmd[-3:] == ["--session", owned, "--prompt=Next task"]
+
+
+@pytest.mark.parametrize(
+    ("home", "expected"), [("/custom", "/custom"), ("relative", "/workspace/relative")]
+)
+async def test_kimi_uses_effective_home_for_fresh_and_resumed_state(
+    kimi_sandbox: KimiSandbox, home: str, expected: str
+) -> None:
+    kimi_sandbox.files[f"{expected}/.kimi-code/config.toml"] = (
+        '[[permission.rules]]\ndecision = "deny"\npattern = "Shell"'
+    )
+    agent = kimi_code(cwd="/workspace", env={"HOME": home}, max_context_size=2000)
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    [(_, fresh), (command, resumed)] = kimi_sandbox.launches
+    assert resumed == fresh and fresh.startswith(f"{expected}/.kimi-code/")
+    settings = tomllib.loads(kimi_sandbox.files[f"{fresh}/config.toml"])
+    assert {"decision": "deny", "pattern": "Shell"} in settings["permission"]["rules"]
+    assert "--session" in command
+    assert [env["HOME"] for env in kimi_sandbox.launch_envs] == [expected, expected]
+
+
+async def test_kimi_skips_mcp_settings_that_the_cli_cannot_parse(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    home = "/workspace/existing kimi"
+    path = f"{home}/mcp.json"
+    original = '// ignored by Kimi\n{"mcpServers":{"disabled":{"command":"run"}}}'
+    kimi_sandbox.files[path] = original
+    agent = kimi_code(
+        cwd="/workspace",
+        env={"KIMI_CODE_HOME": home},
+        mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
+        max_context_size=2000,
+    )
+    await agent(_kimi_turn())
+    servers = json.loads(kimi_sandbox.files[f"{home}/inspect/mcp.json"])["mcpServers"]
+    assert set(servers) == {"bridge"}
+    config = tomllib.loads(kimi_sandbox.files[f"{home}/inspect/config.toml"])
+    assert config["permission"]["rules"] == [
+        {"decision": "allow", "pattern": "mcp__bridge__*"}
+    ]
+    assert kimi_sandbox.files[path] == original
+
+
+async def test_kimi_names_broken_profile_config(kimi_sandbox: KimiSandbox) -> None:
+    home = "/workspace/existing kimi"
+    path = f"{home}/config.toml"
+    kimi_sandbox.files[path] = "[invalid"
+    agent = kimi_code(
+        cwd="/workspace", env={"KIMI_CODE_HOME": home}, max_context_size=2000
+    )
+    with pytest.raises(RuntimeError, match="config.toml") as error:
+        await agent(_kimi_turn())
+    assert path in str(error.value)
+    assert not kimi_sandbox.launch_envs
+
+
+@pytest.mark.parametrize("centaur", [False, True])
+async def test_kimi_preserves_existing_profile(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, centaur: bool
+) -> None:
+    home = "/workspace/existing kimi"
+    original = {
+        f"{home}/config.toml": """
+default_model = "custom"  # user settings
+telemetry = true
+extra_skill_dirs = ["/existing"]
+[[hooks]]
+event = "UserPromptSubmit"
+command = "touch /tmp/profile-hook"
+[[permission.rules]]
+decision = "deny"
+pattern = "Shell"
+[models."custom.model"]
+provider = "original"
+""",
+        f"{home}/mcp.json": json.dumps(
+            {
+                "mcpServers": {
+                    "original": {"command": "run"},
+                    "bridge": {"command": "other"},
+                }
+            }
+        ),
+    }
+    kimi_sandbox.files.update(original)
+    run_centaur = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
+    agent = kimi_code(
+        cwd="/workspace",
+        env={"KIMI_CODE_HOME": "existing kimi", "KIMI_MCP_STARTUP_WAIT_MS": "15000"},
+        disallowed_tools=["WebFetch"],
+        mcp_servers=[MCPServerConfigStdio(name="bridge", command="serve")],
+        max_context_size=2000,
+        centaur=centaur,
+    )
+    await agent(_kimi_turn())
+    if centaur:
+        env = run_centaur.call_args.kwargs["agent_env"]
+    else:
+        await agent(_kimi_turn(follow_up=True))
+        env = kimi_sandbox.launch_envs[-1]
+    assert all(
+        kimi_sandbox.files[path] == contents for path, contents in original.items()
+    )
+    assert env["KIMI_MCP_STARTUP_WAIT_MS"] == "15000"
+    launch = env["KIMI_CODE_HOME"]
+    assert kimi_sandbox.session_roots[f"{launch}/sessions"] == f"{home}/sessions"
+    assert all(item["KIMI_CODE_HOME"] == launch for item in kimi_sandbox.launch_envs)
+    config = tomllib.loads(kimi_sandbox.files[f"{launch}/config.toml"])
+    assert config["default_model"] == "bridge" and not config["telemetry"]
+    assert config["providers"]["bridge"]["base_url"].startswith("http://localhost:")
+    assert config["models"]["custom.model"] == {"provider": "original"}
+    assert config["hooks"] == [
+        {"event": "UserPromptSubmit", "command": "touch /tmp/profile-hook"}
+    ]
+    assert config["extra_skill_dirs"] == ["/existing"]
+    assert config["permission"]["rules"] == [
+        {"decision": "deny", "pattern": "Shell"},
+        {"decision": "allow", "pattern": "mcp__bridge__*"},
+        {"decision": "deny", "pattern": "WebFetch"},
+    ]
+    servers = json.loads(kimi_sandbox.files[f"{launch}/mcp.json"])["mcpServers"]
+    assert servers["original"] == {"command": "run"}
+    assert servers["bridge"]["command"] == "serve"
+
+
+@pytest.mark.parametrize("case", ["unowned", "deleted", "explicit"])
+async def test_kimi_refuses_a_missing_session_before_install(
+    kimi_sandbox: KimiSandbox, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        resume_session_id=_SAVED_ID if case == "explicit" else None,
+    )
+    match = (
+        "no owned session ID"
+        if case == "unowned"
+        else f"session {_SAVED_ID} is missing"
+    )
+    kimi_sandbox.lookup_error = case == "unowned"
+    if case == "deleted":
+        await agent(_kimi_turn())
+        (journal,) = [
+            file for file in kimi_sandbox.files if file.endswith("/wire.jsonl")
+        ]
+        del kimi_sandbox.files[journal]
+        match = f"session {PurePosixPath(journal).parents[2].name} is missing"
+
+    launch_count = len(kimi_sandbox.launches)
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "ensure_agent_binary_installed", install)
+    with pytest.raises(RuntimeError, match=match):
+        await agent(_kimi_turn(follow_up=case != "explicit"))
+    install.assert_not_awaited()
+    assert len(kimi_sandbox.launches) == launch_count
+
+
+async def test_kimi_reattaches_to_a_saved_home(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = "/workspace/kimi state"
+    journal = _journal(home, _SAVED_ID)
+    kimi_sandbox.files[journal] = "Saved journal"
+    kimi_sandbox.files[str(PurePosixPath(journal).parents[2] / "state.json")] = "{}"
+    agent = kimi_code(
+        cwd="/workspace",
+        home_dir=home,
+        resume_session_id=_SAVED_ID,
+        max_context_size=2000,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(kimi_sandbox, "write_file", AsyncMock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            await agent(_kimi_turn())
+    await agent(_kimi_turn())
+
+    [(cmd, resumed_home)] = kimi_sandbox.launches
+    assert resumed_home == home
+    assert "--agent-file" not in cmd
+    assert cmd[-3:] == ["--session", _SAVED_ID, "--prompt=First task"]
+
+    await agent(_kimi_turn())
+    assert "--session" not in kimi_sandbox.launches[-1][0]
+    (fresh_id,) = [
+        PurePosixPath(path).parents[2].name
+        for path in kimi_sandbox.files
+        if path.endswith("/wire.jsonl") and path != journal
+    ]
+    await agent(_kimi_turn(follow_up=True))
+    assert kimi_sandbox.launches[-1][0][-3:] == [
+        "--session",
+        fresh_id,
+        "--prompt=Next task",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("home_dir", "env", "expected"),
+    [
+        pytest.param(None, None, "/root/.kimi-code", id="default"),
+        pytest.param("/custom", None, "/custom", id="home-dir"),
+        pytest.param("/custom", {"KIMI_CODE_HOME": "/override"}, "/override", id="env"),
+    ],
+)
+async def test_kimi_centaur_uses_the_native_home(
+    kimi_sandbox: KimiSandbox,
+    monkeypatch: pytest.MonkeyPatch,
+    home_dir: str | None,
+    env: dict[str, str] | None,
+    expected: str,
+) -> None:
+    run_centaur = AsyncMock()
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "_run_kimi_code_centaur", run_centaur)
+    agent = kimi_code(
+        cwd="/workspace",
+        centaur=True,
+        home_dir=home_dir,
+        env=env,
+        max_context_size=2000,
+    )
+    await agent(_kimi_turn())
+    await agent(_kimi_turn(follow_up=True))
+    assert run_centaur.await_count == 2
+    assert (
+        run_centaur.call_args.kwargs["agent_env"]["KIMI_CODE_HOME"]
+        == f"{expected}/inspect"
+    )
+
+
+async def test_kimi_refuses_a_journal_without_session_state(
+    kimi_sandbox: KimiSandbox,
+) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    await agent(_kimi_turn())
+    (state_file,) = [
+        file for file in kimi_sandbox.files if file.endswith("/state.json")
+    ]
+    del kimi_sandbox.files[state_file]
+
+    with pytest.raises(RuntimeError, match="session .* is missing"):
+        await agent(_kimi_turn(follow_up=True))
+    assert len(kimi_sandbox.launches) == 1
+
+
+async def test_kimi_refuses_state_removed_during_setup(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = kimi_code(cwd="/workspace", max_context_size=2000)
+    await agent(_kimi_turn())
+    (state_file,) = [
+        path for path in kimi_sandbox.files if path.endswith("/state.json")
+    ]
+    write_file = kimi_sandbox.write_file
+
+    async def write_and_remove(
+        file: str, contents: str, *, user: str | None = None
+    ) -> None:
+        await write_file(file, contents, user=user)
+        if file.endswith("/config.toml"):
+            kimi_sandbox.files.pop(state_file, None)
+
+    monkeypatch.setattr(kimi_sandbox, "write_file", write_and_remove)
+    with pytest.raises(RuntimeError, match="Cannot resume Kimi: session .* is missing"):
+        await agent(_kimi_turn(follow_up=True))
+    assert len(kimi_sandbox.launches) == 1
+
+
+async def test_kimi_refuses_retry_if_state_disappears_during_mcp_readiness(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kimi_sandbox.mcp_server_configs = [
+        MCPServerConfigHTTP(name="tools", type="http", url="http://localhost:3000")
+    ]
+
+    async def wait(*args: Any, **kwargs: Any) -> None:
+        if kimi_sandbox.launches:
+            (state_file,) = [
+                path for path in kimi_sandbox.files if path.endswith("/state.json")
+            ]
+            del kimi_sandbox.files[state_file]
+
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "wait_for_mcp_endpoints", wait)
+    monkeypatch.setattr(
+        _KIMI_CODE_MODULE, "score", AsyncMock(return_value=[Score(value=0)])
+    )
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        attempts=AgentAttempts(2, incorrect_message="Retry"),
+    )
+    with pytest.raises(RuntimeError, match="Cannot resume Kimi: session .* is missing"):
+        await agent(_kimi_turn())
+    assert len(kimi_sandbox.launches) == 1
+
+
+@pytest.mark.parametrize("prefix", ["- ", "--help ", "/workspace/", "?"])
+async def test_kimi_preserves_task_prefixes(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setattr(
+        _KIMI_CODE_MODULE,
+        "score",
+        AsyncMock(side_effect=[[Score(value=1)], [Score(value=0)]]),
+    )
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        attempts=AgentAttempts(2, incorrect_message=prefix + "Retry"),
+    )
+    for follow_up, text in [(False, "First"), (True, "Next")]:
+        turn = _kimi_turn(follow_up=follow_up)
+        turn.messages[-1] = ChatMessageUser(content=prefix + text)
+        await agent(turn)
+    assert [cmd[-1] for cmd, _ in kimi_sandbox.launches] == [
+        f"--prompt={prefix}{text}" for text in ("First", "Next", "Retry")
+    ]
+
+
+async def test_kimi_binds_profile_on_fresh_calls_only(
+    kimi_sandbox: KimiSandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scores = AsyncMock(side_effect=[[Score(value=0.0)], [Score(value=1.0)]])
+    monkeypatch.setattr(_KIMI_CODE_MODULE, "score", scores)
+    agent = kimi_code(
+        cwd="/workspace",
+        max_context_size=2000,
+        system_prompt="Appended rules for ${cwd} and ${base_prompt}",
+        attempts=AgentAttempts(2, incorrect_message="Retry task"),
+    )
+
+    await agent(_kimi_turn())
+    await agent(_kimi_turn())
+
+    [(first, home), (retry, _), (fresh, fresh_home)] = kimi_sandbox.launches
+    (journal, _) = [file for file in kimi_sandbox.files if file.endswith("/wire.jsonl")]
+    assert retry[-3:] == [
+        "--session",
+        PurePosixPath(journal).parents[2].name,
+        "--prompt=Retry task",
+    ]
+    assert "--agent-file" not in retry
+    assert fresh_home == home
+    for cmd in (first, fresh):
+        profile = cmd[cmd.index("--agent-file") + 1]
+        assert PurePosixPath(profile).parent == PurePosixPath(home, "profiles")
+        assert kimi_sandbox.files[profile].endswith(
+            "${base_prompt}\n\nCaller rules\n\n"
+            "Appended rules for $${role_additional}{cwd} and $${role_additional}{base_prompt}\n"
+        )
+        assert cmd[-1] == "--prompt=First task"
+    assert (
+        first[first.index("--agent-file") + 1] != fresh[fresh.index("--agent-file") + 1]
+    )
+
+
+async def test_kimi_preserves_session_lookup_error(kimi_sandbox: KimiSandbox) -> None:
+    kimi_sandbox.lookup_error = True
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot resume Kimi: failed to inspect sessions.*Permission denied",
+    ):
+        await kimi_code(
+            cwd="/workspace", max_context_size=2000, resume_session_id=_SAVED_ID
+        )(_kimi_turn())
+    assert not kimi_sandbox.launches
 
 
 def test_resolve_version_latest_fetches_pointer_then_manifest() -> None:
@@ -108,16 +965,20 @@ def test_config_toml_routes_bridge_and_wires_rules() -> None:
         model="openai/gpt-5",
         max_context_size=131072,
     )
-    assert 'base_url = "http://localhost:3123/v1"' in toml
-    assert 'default_model = "bridge"' in toml
-    assert 'extra_skill_dirs = ["/root/.kimi-code/skills"]' in toml
-    assert 'pattern = "mcp__engine__*"' in toml
-    assert 'decision = "allow"' in toml
-    assert 'pattern = "WebFetch"' in toml
-    assert 'decision = "deny"' in toml
-    assert toml.startswith('default_model = "bridge"\ntelemetry = false\n')
-    assert 'model = "openai/gpt-5"' in toml
-    assert "max_context_size = 131072" in toml
+    parsed = tomllib.loads(toml)
+    assert parsed["providers"]["bridge"]["base_url"] == "http://localhost:3123/v1"
+    assert parsed["default_model"] == "bridge"
+    assert parsed["telemetry"] is False
+    assert parsed["extra_skill_dirs"] == ["/root/.kimi-code/skills"]
+    assert parsed["permission"]["rules"] == [
+        {"pattern": "mcp__engine__*", "decision": "allow"},
+        {"pattern": "WebFetch", "decision": "deny"},
+    ]
+    assert parsed["models"]["bridge"] == {
+        "provider": "bridge",
+        "model": "openai/gpt-5",
+        "max_context_size": 131072,
+    }
 
     # user-supplied strings are escaped rather than breaking the TOML
     toml = _config_toml(
@@ -128,8 +989,9 @@ def test_config_toml_routes_bridge_and_wires_rules() -> None:
         model='alias"name',
         max_context_size=8192,
     )
-    assert 'pattern = "Web\\"Fetch\\\\x"' in toml
-    assert 'model = "alias\\"name"' in toml
+    parsed = tomllib.loads(toml)
+    assert parsed["permission"]["rules"][0]["pattern"] == 'Web"Fetch\\x'
+    assert parsed["models"]["bridge"]["model"] == 'alias"name'
 
 
 @pytest.mark.parametrize(
