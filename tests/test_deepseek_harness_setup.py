@@ -348,9 +348,10 @@ def test_output_limit_is_passed_so_dsh_can_budget_compaction() -> None:
 
 
 def test_event_stream_parsing() -> None:
+    session_id = "session-18e430c0-c8b0-4370-bc9b-dc088173df61"
     stdout = "\n".join(
         [
-            json.dumps({"type": "session", "sessionId": "session-1", "cwd": "/w"}),
+            json.dumps({"type": "session", "sessionId": session_id, "cwd": "/w"}),
             "not json",
             json.dumps({"type": "status", "phase": "turn_start", "turn": 1}),
             json.dumps(
@@ -362,7 +363,7 @@ def test_event_stream_parsing() -> None:
     )
     events = _parse_events(stdout)
     assert len(events) == 4
-    assert _session_id(events) == "session-1"
+    assert _session_id(events) == session_id
     assert _turn_end_reason(events) == "aborted"
     assert _session_id([]) is None
     assert _turn_end_reason([{"type": "error", "message": "boom"}]) == "error: boom"

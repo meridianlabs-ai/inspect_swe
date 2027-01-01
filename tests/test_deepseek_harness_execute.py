@@ -7,13 +7,19 @@ runs there, and what it hands the bridge.
 
 import importlib
 import json
+import shlex
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from typing import Any
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import anyio
 import pytest
-from inspect_ai.agent import AgentBridgeContext, AgentState, BridgedToolsSpec
+from inspect_ai.agent import Agent, AgentBridgeContext, AgentState, BridgedToolsSpec
 from inspect_ai.agent._bridge.context import (
     bridged_request_scope,
     current_agent_bridge_context,
@@ -30,13 +36,18 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.scorer import Score
 from inspect_ai.tool import (
     MCPServerConfigHTTP,
     MCPServerConfigStdio,
+    Skill,
     Tool,
     ToolDef,
     tool,
 )
+from inspect_ai.util import ExecResult, SandboxEnvironment, Store, store
+from inspect_ai.util._store import init_subtask_store
+from inspect_swe import deepseek_harness
 from inspect_swe._deepseek_harness._events.consumer import DshConsumer
 
 from tests.dsh_shapes import (
@@ -50,12 +61,12 @@ from tests.dsh_shapes import (
 # the package re-exports the agent function under the module's name
 dsh_module = importlib.import_module("inspect_swe._deepseek_harness.deepseek_harness")
 mcp_module = importlib.import_module("inspect_swe._deepseek_harness.mcp")
-sandbox_module = importlib.import_module("inspect_swe._util.sandbox")
 
 # embedded double quotes, blank lines, a leading dash, no trailing newline
 PROMPT = '--help me write the opposite of the word "left".\n\nAnswer with one word'
 
-SESSION_EVENT = json.dumps({"type": "session", "sessionId": "session-1234"})
+SESSION_ID = "session-049a83f9-7c9d-4986-b704-44754b663ee4"
+OTHER_SESSION_ID = "session-f90ff9a9-722f-435b-97dd-fb95196f1b07"
 
 
 class FakeResult:
@@ -97,38 +108,66 @@ class FakeSandbox:
         self.exec_remote_calls: list[dict[str, Any]] = []
         self.execs: list[list[str]] = []
         self.written: dict[str, str] = {}
+        self.user: str | None = None
+        self.journals: set[str] = set()
+        self.next_session = SESSION_ID
+        self.reported_session: str | int | None = None
+        self.omit_session_event = False
+        self.lookup_error = False
         self.bridge: FakeBridge | None = None
         self.on_run: Callable[[FakeBridge], FakeResult | None] | None = None
 
     async def exec(self, cmd: list[str], **kwargs: Any) -> FakeResult:
+        assert kwargs.get("user") == self.user
         self.execs.append(cmd)
-        if cmd[:2] == ["sh", "-c"] and "HOME" in cmd[2]:
+        if cmd == ["bash", "-c", 'echo "$HOME"']:
             return FakeResult(stdout="/root\n")
         if cmd[:2] == ["sh", "-c"] and "head -n 1" in cmd[2]:
-            return FakeResult(stdout=SESSION_EVENT + "\n")
+            return FakeResult(stdout=self.written[cmd[-1]])
+        if cmd[:2] == ["sh", "-c"] and "find_session_files" in cmd[2]:
+            if self.lookup_error:
+                return FakeResult(success=False, stderr="Permission denied")
+            pattern = cmd[cmd.index("-path") + 1]
+            return FakeResult(
+                stdout="\n".join(
+                    path
+                    for path in self.journals
+                    if path.startswith(cmd[4] + "/") and fnmatchcase(path, pattern)
+                )
+            )
         return FakeResult()
 
-    async def write_file(self, path: str, contents: str) -> None:
+    async def write_file(
+        self, path: str, contents: str, *, user: str | None = None
+    ) -> None:
+        assert user == self.user
         self.written[path] = contents
 
     async def exec_remote(
         self, cmd: list[str], options: Any, stream: bool
     ) -> FakeResult:
+        assert options.user == self.user
         self.exec_remote_calls.append({"cmd": cmd, "options": options})
+        events_path = shlex.split(cmd[2])[-1]
+        session_id = (
+            cmd[cmd.index("--session-id") + 1]
+            if "--session-id" in cmd
+            else self.next_session
+        )
+        home = PurePosixPath(options.cwd, options.env["DSH_HOME"])
+        self.journals.add(
+            f"{home}/sessions/workspace/{session_id}/session.v4.jsonl.zstd"
+        )
+        self.written[events_path] = (
+            ""
+            if self.omit_session_event
+            else json.dumps(
+                {"type": "session", "sessionId": self.reported_session or session_id}
+            )
+        )
         assert self.bridge is not None
         result = self.on_run(self.bridge) if self.on_run is not None else None
         return result or FakeResult()
-
-
-class FakeStore:
-    def __init__(self) -> None:
-        self.values: dict[str, Any] = {}
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.values.get(key, default)
-
-    def set(self, key: str, value: Any) -> None:
-        self.values[key] = value
 
 
 class Run:
@@ -136,7 +175,7 @@ class Run:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.sbox = FakeSandbox()
-        self.store = FakeStore()
+        init_subtask_store(Store())
         self.bridges: list[FakeBridge] = []
         sbox = self.sbox
 
@@ -163,13 +202,12 @@ class Run:
         monkeypatch.setattr(dsh_module, "resolve_agent_cwd", fake_cwd)
         monkeypatch.setattr(dsh_module, "ensure_agent_binary_installed", fake_install)
         monkeypatch.setattr(dsh_module, "wait_for_mcp_endpoints", fake_wait)
-        monkeypatch.setattr(dsh_module, "store", lambda: self.store)
-        monkeypatch.setattr(sandbox_module, "store", lambda: self.store)
+
+    def agent(self, **kwargs: Any) -> Agent:
+        return deepseek_harness(model="mockllm/model", context_window=100_000, **kwargs)
 
     def __call__(self, messages: list[ChatMessage], **kwargs: Any) -> AgentState:
-        agent = dsh_module.deepseek_harness(
-            model="mockllm/model", context_window=100_000, **kwargs
-        )
+        agent = self.agent(**kwargs)
         state: AgentState = anyio.run(agent, AgentState(messages=messages))
         return state
 
@@ -183,15 +221,69 @@ class Run:
     @property
     def patch(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = json.loads(
-            self.sbox.written["/root/.dsh-inspect/inspect.patch.yml"]
+            self.sbox.written[self.dsh_argv[self.dsh_argv.index("--patch") + 1]]
         )
         return rows
+
+    @property
+    def prompt_path(self) -> str:
+        return shlex.split(self.sbox.exec_remote_calls[-1]["cmd"][2])[3]
 
 
 @pytest.fixture
 def run(monkeypatch: pytest.MonkeyPatch) -> Run:
     init_transcript(Transcript())
     return Run(monkeypatch)
+
+
+def test_deepseek_uses_the_agent_user_for_setup_and_resume(run: Run) -> None:
+    run.sbox.user = "worker"
+    agent = run.agent(user="worker", env={"DSH_HOME": "/home/worker/private"})
+    first = ChatMessageUser(content=PROMPT)
+    anyio.run(agent, AgentState(messages=[first]))
+    anyio.run(
+        agent, AgentState(messages=[first, ChatMessageAssistant(content="Done"), first])
+    )
+    assert len(run.sbox.exec_remote_calls) == 2
+
+
+@pytest.mark.parametrize("after_setup", [False, True])
+def test_deepseek_checks_launch_limits(
+    run: Run, monkeypatch: pytest.MonkeyPatch, after_setup: bool
+) -> None:
+    stop = RuntimeError("launch blocked")
+    check = Mock(side_effect=[None, stop] if after_setup else [stop])
+    monkeypatch.setattr(dsh_module, "check_agent_launch_limits", check)
+    with pytest.raises(RuntimeError, match="launch blocked"):
+        run([ChatMessageUser(content=PROMPT)])
+    assert bool(run.sbox.written) == after_setup
+    assert not run.sbox.exec_remote_calls
+
+
+async def test_deepseek_requires_the_requested_native_journal(tmp_path: Path) -> None:
+    async def exec_local(cmd: list[str], *, user: str | None) -> ExecResult[str]:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return ExecResult(
+            result.returncode == 0, result.returncode, result.stdout, result.stderr
+        )
+
+    sandbox = create_autospec(SandboxEnvironment, instance=True)
+    sandbox.exec.side_effect = exec_local
+    root = tmp_path / "sessions" / "workspace"
+    journal = root / SESSION_ID / "session.v4.jsonl.zstd"
+    journal.mkdir(parents=True)
+    for path in (
+        journal.with_name("notes.txt"),
+        root / "session-other" / journal.name,
+        tmp_path / SESSION_ID / journal.name,
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with pytest.raises(RuntimeError, match="is missing"):
+        await dsh_module._require_session(sandbox, str(tmp_path), SESSION_ID, None)
+    journal.rmdir()
+    journal.touch()
+    await dsh_module._require_session(sandbox, str(tmp_path), SESSION_ID, None)
 
 
 def _generation(
@@ -227,42 +319,465 @@ def test_task_reaches_dsh_byte_for_byte(run: Run) -> None:
     """The bridge anchors the main thread on the task input, so nothing may alter it."""
     run([ChatMessageUser(content=PROMPT)])
 
-    assert run.sbox.written["/root/.dsh-inspect/prompt.txt"] == PROMPT
+    assert run.sbox.written[run.prompt_path] == PROMPT
     argv = run.dsh_argv
-    assert argv == [
-        "/opt/dsh/dsh",
-        "--profile",
-        "headless",
-        "--patch",
-        "/root/.dsh-inspect/inspect.patch.yml",
-        "--json",
-    ]
+    assert argv[:4] == ["/opt/dsh/dsh", "--profile", "headless", "--patch"]
+    assert PurePosixPath(argv[4]).name == "inspect.patch.yml"
+    assert argv[5:] == ["--json"]
     wrapper = run.sbox.exec_remote_calls[-1]["cmd"][2]
-    assert "< /root/.dsh-inspect/prompt.txt" in wrapper
+    assert shlex.split(wrapper)[2:4] == ["<", run.prompt_path]
     assert not any(PROMPT in arg for arg in run.sbox.exec_remote_calls[-1]["cmd"])
 
 
 def test_system_messages_are_sent_once_and_the_session_is_resumed(run: Run) -> None:
     system = ChatMessageSystem(content="Be terse.")
-    run([system, ChatMessageUser(content=PROMPT)], system_prompt="Use tabs.")
-    assert run.sbox.written["/root/.dsh-inspect/prompt.txt"] == (
-        f"Be terse.\n\nUse tabs.\n\n{PROMPT}"
-    )
+    agent = run.agent(system_prompt="Use tabs.")
+    anyio.run(agent, AgentState(messages=[system, ChatMessageUser(content=PROMPT)]))
+    assert run.sbox.written[run.prompt_path] == f"Be terse.\n\nUse tabs.\n\n{PROMPT}"
     assert "--session-id" not in run.dsh_argv
 
     # a later turn on the same sample continues dsh's session, which already
     # holds the system text: sending it again would double it
-    run(
-        [
-            system,
-            ChatMessageUser(content=PROMPT),
-            ChatMessageAssistant(content="right"),
-            ChatMessageUser(content="And of up?"),
-        ],
-        system_prompt="Use tabs.",
+    anyio.run(
+        agent,
+        AgentState(
+            messages=[
+                system,
+                ChatMessageUser(content=PROMPT),
+                ChatMessageAssistant(content="right"),
+                ChatMessageUser(content="And of up?"),
+            ]
+        ),
     )
-    assert run.sbox.written["/root/.dsh-inspect/prompt.txt"] == "And of up?"
-    assert run.dsh_argv[-2:] == ["--session-id", "session-1234"]
+    assert run.sbox.written[run.prompt_path] == "And of up?"
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+
+
+def test_agents_resume_their_own_sessions(run: Run) -> None:
+    alice, bob = run.agent(), run.agent()
+    initial = AgentState(messages=[ChatMessageUser(content=PROMPT)])
+    anyio.run(alice, initial)
+    run.sbox.next_session = OTHER_SESSION_ID
+    anyio.run(bob, initial)
+
+    for agent, session_id in ((alice, SESSION_ID), (bob, OTHER_SESSION_ID)):
+        anyio.run(
+            agent,
+            AgentState(
+                messages=[
+                    ChatMessageAssistant(content="right"),
+                    ChatMessageUser(content="Next"),
+                ]
+            ),
+        )
+        assert run.dsh_argv[-2:] == ["--session-id", session_id]
+
+
+def test_deepseek_isolates_one_agent_across_stores(run: Run) -> None:
+    agent = run.agent()
+    samples = [(Store(), SESSION_ID), (Store(), OTHER_SESSION_ID)]
+    for sample, sid in samples:
+        init_subtask_store(sample)
+        run.sbox.next_session = sid
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    for sample, sid in [*samples, deepcopy(samples[0])]:
+        init_subtask_store(sample)
+        followup = AgentState(
+            messages=[
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Next"),
+            ]
+        )
+        anyio.run(agent, followup)
+        assert run.dsh_argv[-2:] == ["--session-id", sid]
+
+
+def test_deepseek_applies_explicit_resume_in_each_store(run: Run) -> None:
+    fresh = AgentState(messages=[ChatMessageUser(content=PROMPT)])
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(run.agent(), fresh)
+    agent = run.agent(resume_session_id=SESSION_ID)
+    anyio.run(agent, fresh)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    parent = store()
+    init_subtask_store(deepcopy(parent))
+    run.sbox.next_session = OTHER_SESSION_ID
+    anyio.run(agent, fresh)
+    assert "--session-id" not in run.dsh_argv
+    init_subtask_store(parent)
+    anyio.run(agent, followup)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    init_subtask_store(Store())
+    anyio.run(agent, fresh)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+
+
+@pytest.mark.parametrize("omit_id", [False, True])
+def test_failed_fresh_launch_preserves_owner(run: Run, omit_id: bool) -> None:
+    agent = run.agent()
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    run.sbox.next_session = OTHER_SESSION_ID
+    run.sbox.omit_session_event = omit_id
+    run.sbox.on_run = lambda _: FakeResult(success=False, stderr="Launch failed")
+    with pytest.raises(RuntimeError, match="Launch failed"):
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content="New task")]))
+    run.sbox.on_run = None
+    run.sbox.omit_session_event = False
+    followup = AgentState(
+        messages=[ChatMessageAssistant(content="Done"), ChatMessageUser(content="Next")]
+    )
+    anyio.run(agent, followup)
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+
+
+def test_agents_use_separate_launch_files(run: Run) -> None:
+    run([ChatMessageUser(content="Alice's task")])
+    run([ChatMessageUser(content="Bob's task")])
+
+    paths: list[str] = []
+    for launch, task in zip(
+        run.sbox.exec_remote_calls, ("Alice's task", "Bob's task"), strict=True
+    ):
+        cmd = launch["cmd"]
+        _, _, _, prompt, _, events = shlex.split(cmd[2])
+        patch = cmd[cmd.index("--patch") + 1]
+        assert run.sbox.written[prompt] == task
+        assert [PurePosixPath(path).name for path in (prompt, patch, events)] == [
+            "prompt.txt",
+            "inspect.patch.yml",
+            "events.jsonl",
+        ]
+        assert launch["options"].env["DSH_HOME"] == "/root/.dsh-inspect"
+        paths.extend((prompt, patch, events))
+    assert len(set(paths)) == 6
+
+
+def test_same_agent_concurrent_launches_keep_separate_files(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def check() -> None:
+        agent = run.agent()
+        first_waiting, both_staged = anyio.Event(), anyio.Event()
+        launch = run.sbox.exec_remote
+        observed: list[tuple[str, str, str, str]] = []
+
+        async def delayed_launch(
+            cmd: list[str], options: Any, stream: bool
+        ) -> FakeResult:
+            _, _, _, prompt, _, events = shlex.split(cmd[2])
+            patch = cmd[cmd.index("--patch") + 1]
+            if first_waiting.is_set():
+                both_staged.set()
+            else:
+                first_waiting.set()
+                await both_staged.wait()
+            observed.append((run.sbox.written[prompt], prompt, events, patch))
+            return await launch(cmd, options, stream)
+
+        monkeypatch.setattr(run.sbox, "exec_remote", delayed_launch)
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                agent, AgentState(messages=[ChatMessageUser(content="First")])
+            )
+            await first_waiting.wait()
+            group.start_soon(
+                agent, AgentState(messages=[ChatMessageUser(content="Second")])
+            )
+
+        assert sorted(row[0] for row in observed) == ["First", "Second"]
+        assert all(
+            left != right
+            for left, right in zip(observed[0][1:], observed[1][1:], strict=True)
+        )
+        assert len({bridge.kwargs["port"] for bridge in run.bridges}) == 2
+
+    anyio.run(check)
+
+
+@pytest.mark.parametrize(
+    ("home", "expected"), [("/custom", "/custom"), ("custom", "/root/custom")]
+)
+def test_home_override_controls_fresh_and_resumed_storage(
+    run: Run, home: str, expected: str
+) -> None:
+    agent = run.agent(env={"HOME": home, "XDG_CACHE_HOME": "/custom-cache"})
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    anyio.run(
+        agent,
+        AgentState(
+            messages=[
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Next"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    assert [row["options"].env["HOME"] for row in run.sbox.exec_remote_calls] == [
+        expected,
+        expected,
+    ]
+    assert [row["options"].env["DSH_HOME"] for row in run.sbox.exec_remote_calls] == [
+        f"{expected}/.dsh-inspect"
+    ] * 2
+    for launch in run.sbox.exec_remote_calls:
+        assert launch["options"].env["XDG_CACHE_HOME"] == "/custom-cache"
+
+
+@pytest.mark.parametrize("omitted", [False, True], ids=["mismatch", "omitted"])
+def test_deepseek_checks_reported_resume_id(run: Run, omitted: bool) -> None:
+    run([ChatMessageUser(content="First")])
+    run.sbox.reported_session = OTHER_SESSION_ID
+    run.sbox.omit_session_event = omitted
+    if omitted:
+        run([ChatMessageUser(content="Resume")], resume_session_id=SESSION_ID)
+    else:
+        with pytest.raises(
+            RuntimeError,
+            match=f"expected session {SESSION_ID}, reported {OTHER_SESSION_ID}",
+        ):
+            run([ChatMessageUser(content="Resume")], resume_session_id=SESSION_ID)
+
+
+def test_deepseek_lookup_preserves_inspection_error(run: Run) -> None:
+    run.sbox.lookup_error = True
+    with pytest.raises(
+        RuntimeError, match="failed to inspect sessions.*Permission denied"
+    ):
+        run([ChatMessageUser(content="Resume")], resume_session_id=SESSION_ID)
+    assert not run.sbox.exec_remote_calls
+
+
+@pytest.mark.parametrize(
+    "reported", [None, "session-*", 1], ids=["omitted", "pattern", "non-string"]
+)
+def test_deepseek_successful_fresh_launch_requires_a_native_session_id(
+    run: Run, reported: str | int | None
+) -> None:
+    run.sbox.omit_session_event = reported is None
+    run.sbox.reported_session = reported
+    error = (
+        "DeepSeek did not report its native session ID"
+        if reported is None
+        else "DeepSeek reported an invalid native session ID"
+    )
+    with pytest.raises(RuntimeError, match=error):
+        run([ChatMessageUser(content=PROMPT)])
+
+
+def test_deepseek_canonicalizes_reported_session_ids(run: Run) -> None:
+    run.sbox.reported_session = f"session-{SESSION_ID.removeprefix('session-').upper()}"
+    agent = run.agent()
+    first = ChatMessageUser(content=PROMPT)
+    anyio.run(agent, AgentState(messages=[first]))
+    anyio.run(
+        agent,
+        AgentState(
+            messages=[
+                first,
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Next"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[run.dsh_argv.index("--session-id") + 1] == SESSION_ID
+
+
+def test_explicit_session_survives_interrupted_setup(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run([ChatMessageUser(content=PROMPT)])
+    agent = run.agent(resume_session_id=SESSION_ID)
+
+    async def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.sbox, "write_file", interrupt)
+        with pytest.raises(TimeoutError):
+            anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Next")]))
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content="Next")]))
+    assert len(run.sbox.exec_remote_calls) == 2
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+
+
+def test_explicit_session_id_reattaches_in_configured_home(run: Run) -> None:
+    env = {"DSH_HOME": "private-dsh"}
+    run([ChatMessageUser(content=PROMPT)], env=env)
+    resumed = run.agent(
+        env=env, system_prompt="Use tabs.", resume_session_id=SESSION_ID
+    )
+    anyio.run(
+        resumed,
+        AgentState(
+            messages=[
+                ChatMessageSystem(content="Be terse."),
+                ChatMessageUser(content="Next"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    assert run.sbox.written[run.prompt_path] == "Next"
+
+    run.sbox.next_session = OTHER_SESSION_ID
+    fresh = ChatMessageUser(content="Independent task")
+    anyio.run(resumed, AgentState(messages=[fresh]))
+    assert "--session-id" not in run.dsh_argv
+    assert run.sbox.written[run.prompt_path] == "Use tabs.\n\nIndependent task"
+    anyio.run(
+        resumed,
+        AgentState(
+            messages=[
+                fresh,
+                ChatMessageAssistant(content="Done"),
+                ChatMessageUser(content="Follow-up"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[-2:] == ["--session-id", OTHER_SESSION_ID]
+
+
+@pytest.mark.parametrize(
+    ("configured_home", "expected_home"),
+    [
+        pytest.param("", "/root/.dsh-inspect", id="empty"),
+        pytest.param("private-dsh", "/root/private-dsh", id="relative"),
+        pytest.param("/tmp/dsh/", "/tmp/dsh/", id="trailing-slash"),
+    ],
+)
+def test_resumes_with_configured_home(
+    run: Run, configured_home: str, expected_home: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = AsyncMock()
+    monkeypatch.setattr(dsh_module, "install_skills", install)
+    skill = Skill(name="example", description="Example", instructions="Use tabs.")
+    agent = run.agent(env={"HOME": "", "DSH_HOME": configured_home}, skills=[skill])
+    anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+    anyio.run(
+        agent,
+        AgentState(
+            messages=[
+                ChatMessageAssistant(content="right"),
+                ChatMessageUser(content="Next"),
+            ]
+        ),
+    )
+    assert run.dsh_argv[-2:] == ["--session-id", SESSION_ID]
+    for launch, call in zip(
+        run.sbox.exec_remote_calls, install.await_args_list, strict=True
+    ):
+        cmd = launch["cmd"]
+        patch = cmd[cmd.index("--patch") + 1]
+        skills = str(PurePosixPath(patch).parent / "skills")
+        assert call.args[-1] == skills
+        rows = json.loads(run.sbox.written[patch])
+        [provider] = next(row["insert"] for row in rows if "insert" in row)
+        assert provider["id"] == "inspect-skills"
+        assert provider["name"] == "@deepseek-ai/dsh-skill-filesystem"
+        assert provider["config"] == {
+            "providerName": "inspect",
+            "includeDefaultRoots": False,
+            "customSkillDirs": [skills],
+        }
+        assert launch["options"].env["HOME"] == "/root"
+        assert launch["options"].env["DSH_HOME"] == expected_home
+        assert shlex.split(launch["cmd"][2])[3].startswith(
+            f"{expected_home.rstrip('/')}/inspect-"
+        )
+
+
+@pytest.mark.parametrize(
+    "session_id", ["missing-prefix", "session-*", b"session-invalid"]
+)
+def test_rejects_invalid_session_id(session_id: str | bytes) -> None:
+    with pytest.raises(
+        ValueError, match="resume_session_id must be a valid native session ID"
+    ):
+        dsh_module.deepseek_harness(resume_session_id=session_id)
+
+
+@pytest.mark.parametrize("case", ["no-pointer", "deleted-journal", "explicit-id"])
+def test_refuses_to_resume_missing_session(
+    run: Run, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run.sbox.lookup_error = case == "no-pointer"
+    agent = run.agent(resume_session_id=SESSION_ID if case == "explicit-id" else None)
+    if case == "deleted-journal":
+        anyio.run(agent, AgentState(messages=[ChatMessageUser(content=PROMPT)]))
+        run.sbox.journals.clear()
+    count = len(run.sbox.exec_remote_calls)
+
+    messages: list[ChatMessage] = (
+        [ChatMessageUser(content="Next")]
+        if case == "explicit-id"
+        else [ChatMessageAssistant(content="right"), ChatMessageUser(content="Next")]
+    )
+    reason = (
+        "no owned session ID"
+        if case == "no-pointer"
+        else f"session {SESSION_ID} is missing"
+    )
+    install = AsyncMock(side_effect=RuntimeError("installer unavailable"))
+    monkeypatch.setattr(dsh_module, "ensure_agent_binary_installed", install)
+    with pytest.raises(RuntimeError, match=reason):
+        anyio.run(agent, AgentState(messages=messages))
+    install.assert_not_awaited()
+    assert len(run.sbox.exec_remote_calls) == count
+
+
+def test_retry_after_refusal_without_session_id_raises_before_launch(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scored retry needs a native session to continue, even after a refusal."""
+
+    def dsh(bridge: FakeBridge) -> FakeResult:
+        _generation(
+            bridge.consumer,
+            conversation(root_task(PROMPT)),
+            assistant("I can't help with that."),
+            stop_reason="content_filter",
+        )
+        return FakeResult(success=False, stderr="dsh: turn ended: refusal")
+
+    async def incorrect_score(state: AgentState) -> list[Score]:
+        return [Score(value=0)]
+
+    run.sbox.on_run = dsh
+    run.sbox.omit_session_event = True
+    monkeypatch.setattr(dsh_module, "score", incorrect_score)
+    with pytest.raises(RuntimeError, match="no owned session ID"):
+        run([ChatMessageUser(content=PROMPT)], attempts=2)
+    assert len(run.sbox.exec_remote_calls) == 1
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_resume_rechecks_journal_after_staging_prompt(
+    run: Run, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    write_file = run.sbox.write_file
+
+    async def write_and_delete(
+        path: str, contents: str, *, user: str | None = None
+    ) -> None:
+        await write_file(path, contents, user=user)
+        if path.endswith("/prompt.txt") and run.sbox.exec_remote_calls:
+            run.sbox.journals.clear()
+
+    async def incorrect_score(state: AgentState) -> list[Score]:
+        return [Score(value=0)]
+
+    if not retry:
+        run([ChatMessageUser(content=PROMPT)])
+    monkeypatch.setattr(run.sbox, "write_file", write_and_delete)
+    monkeypatch.setattr(dsh_module, "score", incorrect_score)
+    with pytest.raises(RuntimeError, match=f"session {SESSION_ID} is missing"):
+        run(
+            [ChatMessageUser(content="Next")],
+            attempts=2 if retry else 1,
+            resume_session_id=None if retry else SESSION_ID,
+        )
+    assert len(run.sbox.exec_remote_calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +1316,7 @@ def test_refusal_exit_is_scored_not_raised(run: Run) -> None:
         return FakeResult(success=False, stderr="dsh: turn ended: refusal")
 
     run.sbox.on_run = dsh
+    run.sbox.omit_session_event = True
     state = run([ChatMessageUser(content=PROMPT)])
     assert state.output is refusal[0]
     assert state.output.stop_reason == "content_filter"

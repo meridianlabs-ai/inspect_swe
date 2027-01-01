@@ -29,6 +29,7 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. These are visible to the model (its shell tool can print them). |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -59,6 +60,18 @@ The only key `dsh` is given for inference is a dummy one for the model bridge.
 `dsh` connects to the remaining servers itself, from inside the sandbox: stdio servers, and Streamable HTTP servers without credentials. For these, per-server tool filtering (`tools=[...]`) and legacy SSE are not supported and raise an error.
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Reuse the same `deepseek_harness()` agent instance for follow-up turns within a sample. Each invocation writes its prompt, profile patch, event log and a copy of `skills=` to a new `$DSH_HOME/inspect-<id>/` directory, which Inspect does not remove, and leaves `$DSH_HOME/skills/` for the caller's skills. Supply the same `skills=` when attaching if the new agent needs them. The task that starts a new session includes the caller's system instructions. Resumed turns keep the original instructions and send only the new user messages. System messages added after the first turn are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
+
+When a tool result exceeds the inline limit, DeepSeek Harness saves the full text under a temporary directory such as `/tmp/dsh-spill-<id>/`. The model receives a preview and the file path. Inspect leaves the file in place.
+
+A supplied skill takes precedence over a skill of the same name in `$DSH_HOME/skills/` or `~/.agents/skills/`. A skill of the same name in a custom skill directory that the profile configures still takes precedence over a supplied one. `skills=` applies with any `DSH_HOME`; earlier versions did not load it when `DSH_HOME` pointed outside the default profile.
+
+Workspace skills take precedence over supplied skills. DeepSeek reads them from `.dsh/skills/` and `.agents/skills/` in the nearest directory at or above the working directory that contains `.git`, or in the working directory when there is none. If that directory is the sandbox user's home, `~/.agents/skills/` counts as a workspace directory. This can happen when `cwd` is unset and the sandbox starts in `/`. Set `cwd` to a separate project directory to use the supplied skill in that case.
+
+DeepSeek uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. A fork inherits any session ID already in the parent's store. Use the `session-<uuid>` reported by `dsh` and the original sandbox, working directory, and `DSH_HOME`. Relative home paths resolve against the agent's working directory. The default is `$HOME/.dsh-inspect`, using a nonempty `HOME` from `env` when supplied. On attachment, DeepSeek reuses the instructions saved with the original task. The current task's system messages and the new agent's `system_prompt` are not applied. For sessions created with an earlier version that stored state under the sandbox account's home despite a `HOME` override, set `DSH_HOME` to the original native directory. The agent raises before launch if it cannot find the session.
 
 ## Sub-Agents
 
