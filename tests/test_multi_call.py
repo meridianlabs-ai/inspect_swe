@@ -1,9 +1,10 @@
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
 import pytest
 from inspect_ai import Task, eval
-from inspect_ai.agent import run
+from inspect_ai.agent import Agent, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent
 from inspect_ai.log import EvalSample, resolve_sample_attachments
@@ -163,6 +164,29 @@ def test_codex_cli_multi_call(sandbox: str) -> None:
     check_multi_call("codex_cli", "openai/gpt-6-luna", sandbox)
 
 
+@pytest.mark.slow
+@skip_if_no_openai
+@skip_if_no_docker
+def test_antigravity_attach() -> None:
+    from pathlib import Path
+
+    from inspect_swe import antigravity
+
+    # Inspect's default Docker sandbox has no network, and the adapter installs
+    # the SDK inside the sandbox, so this image ships with the SDK.
+    dockerfile = Path(__file__).parent / "antigravity" / "Dockerfile"
+    check_session_attachment(
+        antigravity,
+        ("docker", str(dockerfile)),
+        "openai/gpt-6-luna",
+        """\
+from pathlib import Path
+for path in (Path.home() / '.antigravity-state/session').glob('*/session/*.db'):
+    print(path.stem)
+""",
+    )
+
+
 @skip_if_no_google
 @skip_if_no_docker
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
@@ -261,6 +285,71 @@ def test_freehand_multi_call_openai(sandbox: str) -> None:
 @pytest.mark.parametrize("sandbox", get_available_sandboxes())
 def test_freehand_multi_call_google(sandbox: str) -> None:
     check_multi_call("freehand", "google/gemini-3.1-pro-preview", sandbox)
+
+
+def check_session_attachment(
+    agent: Callable[..., Agent],
+    sandbox: str | tuple[str, str],
+    model: str,
+    journal: str,
+    **agent_options: Any,
+) -> None:
+    """Attach a new agent to a session located independently of Inspect's store."""
+    first = "What is 12 plus 17?"
+    second = "What is twice the previous answer?"
+    third = "What is the previous answer minus 8?"
+    task_rules = "Use decimal notation for this calculation."
+    agent_rules = "Give only the numeric result."
+    new_rules = "Use hexadecimal notation instead."
+
+    @solver
+    def attach() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await run(
+                agent(**agent_options, system_prompt=agent_rules),
+                [ChatMessageSystem(content=task_rules), *state.messages],
+            )
+            result = await sandbox_env().exec(["python3", "-c", journal])
+            assert result.success, result.stderr
+            [session_id] = result.stdout.splitlines()
+            attached = agent(
+                **agent_options, resume_session_id=session_id, system_prompt=new_rules
+            )
+            turn = await run(attached, [ChatMessageUser(content=second)])
+            # An ordinary follow-up by the attached agent.
+            turn.messages.append(ChatMessageUser(content=third))
+            turn = await run(attached, turn)
+            state.messages = turn.messages
+            state.output = turn.output
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input=first)], solver=attach(), sandbox=sandbox),
+        model=model,
+        time_limit=600,
+        token_limit=500_000,
+    )
+    [sample] = assert_eval_completed(log)
+    assert_agent_turn(sample)
+    sample = resolve_sample_attachments(sample, "full")
+    requests = (event.input for event in sample.events if isinstance(event, ModelEvent))
+    for asked in ([first, second], [first, second, third]):
+        for messages in requests:
+            users = [m.text for m in messages if isinstance(m, ChatMessageUser)]
+            # Some CLIs append context as another user message after the prompt.
+            if any(asked[-1] in message for message in users):
+                break
+        else:
+            pytest.fail(f"No model request contained the turn {asked[-1]!r}")
+        assert [sum(u.count(q) for u in users) for q in asked] == [1] * len(asked)
+        assert (
+            sum(isinstance(m, ChatMessageAssistant) for m in messages) >= len(asked) - 1
+        )
+        text = "\n".join(m.text for m in messages)
+        assert text.count(task_rules) == text.count(agent_rules) == 1
+        assert new_rules not in text
 
 
 def check_multi_call(

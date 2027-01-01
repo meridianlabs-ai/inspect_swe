@@ -27,6 +27,7 @@ The following options are supported for customizing the behavior of the agent:
 | `version` | Version of the `google-antigravity` SDK to provision when not already present in the image. |
 | `endpoint_model` | Model name the SDK client presents to the bridge endpoint. |
 | `debug` | Trace the full runner output. |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,4 +45,10 @@ If the `google-antigravity` SDK is already importable in the sandbox image (reco
 
 ## Conversation Resumption
 
-On re-invocation (handoff back, operator follow-up) the agent resumes the SDK conversation recorded from the previous run. If the transcript already contains assistant turns but no saved conversation exists for the sample, the agent raises rather than silently dropping prior context.
+Pass the previous turn's state back to the same `antigravity()` agent in the same Inspect store to continue its conversation. Fresh input starts a new conversation. A new conversation saves the task's system messages and `system_prompt`. Continued turns reuse them, so system messages added later are not applied.
+
+Each conversation has a separate database and tool-output directory, including when agent instances share a sandbox. Inspect keeps `runner.py`, `request.json`, `system-instructions.txt` and the `session/` database directory under `~/.antigravity-state/session/<directory>/`. The SDK writes its own files to `~/.antigravity/<directory>/`, including `scratch/` and, under `brain/`, the large tool results it saves for `view_file`, the MCP tool descriptions and, on SDK 0.1.24, transcript logs. Inspect leaves both directories in place. Files placed directly under `~/.antigravity/`, such as `builtin/rules/`, are not read. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations.
+
+Antigravity uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. A fork inherits any session ID already in the parent's store. Use the `<id>` from `~/.antigravity-state/session/<directory>/session/<id>.db` in the original sandbox under the same user. The agent raises before launch if the database or saved instructions are missing.
+
+On attachment, Antigravity reuses the instructions saved with the conversation. The current task's system messages and the new agent's `system_prompt` are not applied.
