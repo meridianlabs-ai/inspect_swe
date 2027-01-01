@@ -15,7 +15,7 @@ The following options are supported for customizing the behavior of the agent:
 
 | Option | Description |
 |------------------------------------|------------------------------------|
-| `system_prompt` | Additional system prompt to append to default system prompt. |
+| `system_prompt` | Additional instructions written to the agent's `.gemini/GEMINI.md` with the initial system messages. |
 | `skills` | Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent. |
 | `mcp_servers` | MCP servers (see [MCP Servers](#mcp-servers) below for details). |
 | `bridged_tools` | Host-side Inspect tools to expose via MCP (see [Bridged Tools](#bridged-tools) below for details). |
@@ -30,6 +30,7 @@ The following options are supported for customizing the behavior of the agent:
 | `cwd` | Working directory for {{< meta agent_name >}} session. |
 | `env` | Environment variables to set for {{< meta agent_name >}}. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -44,6 +45,28 @@ For example, here we specify a custom system prompt:
 {{< include _snippets/agent_mcp_servers.md >}}
 
 {{< include _snippets/agent_bridged_tools.md >}}
+
+## Resuming Sessions
+
+Gemini CLI 0.25.0 or later is required because earlier versions ignore `GEMINI_CLI_HOME`. Each new headless conversation gets its own Gemini home under `$HOME/.inspect-gemini/` in the sandbox. Pass the previous turn's state and the new user message back to the same agent instance. A follow-up or scored retry resumes that conversation by UUID and reuses the task's initial system messages and `system_prompt` saved in `GEMINI.md`. System messages added later are not applied. A headless call with earlier assistant messages and no session ID raises an error. Use separate instances for independent conversations. A fork inherits any session ID already in the parent's store.
+
+Gemini treats some user turns as commands or context records and omits them from resumed history. Inspect prefixes an empty turn or a turn starting with `/`, `?`, `<session_context>` or `<hook_context>` (after leading whitespace or a byte-order mark) with a `User task` line. This applies to scored retries too. A slash command given as the task or the retry message is therefore sent as text and does not run. Put the command's prompt in the task instead.
+
+By default headless mode runs with a private Gemini home, so the sandbox user's own profile does not apply unless you select it. Gemini CLI still reads `.gemini/` in the working directory as workspace configuration, even when that directory is the sandbox user's home. Workspace settings can override Inspect's settings, including the authentication method. Before Gemini CLI 0.44.0 a workspace `context.fileName` replaces `GEMINI.md`. Include `GEMINI.md` in that list, or Gemini does not read the task's instructions. Select a profile with `env["HOME"]` or set `env["GEMINI_CLI_HOME"]` to use both its profile and its journal directory. The latter takes precedence. Relative paths resolve against the agent's working directory. Centaur uses the sandbox user's profile unless you set `GEMINI_CLI_HOME`.
+
+Inspect leaves the generated home in the sandbox. When Inspect checks the version of an existing sandbox installation, Gemini can leave temporary project files in `/var/tmp/.5c95f967ca830048/.gemini/` under Inspect's installation directory. The default home is `$HOME/.inspect-gemini/<id>/`. With `GEMINI_CLI_HOME` or in Centaur mode the generated home is `<profile-home>/.gemini/inspect/` from the first launch. Its `.gemini/` directory holds `settings.json`, `GEMINI.md` when needed, copied profile files, links, `projects.json`, `history/` and `tmp/`. For a shared journal directory, `tmp/` links to the profile's `.gemini/tmp/`. Gemini saves project markers, memory, logs and chat journals there. For a large MCP tool result, Gemini can send the model a preview and a path under the project's `tool-outputs/` directory in `tmp/`. Read the full output during the turn. Gemini can remove that file before the next turn. Supplied skills stay in `.gemini/skills/` in the workspace or, when the workspace is the sandbox user's home, in the private home. When a selected profile is also the workspace, Inspect rebuilds `.gemini/inspect-skills/` in the generated home on each launch with supplied skills.
+
+For a selected profile, Inspect reads `settings.json` with comments, disables usage statistics and selects API-key authentication. Inspect's MCP servers take precedence by name. A server name the profile disables stays disabled, also for a server the agent supplies. When the agent has MCP servers or bridged tools, Gemini starts only those servers. Otherwise it can start the profile's servers.
+
+Inspect links the profile's skills (including `~/.agents/skills/`), policies, extensions, hooks, commands and agents. Skills in `~/.agents/skills/` work even without a `.gemini/` directory. When the selected home is also the working directory, Gemini reads the profile's skills as workspace skills. Inspect keeps the supplied skills in the generated home alongside links to the profile's other skills. This makes both available in Centaur even when the shell starts elsewhere.
+
+When the working directory is the sandbox user's home or a selected home, including through the Centaur alias, Inspect temporarily links a supplied skill under `.agents/skills/` if it matches a `.gemini/skills/` (or `~/.gemini/skills`) directory by name. An existing entry in `.agents/skills/` keeps precedence. If `.agents` or `.agents/skills` there is a symbolic link or cannot be written, Inspect adds no link, and a skill of the same name in `.gemini/skills` takes precedence. Inspect removes its own links when the command exits. Use separate working directories for overlapping runs with the same skill names.
+
+Inspect copies the profile's MCP server enablement and project agent acknowledgments. It also copies the extension integrity record and Gemini's encrypted key file, which 0.74.1 and later need to load extensions. The generated home omits the profile's `.gemini/.env`, `.env`, sign-in files such as `oauth_creds.json` and `keybindings.json`. Pass required environment variables through `env`. With `HOME`, Inspect copies the current project's saved memory into the private home at the start of the conversation. The profile files remain unchanged. Give concurrent agents separate `GEMINI_CLI_HOME` directories because agents that share one home share its generated `settings.json`.
+
+Inspect puts the selected profile's `GEMINI.md` before the task and agent instructions. It adds `GEMINI.md` to any custom `context.fileName` list in the generated settings and copies top-level `.md` files named by the profile or workspace. For other names or nested paths, put the text in `GEMINI.md`. Relative imports in copied files cannot resolve against the original directory. Inspect wraps import-like tokens such as `@Override` in task and agent instructions in backticks so Gemini treats them as literal text.
+
+Gemini CLI uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. Use the session journal's UUID and the original working directory. Inspect searches the homes it created under `$HOME/.inspect-gemini/`. For a caller-managed home, set a nonempty `env["GEMINI_CLI_HOME"]` to the original directory containing `.gemini/`. Attachment reuses the saved instructions. Gemini ignores the attaching task's system messages and the new agent's `system_prompt`. If the journal predates Inspect's saved instructions, only the selected profile's memory is staged. Use separate homes for sessions with different instructions that must stay resumable, even when they run sequentially. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

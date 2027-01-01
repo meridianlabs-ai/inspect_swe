@@ -7,10 +7,88 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
-from inspect_ai.util import ExecResult, SandboxEnvironment
+from inspect_ai.util import ExecResult, SandboxEnvironment, Store
+from inspect_ai.util._store import init_subtask_store
 from inspect_swe._gemini_cli import agentbinary
+from inspect_swe._util.sandbox import SANDBOX_INSTALL_DIR
 
 SANDBOX_GEMINI = "/usr/local/bin/gemini"
+
+
+async def test_version_probe_keeps_registry_files_out_of_the_user_profile() -> None:
+    sandbox = AsyncMock(spec=SandboxEnvironment)
+    sandbox.exec.side_effect = [
+        ExecResult(True, 0, "", ""),
+        ExecResult(True, 0, "0.74.1\n", ""),
+    ]
+    binary = await agentbinary.ensure_gemini_cli_installed(
+        sandbox, "/opt/node/bin/node", "0.74.1", "linux-x64", "agent"
+    )
+    sandbox.exec.assert_awaited_with(
+        cmd=[binary, "--version"],
+        user="agent",
+        env={
+            "HOME": SANDBOX_INSTALL_DIR,
+            "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
+            "PATH": "/opt/node/bin:/usr/local/bin:/usr/bin:/bin",
+        },
+    )
+
+
+@pytest.mark.parametrize("version", ["0.24.0", "0.25.0"])
+async def test_gemini_requires_launch_home_support_before_install(version: str) -> None:
+    sandbox = AsyncMock(spec=SandboxEnvironment)
+    with patch.object(
+        agentbinary, "ensure_gemini_cli_installed", return_value="/bin/gemini"
+    ) as install:
+        setup = agentbinary.ensure_gemini_cli_setup(
+            sandbox,
+            version,
+            None,
+            runtime=("linux-x64", "/bin/node"),
+            require_cli_home=True,
+        )
+        if version == "0.24.0":
+            with pytest.raises(RuntimeError, match="Gemini CLI >= 0.25.0.*0.24.0"):
+                await setup
+            install.assert_not_awaited()
+        else:
+            assert await setup == ("/bin/gemini", "/bin/node")
+
+
+@pytest.mark.parametrize("version", ["0.24.0", "0.25.0", "unknown", ""])
+async def test_gemini_checks_the_sandbox_binary_once_per_store(version: str) -> None:
+    init_subtask_store(Store())
+    sandbox = AsyncMock(spec=SandboxEnvironment)
+    found = ExecResult(True, 0, SANDBOX_GEMINI, "")
+    sandbox.exec.side_effect = [found, ExecResult(True, 0, version, ""), found]
+
+    async def setup() -> tuple[str, str]:
+        return await agentbinary.ensure_gemini_cli_setup(
+            sandbox,
+            "sandbox",
+            "agent",
+            runtime=("linux-x64", "/bin/node"),
+            require_cli_home=True,
+            home="/home/agent",
+        )
+
+    with patch.object(agentbinary, "trace"):
+        if version == "0.25.0":
+            assert await setup() == (SANDBOX_GEMINI, "/bin/node")
+            assert await setup() == (SANDBOX_GEMINI, "/bin/node")
+        else:
+            with pytest.raises(RuntimeError, match="Gemini CLI >= 0.25.0") as error:
+                await setup()
+            assert f"(found {version or 'unknown'})" in str(error.value)
+    probe = sandbox.exec.await_args_list[1]
+    assert probe.kwargs["cmd"] == [SANDBOX_GEMINI, "--version"]
+    assert probe.kwargs["user"] == "agent"
+    assert probe.kwargs["env"] == {
+        "HOME": "/home/agent",
+        "GEMINI_CLI_HOME": SANDBOX_INSTALL_DIR,
+        "PATH": "/bin:/usr/local/bin:/usr/bin:/bin",
+    }
 
 
 class _FakeSandbox:
@@ -71,6 +149,19 @@ def _setup(
                 None,
             )
         )
+
+
+async def test_gemini_reuses_the_runtime_from_the_journal_lookup() -> None:
+    sandbox = cast(SandboxEnvironment, _FakeSandbox(has_gemini=True))
+    with (
+        patch.object(agentbinary, "ensure_node_available") as install,
+        patch.object(agentbinary, "trace"),
+    ):
+        result = await agentbinary.ensure_gemini_cli_setup(
+            sandbox, "auto", None, runtime=("linux-x64", "/installed/node")
+        )
+    assert result == (SANDBOX_GEMINI, "/installed/node")
+    install.assert_not_awaited()
 
 
 @pytest.mark.parametrize("version", ["auto", "sandbox"])
