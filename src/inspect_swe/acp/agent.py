@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
+import anyio.lowlevel
 from acp import PROTOCOL_VERSION
 from acp.client.connection import ClientSideConnection
 from acp.schema import HttpMcpServer
@@ -19,6 +20,7 @@ from inspect_ai.log._samples import sample_active
 from inspect_ai.model import ChatMessageSystem, GenerateFilter, Model, get_model
 from inspect_ai.tool import MCPServerConfig, MCPServerConfigHTTP, Tool
 from inspect_ai.util import ExecRemoteProcess
+from inspect_ai.util import sandbox as sandbox_env
 from typing_extensions import TypedDict, Unpack
 
 from inspect_swe._util.bridged_tools import resolve_bridged_tools
@@ -27,6 +29,7 @@ from inspect_swe._util.mcp_ready import (
     DEFAULT_MCP_READY_TIMEOUT,
     wait_for_mcp_endpoints,
 )
+from inspect_swe._util.sandbox import resolve_agent_cwd
 
 from .client import ACPError, acp_connection, format_acp_failure
 
@@ -62,7 +65,10 @@ class ACPAgentParams(TypedDict, total=False):
         system_prompt: Appended to the agent's default system prompt.
         retry_refusals: Number of times to retry on model refusals.
         model_map: Canonical model name -> Model or model name overrides.
-        cwd: Working directory inside the sandbox.
+        cwd: Working directory inside the sandbox. Defaults to the sandbox's
+            working directory, or to the user's home directory if that is
+            `/`. Skills and Codex's `AGENTS.md` and `.codex` directory are
+            also written here (Codex's go to `home_dir` if that is set).
         env: Extra environment variables for the agent process.
         user: User to execute the agent as in the sandbox.
         sandbox: Sandbox environment name.
@@ -94,6 +100,12 @@ class ACPAgent(Agent):
     Sets up the ACP lifecycle, exposes ``.conn`` and ``.session_id``,
     signals ``.ready``, then blocks until the task is cancelled.  The
     caller drives all prompts via ``conn.prompt()`` / ``conn.cancel()``.
+
+    ``.ready`` is set while a session is usable, and can be awaited before
+    the agent is called.  A new event replaces it when the session ends, so
+    read it from the agent for each run.  It is not set if the agent fails to
+    start: run the agent and the code that waits in one task group, so that
+    the agent's error cancels the wait.
     """
 
     def __init__(self, **kwargs: Unpack[ACPAgentParams]) -> None:
@@ -116,7 +128,9 @@ class ACPAgent(Agent):
         self.mcp_servers: list[MCPServerConfig] = kwargs.get("mcp_servers") or []
         self.system_prompt = kwargs.get("system_prompt")
         self.retry_refusals = kwargs.get("retry_refusals")
-        self.cwd = kwargs.get("cwd") or "/home/user"
+        # "" until the first __call__ resolves the default inside the sandbox;
+        # later calls keep the resolved directory
+        self.cwd: str = kwargs.get("cwd") or ""
         self.env: dict[str, str] = kwargs.get("env") or {}
         self.user = kwargs.get("user")
         self.sandbox = kwargs.get("sandbox")
@@ -201,8 +215,14 @@ class ACPAgent(Agent):
         self, state: AgentState, *args: Any, **kwargs: Any
     ) -> AgentState:
         refuse_sandbox_identity(f"ACP agent {type(self).__name__}", self.sandbox)
-        self.ready = anyio.Event()
+        # Callers may already be waiting on an unset event, so keep it. It is
+        # set here only if another run of this agent hasn't been torn down yet.
+        if self.ready.is_set():
+            self.ready = anyio.Event()
         try:
+            self.cwd = await resolve_agent_cwd(
+                sandbox_env(self.sandbox), self.user, self.cwd or None
+            )
             async with self._start_agent(state) as (proc, bridge):
                 try:
                     all_configs: list[MCPServerConfigHTTP] = [
@@ -252,14 +272,23 @@ class ACPAgent(Agent):
                         self.conn = conn
                         self.session_id = session.session_id
 
+                        ready = self.ready
                         try:
-                            self.ready.set()
+                            ready.set()
+                            # Let woken callers see the session even if the
+                            # adapter has already exited.
+                            await anyio.lowlevel.checkpoint()
                             # Block until either the caller cancels the task or
                             # the ACP adapter process exits.
                             await self._wait_for_active_session(feeder, error_info)
                         finally:
                             self.conn = None
                             self.session_id = None
+                            # Callers that wait before the next run must not
+                            # see this run's event. Keep an event that a newer
+                            # run has already put in its place.
+                            if self.ready is ready:
+                                self.ready = anyio.Event()
                 finally:
                     state.messages = bridge.state.messages
                     state.output = bridge.state.output
