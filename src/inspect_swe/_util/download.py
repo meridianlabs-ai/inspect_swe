@@ -55,9 +55,24 @@ async def download_file(url: str) -> bytes:
                     and ex.response.status_code < 500
                 )
                 if permanent or attempt == attempts - 1:
+                    if isinstance(ex, httpx.TransportError):
+                        # httpx's transport errors name neither the URL nor
+                        # the redirect hop that failed (often just
+                        # `ConnectTimeout('')`), so add both, keeping the type
+                        raise type(ex)(
+                            _transport_error_message(url, ex), request=ex.request
+                        ) from ex
                     raise
                 await anyio.sleep(_RETRY_DELAYS[attempt])
     raise RuntimeError("unreachable")  # satisfies type checker
+
+
+def _transport_error_message(url: str, ex: httpx.TransportError) -> str:
+    # name only the redirect hop's host: GitHub release downloads redirect to
+    # a signed URL whose query must not reach logs
+    failed = ex.request.url
+    target = url if failed == url else f"{url} (redirected to {failed.host})"
+    return f"downloading {target} failed" + (f": {ex}" if str(ex) else "")
 
 
 async def download_text_file(url: str) -> str:
