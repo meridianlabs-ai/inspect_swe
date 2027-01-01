@@ -43,13 +43,15 @@ For example, here we specify a custom system prompt:
 
 {{< include _snippets/agent_mcp_servers.md >}}
 
+{{< include _snippets/agent_mcp_credentials.md >}}
+
 {{< include _snippets/agent_bridged_tools.md >}}
 
 ### Code Mode
 
 By default, OpenCode 2.x gives MCP tools to the model only through Code Mode. The model writes code for an `execute` tool, and that code calls the MCP tools. The bridge runs a bridged tool only for a call that the model proposed. In Code Mode, the model proposes only the `execute` call, so the bridge would deny every bridged tool call.
 
-For this reason, `opencode()` sets `"codemode": false` on each bridged server whose `BridgedToolsSpec` keeps `require_proposal=True`. The model then calls those tools directly. A `BridgedToolsSpec` with `require_proposal=False`, and each server in `mcp_servers`, keep the OpenCode default.
+For this reason, `opencode()` sets `"codemode": false` on each bridged server whose `BridgedToolsSpec` keeps `require_proposal=True`. The model then calls those tools directly. A `BridgedToolsSpec` with `require_proposal=False`, and each server in `mcp_servers` that is wired into the sandbox, keep the OpenCode default. An `mcp_servers` HTTP server with credentials is served through the bridge (see [Servers with Credentials](#servers-with-credentials)), so its tools are called directly too.
 
 ## Installation
 
