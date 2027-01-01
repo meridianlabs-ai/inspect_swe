@@ -84,6 +84,8 @@ class TitleSpans:
             SpanBeginEvent(
                 id=span_id,
                 parent_id=current_span_id(),
+                # The timeline folds any other type into the agent's own span. It
+                # marks this one as utility, not as a sub-agent.
                 type="agent",
                 name=TITLE_SPAN_NAME,
             )

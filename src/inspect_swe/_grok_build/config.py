@@ -1,7 +1,8 @@
 """Config files, command line, environment and output parsing for the Grok Build CLI.
 
 The CLI's tools run as the CLI's user, so the model can read everything written
-here. No credential may be: see `is_host_side` and `check_mcp_server`.
+here, including the `headers`, `env` and URLs of the caller's MCP servers. The
+bridge's own credentials are never written.
 
 The working directory is passed as trusted because the CLI only loads `AGENTS.md`
 from a trusted folder. Trust also lets the project's own files start MCP servers
@@ -25,7 +26,6 @@ from inspect_ai.tool import (
 )
 
 from .._util.toml import to_toml
-from .host_mcp import is_host_side, stdio_credentials
 
 BRIDGE_MODEL_ID = "bridge"
 BRIDGE_KEY_ENV = "INSPECT_BRIDGE_API_KEY"
@@ -236,20 +236,39 @@ def bind_stdio_servers(
     hostile `env` (`PYTHONPATH`, `NODE_OPTIONS`) would therefore be allowed, so the
     command line has to be one it can't know. Matching names instead would not
     do: the CLI folds their case and drops a `grok_com_` prefix.
+
+    The command line also changes to the server's `cwd`, which the CLI accepts in
+    its config but ignores (checked with 2.0.31).
     """
     token = uuid4().hex
     return [
-        server.model_copy(
-            update={
-                "command": "sh",
-                # the token is the shell's $0, which nothing reads
-                "args": ["-c", 'exec "$@"', token, server.command, *server.args],
-            }
-        )
+        _bind_stdio_server(server, token)
         if isinstance(server, MCPServerConfigStdio)
         else server
         for server in mcp_servers
     ]
+
+
+def _bind_stdio_server(
+    server: MCPServerConfigStdio, token: str
+) -> MCPServerConfigStdio:
+    if server.cwd is None:
+        script, directory = 'exec "$@"', []
+    else:
+        # With CDPATH set, cd could pick another directory and print it to stdout,
+        # which is the MCP stream. It takes "-" to mean the previous directory.
+        script = 'CDPATH= cd -- "$1" >/dev/null && shift && exec "$@"'
+        cwd = str(server.cwd)
+        directory = ["./-" if cwd == "-" else cwd]
+    return server.model_copy(
+        update={
+            # a full path, since the server's env can set a PATH without /bin
+            "command": "/bin/sh",
+            # the token is the shell's $0, which nothing reads
+            "args": ["-c", script, token, *directory, server.command, *server.args],
+            "cwd": None,
+        }
+    )
 
 
 def _policy(mcp_servers: Sequence[MCPServerConfig]) -> dict[str, Any]:
@@ -260,7 +279,10 @@ def _policy(mcp_servers: Sequence[MCPServerConfig]) -> dict[str, Any]:
         if isinstance(server, MCPServerConfigStdio):
             allowed.append({"server_command": [server.command, *server.args]})
         elif isinstance(server, MCPServerConfigHTTP):
-            allowed.append({"server_url": server.url})
+            # an entry with a query or fragment matches nothing, not even the same
+            # URL, while one without them matches the URL whatever follows it
+            # (checked with 2.0.31)
+            allowed.append({"server_url": re.split(r"[?#]", server.url)[0]})
     return {
         "allow_managed_hooks_only": True,
         "allow_managed_mcp_servers_only": True,
@@ -280,16 +302,26 @@ def check_mcp_server(server: MCPServerConfig) -> None:
             "tools: Grok Build has no per-server tool allowlist. Limit the tools in "
             'the server itself, or use tools="all".'
         )
-    if isinstance(server, MCPServerConfigStdio):
-        found = stdio_credentials(server)
-        if found:
-            raise ValueError(
-                f"grok_build() does not pass credentials to stdio MCP server "
-                f"'{server.name}' ({', '.join(found)}). The server runs in the "
-                "sandbox, where Grok Build's own tools can read its configuration, "
-                "so the model could print them. Serve tools that need a credential "
-                "from the host with bridged_tools instead."
-            )
+    if isinstance(server, MCPServerConfigHTTP) and _has_url_credentials(server.url):
+        # the message must not repeat the URL
+        raise ValueError(
+            f"grok_build() cannot use MCP server '{server.name}': its URL contains a "
+            "username or password, and Grok Build refuses to connect to such a URL. "
+            "Pass the credentials in `headers` (for example an Authorization "
+            "header), or serve the tools with `bridged_tools`."
+        )
+
+
+def _has_url_credentials(url: str) -> bool:
+    """Whether `url` has a username or password, as the CLI's URL parser reads it.
+
+    That parser takes any number of slashes, of either kind, after the scheme, which
+    `urlsplit` does not.
+    """
+    # a variable's default can hold a slash, which would end the host early
+    url = re.sub(r"\$\{[^}]*\}", "x", url)
+    match = re.match(r"[^:/?#\\]*:[/\\]*([^/?#\\]*)@", url)
+    return match is not None and match[1] not in ("", ":")
 
 
 def check_mcp_server_names(names: Sequence[str]) -> None:
@@ -324,16 +356,11 @@ def _mcp_server_table(server: MCPServerConfig) -> dict[str, Any]:
         table = {"command": server.command, "args": list(server.args)}
         if server.env:
             table["env"] = dict(server.env)
-        if server.cwd is not None:
-            table["cwd"] = str(server.cwd)
     else:
         assert isinstance(server, MCPServerConfigHTTP)
-        if is_host_side(server):
-            raise ValueError(
-                f"MCP server '{server.name}' may carry credentials, so it cannot be "
-                "written to the sandbox."
-            )
         table = {"type": server.type, "url": server.url}
+        if server.headers:
+            table["headers"] = dict(server.headers)
     return table
 
 
@@ -347,10 +374,6 @@ def grok_command(
     disallowed_tools: Sequence[str] = (),
 ) -> list[str]:
     """Command line for one headless turn."""
-    disallowed = [
-        *_ALWAYS_DISALLOWED_TOOLS,
-        *(_TOOL_IDS.get(tool, tool) for tool in disallowed_tools),
-    ]
     cmd = [
         binary,
         "--prompt-file",
@@ -371,7 +394,7 @@ def grok_command(
         "--background-shell-timeout",
         str(_BACKGROUND_SHELL_TIMEOUT_SECS),
         "--disallowed-tools",
-        ",".join(disallowed),
+        _disallowed_tools_list(disallowed_tools),
         "--resume" if resume else "--session-id",
         session_id,
     ]
@@ -379,6 +402,38 @@ def grok_command(
         # "=" keeps text that starts with a dash from being read as a flag
         cmd.append(f"--rules={system_prompt}")
     return cmd
+
+
+def disallowed_tools_check_command(
+    binary: str, disallowed_tools: Sequence[str]
+) -> list[str]:
+    """A command that prints the CLI's warnings about `disallowed_tools` and exits.
+
+    The CLI checks the names before it refuses to start, for either of two
+    reasons: `--tools` can't name a sub-agent type, and there is no such model. So
+    it makes no model call and no session (checked with 2.0.31).
+    """
+    return [
+        binary,
+        "--single",
+        "check",
+        "--no-auto-update",
+        "--model",
+        "inspect-no-such-model",
+        "--tools",
+        "Agent(explore)",
+        "--disallowed-tools",
+        _disallowed_tools_list(disallowed_tools),
+    ]
+
+
+def _disallowed_tools_list(disallowed_tools: Sequence[str]) -> str:
+    return ",".join(
+        [
+            *_ALWAYS_DISALLOWED_TOOLS,
+            *(_TOOL_IDS.get(tool, tool) for tool in disallowed_tools),
+        ]
+    )
 
 
 def grok_environment(*, directory: str, env: dict[str, str] | None) -> dict[str, str]:

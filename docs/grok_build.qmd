@@ -1,7 +1,7 @@
 ---
 title: Grok Build
 agent: grok_build
-agent_provider: "SpaceXAI's"
+agent_provider: "xAI's"
 agent_name: "Grok Build"
 agent_url: "https://x.ai/cli"
 ---
@@ -53,7 +53,7 @@ Use `disallowed_tools` to remove built-in tools by the name shown to the model:
 {{< meta agent >}}(disallowed_tools=["Shell"])
 ```
 
-{{< meta agent_name >}} reports a name that removes nothing only when it exits, so a misspelled name raises an error after the first run ends. The file editing tools are linked: removing `EditNotebook` also removes `StrReplace`, `Write` and `Delete`.
+A name that removes nothing, such as a misspelled one, raises an error before the agent starts. The file editing tools are linked: removing `EditNotebook` also removes `StrReplace`, `Write` and `Delete`.
 
 {{< include _snippets/agent_mcp_servers.md >}}
 
@@ -63,18 +63,19 @@ The model calls every MCP tool, including bridged tools, through one {{< meta ag
 
 Server names must be unique, including across `bridged_tools`, and may only contain ASCII letters, numbers, hyphens and underscores.
 
-{{< meta agent_name >}} expands `${VAR}` and `${VAR:-default}` in the `command`, `args`, `env` and `url` of a server it starts or connects to itself, using its own environment in the sandbox. This also applies to a shell snippet passed in `args`. Write `$VAR` there for a variable the shell should expand. Nothing is expanded for a server connected from the host.
+Each server must expose all of its tools: {{< meta agent_name >}} has no tool allowlist per server, so a `tools` list on one is an error.
 
-### Credentials
+A server URL with a username or password (`https://user:password@host`) is also an error, because {{< meta agent_name >}} refuses to connect to one. Pass the credentials in `headers`, for example as an `Authorization` header, or use [`bridged_tools`](#bridged-tools).
 
-{{< meta agent_name >}}'s own tools run as the same user as the CLI, so the model can read anything the CLI is given inside the sandbox. Credentials for MCP servers are kept out of it as follows:
+{{< meta agent_name >}} expands `${VAR}` and `${VAR:-default}` in the `command`, `args`, `env`, `cwd`, `url` and `headers` of a server, using its own environment in the sandbox. This also applies to a shell snippet passed in `args`. Write `$VAR` there for a variable the shell should expand.
 
-- **An HTTP server that carries a credential is connected from the host.** That is a server with `headers`, or with a user, password, query string or fragment in its URL. Inspect connects to it from the host process and serves its tools through the model bridge, under the same server and tool names. The server has to be reachable from the host, and the `mcp` package must be installed there. Approval policies see its tools under their own names, as for bridged tools.
-- **A token in the path of a URL is not detected.** The URL of a server such as `https://example.com/s/<token>/mcp` is written to the sandbox. Set `headers={}` on the server to have it connected from the host too.
-- **A stdio server with a credential is rejected.** It runs inside the sandbox, so there is nowhere to hide one. A server whose `command`, `env` or `args` look like they carry a credential raises an error that names the setting, never its value. Serve tools that need a credential from the host with `bridged_tools`.
-- **Everything else is visible to the model.** This includes the URL of a server without credentials, and a stdio server's command, arguments and `env`. The stdio check goes by name and shape and is not a guarantee, so keep secrets out of those fields.
+::: {.callout-warning}
+## MCP credentials are visible to the agent
 
-Servers connected from the host can be limited to some of their tools with `tools=[...]`. The others must expose all of their tools: {{< meta agent_name >}} has no tool allowlist per server, so a `tools` list on one is an error.
+The configuration of every server in `mcp_servers` is written to {{< meta agent_name >}}'s config files in the sandbox, as `kimi_code()` does. That includes any credentials in `headers`, `env`, `args` or the URL's query. {{< meta agent_name >}}'s own tools run as the same user as the CLI, so the model can read those files.
+
+To keep a credential away from the model, serve the tools that need it from the host with [`bridged_tools`](#bridged-tools).
+:::
 
 {{< include _snippets/agent_bridged_tools.md >}}
 
@@ -82,8 +83,9 @@ Servers connected from the host can be limited to some of their tools with `tool
 
 The agent sends OpenAI Chat Completions requests to the Inspect bridge. No xAI account or login is used, and only a dummy key is placed in the sandbox.
 
-The CLI's configuration, sessions and runtime are kept in a new directory under `/tmp`, readable only by the user the agent runs as. An existing `~/.grok` is neither read nor written. The configuration turns off auto-update, telemetry, error reporting, and the loading of Claude, Cursor and Codex settings. 
-{{< meta agent_name >}} reads the project's own `AGENTS.md`. It does not start MCP servers or run hooks that the project defines, including those in the project's plugins, and does not load `.envrc`. Only the servers from `mcp_servers` and `bridged_tools` are available. Other project settings still apply: skills and rules, and the `[env]` and `[permission]` sections of `.grok/config.toml`. If the sandbox image has an `/etc/grok/requirements.toml`, its settings apply too.
+The CLI's configuration, sessions and runtime are kept in a new directory under `/tmp`, readable only by the user the agent runs as. An existing `~/.grok` is neither read nor written. The configuration turns off auto-update, telemetry, error reporting, and the loading of Claude, Cursor and Codex settings.
+
+{{< meta agent_name >}} reads the project's own `AGENTS.md`. It does not start MCP servers or run hooks that the project defines, including those in the project's plugins, and does not load `.envrc`. Only the servers from `mcp_servers` and `bridged_tools` are available. Other project settings still apply: skills and rules, and the `[env]` and `[permission]` sections of `.grok/config.toml`. So do the `deny` and `ask` permission rules in the project's `.claude/settings.json`. Nobody can answer an `ask` rule during a run, so a tool call that matches one is refused, as with `deny`. If the sandbox image has an `/etc/grok/requirements.toml`, its settings apply too.
 
 If the model leaves a background shell running, such as a development server, {{< meta agent_name >}} waits up to 10 minutes after its answer and then stops the shell.
 
@@ -93,7 +95,7 @@ Later turns and attempts resume the same session, so the agent keeps its history
 
 {{< meta agent_name >}} makes one extra model call to name each session, and another when it compacts its context. These use the agent's model, count toward usage and limits, and are classified as utility calls (see [Sub-Agent Context](sub-agent-context.qmd)). In the transcript the naming call has a span of its own, `session title`.
 
-Centaur mode, Inspect checkpoints, sandbox identity scopes, stdio MCP servers with credentials, and an interactive (ACP) variant are not supported.
+Centaur mode, Inspect checkpoints, sandbox identity scopes, and an interactive (ACP) variant are not supported.
 
 ## Installation
 

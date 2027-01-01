@@ -87,6 +87,11 @@ def test_only_the_exact_proposed_call_is_granted() -> None:
         _call(toolName="other"),
         _call(server=None),
         _call(arguments="not an object"),
+        _call(arguments='[{"key": "a"}]'),
+        _call(arguments='"{}"'),
+        _call(arguments='{"key": "a"'),
+        _call(arguments="[" * 200_000),
+        _call(arguments=None),
         _call(function="Shell"),
     ],
 )
@@ -94,6 +99,46 @@ def test_other_calls_grant_nothing(call: ToolCall) -> None:
     bridge = _bridge()
     bridge.register_tool_execution_grants([call], [DISPATCHER])
     assert not _granted(bridge, {"key": "a"})
+    assert not _granted(bridge, {})
+
+
+@pytest.mark.parametrize(
+    ("arguments", "parsed"),
+    [
+        ("", {}),
+        ("{}", {}),
+        ('{"key": "a"}', {"key": "a"}),
+        (' {"key": {"b": [1, null]}}\n', {"key": {"b": [1, None]}}),
+    ],
+)
+def test_string_arguments_are_read_as_the_cli_reads_them(
+    arguments: str, parsed: dict[str, Any]
+) -> None:
+    bridge = _bridge()
+    call = _call(arguments=arguments)
+    [reviewed] = bridge.reviewed_calls(call, [DISPATCHER]).calls
+    assert (reviewed.function, reviewed.arguments) == ("lookup", parsed)
+
+    bridge.register_tool_execution_grants([call], [DISPATCHER])
+    grant = bridge.consume_tool_execution_grant("tools", "lookup", parsed)
+    assert grant is not None
+    # the log keeps the call as the model made it
+    assert grant.proposal.call == _call(arguments=arguments)
+
+
+def test_omitted_arguments_are_an_empty_object() -> None:
+    bridge = _bridge()
+    call = _call()
+    del call.arguments["arguments"]
+    bridge.register_tool_execution_grants([call], [DISPATCHER])
+    assert _granted(bridge, {})
+
+
+def test_strings_that_are_not_json_grant_nothing() -> None:
+    """Python's parser would take this one, but the CLI's does not."""
+    bridge = _bridge()
+    call = _call(arguments='{"key": NaN}')
+    assert bridge.reviewed_calls(call, [DISPATCHER]).targets == [None]
 
 
 def test_an_undeclared_dispatcher_grants_nothing() -> None:
@@ -158,7 +203,8 @@ def test_the_grant_records_the_call_the_model_made() -> None:
     call = _call()
     bridge.register_tool_execution_grants([call], [DISPATCHER])
     grant = bridge.consume_tool_execution_grant("tools", "lookup", {"key": "a"})
-    assert grant is not None and grant.proposal.call is call
+    assert grant is not None
+    assert grant.proposal.call == call == _call()
 
 
 def test_approval_reviews_an_undeclared_dispatcher_call_as_sent() -> None:

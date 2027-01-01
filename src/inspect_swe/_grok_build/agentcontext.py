@@ -134,10 +134,11 @@ def is_internal_conversation(messages: list[ChatMessage]) -> bool:
 def _hide(message: ChatMessageUser) -> ChatMessageUser:
     return ChatMessageUser(
         content="[Grok Build internal request]",
-        metadata={_HIDDEN_CONTENT: message},
+        # as JSON, so that it survives a message list that is saved and loaded
+        metadata={_HIDDEN_CONTENT: message.model_dump(mode="json")},
     )
 
 
 def _unhide(message: ChatMessage) -> ChatMessage:
     hidden: Any = (message.metadata or {}).get(_HIDDEN_CONTENT)
-    return hidden if isinstance(hidden, ChatMessageUser) else message
+    return message if hidden is None else ChatMessageUser.model_validate(hidden)

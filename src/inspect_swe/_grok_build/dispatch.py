@@ -5,7 +5,9 @@ Grok Build offers the model one function for every MCP tool,
 the model proposed that exact call, and it reviews the call under the host tool's
 own name. inspect_ai recognises one dispatcher, Antigravity's
 `call_mcp_tool(ServerName, ToolName, Arguments)`, so without this module every
-bridged call from Grok Build would be denied.
+bridged call from Grok Build would be denied. `BridgedToolsSpec` can turn that check
+off (`require_proposal=False`), but then a policy that names a host tool never sees its
+calls, and the model can call host tools from its shell without review.
 
 `recognise_mcp_dispatcher` restates a `CallMcpTool` call in the recognised form
 for the bridge's two checks, approval review and grant registration. Both go
@@ -16,12 +18,12 @@ server, the tool and the arguments the model proposed, and still names
 unchanged.
 """
 
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
 from inspect_ai.agent import SandboxAgentBridge
-from inspect_ai.agent._bridge.types import ReviewedCalls
 from inspect_ai.tool import Tool, ToolCall, ToolInfo
 
 GROK_MCP_DISPATCHER = "CallMcpTool"
@@ -35,9 +37,8 @@ def recognise_mcp_dispatcher(bridge: SandboxAgentBridge) -> None:
     review = bridge.reviewed_calls
     register = bridge.register_tool_execution_grants
 
-    def reviewed_calls(
-        call: ToolCall, tools: Sequence[ToolInfo | Tool]
-    ) -> ReviewedCalls:
+    # returns what `review` does, a type inspect_ai doesn't export
+    def reviewed_calls(call: ToolCall, tools: Sequence[ToolInfo | Tool]) -> Any:
         if not _declares(tools, GROK_MCP_DISPATCHER):
             return review(call, tools)
         restated = _restate_call(call)
@@ -71,12 +72,10 @@ def recognise_mcp_dispatcher(bridge: SandboxAgentBridge) -> None:
         ]
         register(restated, _restate_tools(tools), span_id=span_id)
 
-        # the host tool's event reports the call as the model made it
-        proposed = {id(new): call for new, call in zip(restated, calls, strict=True)}
-        for grant in bridge._tool_execution_grants:
-            call = proposed.get(id(grant.proposal.call))
-            if call is not None:
-                grant.proposal.call = call
+        # The grants are bound, and keep these calls to say in the host tool's event
+        # what was proposed, so give them back the name and arguments the model used.
+        for new, call in zip(restated, calls, strict=True):
+            new.function, new.arguments = call.function, call.arguments
 
     # sandbox_agent_bridge() constructs the bridge, so the two hooks are replaced
     # on the instance rather than in a subclass
@@ -91,17 +90,40 @@ def _declares(tools: Sequence[ToolInfo | Tool], name: str) -> bool:
 def _restate_call(call: ToolCall) -> ToolCall:
     if call.function != GROK_MCP_DISPATCHER:
         return call
-    arguments = call.arguments.get("arguments")
     return replace(
         call,
         function=_BRIDGE_DISPATCHER,
         arguments={
             "ServerName": call.arguments.get("server"),
             "ToolName": call.arguments.get("toolName"),
-            # the CLI sends an empty object when the model leaves this out
-            "Arguments": {} if arguments is None else arguments,
+            # the CLI sends an empty object when the model leaves this out, but
+            # refuses an explicit null
+            "Arguments": _parse_arguments(call.arguments.get("arguments", {})),
         },
     )
+
+
+def _parse_arguments(arguments: Any) -> Any:
+    """`arguments` as the CLI reads them (checked with 2.0.31).
+
+    It takes an empty string as no arguments, and parses a string that holds a JSON
+    object. Anything else is returned unchanged, and is granted nothing.
+    """
+    if arguments == "":
+        return {}
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            return arguments
+        if isinstance(parsed, dict):
+            return parsed
+    return arguments
+
+
+def _reject_constant(name: str) -> None:
+    """Python reads `NaN` and `Infinity`, which are not JSON."""
+    raise ValueError(f"{name} is not JSON")
 
 
 def _restate_tools(tools: Sequence[ToolInfo | Tool]) -> list[ToolInfo | Tool]:

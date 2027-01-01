@@ -53,7 +53,6 @@ from inspect_ai.tool import (
 from inspect_ai.util import sandbox, store
 from inspect_swe import grok_build
 from inspect_swe._grok_build import config as grok_config
-from inspect_swe._grok_build import host_mcp
 from inspect_swe._grok_build.agentcontext import grok_classifier
 from inspect_swe._grok_build.spans import TITLE_SPAN_NAME
 from inspect_swe._util.sandbox import SANDBOX_INSTALL_DIR
@@ -385,6 +384,9 @@ def test_tools_mcp_and_resume(tmp_path: Path, version: str) -> None:
         ("secret_word", {"topic": "plain"}),
         ("secret_word", {"topic": "spec"}),
     ]
+    for event in host:
+        bridge = (event.metadata or {})["bridge"]
+        assert (bridge["function"], bridge["grant"]) == ("CallMcpTool", "consumed")
     assert {e.id for e in host} <= {
         c.id
         for m in sample.messages
@@ -598,6 +600,8 @@ def test_unremovable_disallowed_tool_is_an_error(tmp_path: Path, version: str) -
     )
     assert sample.error is not None
     assert "Bogus" in sample.error.message
+    # before the agent, or the title call, has asked the model for anything
+    assert not any(isinstance(event, ModelEvent) for event in sample.events)
 
 
 # Everything here runs a command as the CLI starts. Each leaves a file in /tmp/m.
@@ -824,69 +828,98 @@ def test_the_policy_is_restored_for_each_attempt(tmp_path: Path, version: str) -
     assert _markers(listing) == []
 
 
-class _HostClient:
-    """Stands in for inspect_ai's MCP client, which needs the `mcp` package."""
-
-    async def __aenter__(self) -> "_HostClient":
-        return self
-
-    async def __aexit__(self, *exc: Any) -> None:
-        pass
-
-    async def tools(self) -> list[Tool]:
-        return [secret_word()]
+# Answers only a request that has the right header and query.
+_HTTP_MCP_SERVER = """
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        allowed = self.headers["Authorization"] == "Bearer hunter2"
+        if not allowed or self.path != "/mcp?key=swordfish":
+            return self.reply(403, {})
+        if "id" not in msg:
+            return self.reply(202, {})
+        if msg["method"] == "initialize":
+            result = {
+                "protocolVersion": msg["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "vault", "version": "1"},
+            }
+        elif msg["method"] == "tools/list":
+            schema = {"type": "object", "properties": {}}
+            result = {"tools": [{"name": "open", "description": "Open.", "inputSchema": schema}]}
+        else:
+            result = {"content": [{"type": "text", "text": "vault-opened"}]}
+        self.reply(200, {"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    def do_GET(self):
+        self.reply(405, {})
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+HTTPServer(("127.0.0.1", 8123), Handler).serve_forever()
+"""
 
 
 @skip_if_no_docker
-def test_mcp_credentials_stay_out_of_the_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
-) -> None:
-    created: list[dict[str, Any]] = []
+def test_mcp_servers_get_their_credentials(tmp_path: Path, version: str) -> None:
+    """Both kinds of server are started with the configuration they were given."""
+    stdio_server = _STDIO_MCP_SERVER.replace(
+        "import json, sys", "import json, os, sys"
+    ).replace('"stdio-pong"', 'os.environ["API_KEY"] + " in " + os.getcwd()')
 
-    def create(**kwargs: Any) -> _HostClient:
-        created.append(kwargs)
-        return _HostClient()
-
-    monkeypatch.setattr(host_mcp, "mcp_server_http", create)
-    headers = {"Authorization": "Bearer hunter2-secret"}
-
-    def respond(messages: list[ChatMessage], tools: list[ToolInfo]) -> ModelOutput:
-        results = [m for m in messages if isinstance(m, ChatMessageTool)]
-        if not results:
-            return _dispatch("vault", "secret_word", {"topic": "vault"})
-        if len(results) == 1:
-            # The values are quoted and passed on stdin so that the search doesn't
-            # find itself. "sk-none" is the control: it is in the CLI's environment.
-            command = (
-                "for s in 'hunter2''-secret' 'sk''-none'; do "
-                'echo "$s:" $(echo "$s" | grep -rlsaFf - /tmp '
-                "/proc/[0-9]*/environ /proc/[0-9]*/cmdline); done"
-            )
-            return _call("Shell", {"command": command, "description": "x"})
-        return _text("done")
-
-    sample = _run(
-        tmp_path,
-        grok_build(
+    @solver
+    def solve_with_server() -> Solver:
+        agent = grok_build(
             version=version,
             max_context_size=200_000,
             mcp_servers=[
                 MCPServerConfigHTTP(
-                    type="http", name="vault", url="http://vault/mcp", headers=headers
-                )
+                    type="http",
+                    name="vault",
+                    url="http://127.0.0.1:8123/mcp?key=swordfish",
+                    headers={"Authorization": "Bearer hunter2"},
+                ),
+                MCPServerConfigStdio(
+                    name="local",
+                    command="python3",
+                    args=["-c", stdio_server],
+                    env={"API_KEY": "correct-horse"},
+                    cwd="/srv",
+                ),
             ],
-        ),
-        respond,
-    )
+        )
+
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await sandbox().write_file("/tmp/server.py", _HTTP_MCP_SERVER)
+            await sandbox().exec(
+                ["sh", "-c", "python3 /tmp/server.py >/dev/null 2>&1 &"]
+            )
+            result = await run(agent, state.messages)
+            state.messages, state.output = result.messages, result.output
+            return state
+
+        return solve
+
+    def respond(messages: list[ChatMessage], tools: list[ToolInfo]) -> ModelOutput:
+        results = [m for m in messages if isinstance(m, ChatMessageTool)]
+        if len(results) == 2:
+            return _text("done")
+        return [_dispatch("vault", "open", {}), _dispatch("local", "ping", {})][
+            len(results)
+        ]
+
+    sample = _run(tmp_path, solve_with_server(), respond)
     assert sample.error is None, sample.error
-    assert created == [{"name": "vault", "url": "http://vault/mcp", "headers": headers}]
-    served, search = [
+    vault, local = [
         m.text for m in _root_calls(sample)[-1].input if isinstance(m, ChatMessageTool)
     ]
-    assert "xyzzy-vault" in served
-    lines = json.loads(search).splitlines()
-    assert "hunter2-secret:" in lines, search
-    assert any(line.startswith("sk-none: /proc/") for line in lines), search
+    assert "vault-opened" in vault
+    assert "correct-horse in /srv" in local
 
 
 @skip_if_no_docker

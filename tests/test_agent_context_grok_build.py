@@ -43,6 +43,8 @@ from inspect_swe._grok_build.grok_build import (
 )
 from inspect_swe._grok_build.spans import TITLE_SPAN_NAME, TitleSpans
 from inspect_swe._util.agentcontext import ModelFilter
+from pydantic import TypeAdapter
+from pydantic_core import to_json
 
 PROMPT = 'Fix "the bug"\nin $HOME'
 SHELL = ToolInfo(name="Shell", description="Run a command.")
@@ -133,11 +135,12 @@ async def test_context_is_set_without_a_user_filter() -> None:
     assert messages == AGENT
 
 
+@pytest.mark.parametrize("saved", [False, True])
 @pytest.mark.parametrize(
     ("request_messages", "tools"), [(_title(), [TITLE]), (_compaction(), [])]
 )
 async def test_internal_call_is_hidden_from_tracking_only(
-    request_messages: list[ChatMessage], tools: list[ToolInfo]
+    request_messages: list[ChatMessage], tools: list[ToolInfo], saved: bool
 ) -> None:
     """The bridge must not take the call for the main thread; the model must see it."""
     tracked = list(request_messages)
@@ -147,7 +150,12 @@ async def test_internal_call_is_hidden_from_tracking_only(
     assert isinstance(result, GenerateInput)
     assert result.input == request_messages
 
-    # a refusal retry runs the filter again on the list it edited
+    # a refusal retry runs the filter again on the list it edited, which may have
+    # been saved and loaded in between
+    if saved:
+        tracked = TypeAdapter(list[ChatMessage]).validate_json(
+            to_json(tracked, exclude_none=True)
+        )
     again, context = await _invoke(None, tracked, tools)
     assert context == AgentBridgeContext("utility")
     assert isinstance(again, GenerateInput)

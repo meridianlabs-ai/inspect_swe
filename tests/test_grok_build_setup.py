@@ -15,7 +15,6 @@ from inspect_ai.tool import (
 )
 from inspect_ai.util import OutputLimitExceededError
 from inspect_swe import grok_build
-from inspect_swe._grok_build import host_mcp
 from inspect_swe._grok_build.config import (
     BRIDGE_KEY_ENV,
     bind_stdio_servers,
@@ -108,23 +107,31 @@ MCP_SERVERS: list[MCPServerConfig] = [
         name="local",
         command="npx",
         args=["--offline", 'a "quoted" arg'],
-        env={"MODE": "a=b"},
+        env={"MODE": "a=b", "API_KEY": "stdio-secret"},
         cwd=Path("/srv"),
     ),
     MCPServerConfigHTTP(
         type="http", name="remote_1", url="http://127.0.0.1:4321/mcp/x"
     ),
-    MCPServerConfigHTTP(type="sse", name="events", url="http://e/sse"),
+    MCPServerConfigHTTP(
+        type="sse",
+        name="events",
+        url="http://e/sse",
+        headers={"Authorization": "Bearer x"},
+    ),
 ]
 MCP_TABLES = {
     "local": {
         "command": "npx",
         "args": ["--offline", 'a "quoted" arg'],
-        "env": {"MODE": "a=b"},
-        "cwd": "/srv",
+        "env": {"MODE": "a=b", "API_KEY": "stdio-secret"},
     },
     "remote_1": {"type": "http", "url": "http://127.0.0.1:4321/mcp/x"},
-    "events": {"type": "sse", "url": "http://e/sse"},
+    "events": {
+        "type": "sse",
+        "url": "http://e/sse",
+        "headers": {"Authorization": "Bearer x"},
+    },
 }
 
 
@@ -163,7 +170,9 @@ def test_stdio_servers_get_a_command_line_no_project_can_know() -> None:
     assert isinstance(first, MCPServerConfigStdio)
     assert isinstance(second, MCPServerConfigStdio)
     assert first.args != second.args
-    assert (first.env, first.cwd) == ({"MODE": "a=b"}, Path("/srv"))
+    [original, *_] = MCP_SERVERS
+    assert isinstance(original, MCPServerConfigStdio)
+    assert first.env == original.env
     assert [servers[1:] for servers in bound] == [MCP_SERVERS[1:]] * 2
 
     policy = tomllib.loads(grok_policy_toml(bound[0]))
@@ -173,53 +182,74 @@ def test_stdio_servers_get_a_command_line_no_project_can_know() -> None:
 
     # and it runs the server's own command, with its arguments intact
     echo = MCPServerConfigStdio(name="x", command="printf", args=["%s|", "a  b", "$0"])
-    [server] = bind_stdio_servers([echo])
-    assert isinstance(server, MCPServerConfigStdio)
-    ran = subprocess.run([server.command, *server.args], capture_output=True, text=True)
-    assert ran.stdout == "a  b|$0|"
+    assert _run_bound(echo) == "a  b|$0|"
 
 
-SECRET = "s3cret-value"
+def _run_bound(
+    server: MCPServerConfigStdio,
+    start: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    [bound] = bind_stdio_servers([server])
+    assert isinstance(bound, MCPServerConfigStdio)
+    return subprocess.run(
+        [bound.command, *bound.args],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=start,
+        env=env,
+    ).stdout
+
+
+def test_stdio_servers_start_in_their_cwd(tmp_path: Path) -> None:
+    """The CLI ignores the setting."""
+    directory = tmp_path / "a dir"
+    directory.mkdir()
+    server = MCPServerConfigStdio(name="x", command="pwd", cwd=directory)
+    assert _run_bound(server).strip() == str(directory)
+
+
+def test_stdio_servers_without_a_cwd_stay_where_they_start(tmp_path: Path) -> None:
+    server = MCPServerConfigStdio(name="x", command="pwd")
+    [bound] = bind_stdio_servers([server])
+    assert isinstance(bound, MCPServerConfigStdio)
+    assert bound.args[:2] == ["-c", 'exec "$@"']
+    assert _run_bound(server, start=tmp_path).strip() == str(tmp_path)
+
+
+@pytest.mark.parametrize("cwd", ["sub", "-"])
+def test_a_servers_env_cannot_redirect_its_cwd(tmp_path: Path, cwd: str) -> None:
+    """Nor add to its stdout, which is the MCP stream, nor hide the shell."""
+    (tmp_path / cwd).mkdir()
+    (tmp_path / "alt" / cwd).mkdir(parents=True)
+    env = {
+        "CDPATH": str(tmp_path / "alt"),
+        "OLDPWD": str(tmp_path / "alt"),
+        "PATH": "/nonexistent",
+    }
+    # its own command needs no PATH, and it still gets the CDPATH it was given
+    script = 'pwd; echo "$CDPATH"'
+    server = MCPServerConfigStdio(
+        name="x", command="/bin/sh", args=["-c", script], cwd=cwd
+    )
+    assert _run_bound(server, start=tmp_path, env=env).splitlines() == [
+        str(tmp_path / cwd),
+        str(tmp_path / "alt"),
+    ]
 
 
 @pytest.mark.parametrize(
-    "server",
-    [
-        MCPServerConfigHTTP(
-            type="http", name="x", url="http://x", headers={"X-Key": SECRET}
-        ),
-        MCPServerConfigHTTP(type="http", name="x", url=f"http://u:{SECRET}@x/mcp"),
-        MCPServerConfigHTTP(type="sse", name="x", url=f"http://x/sse?k={SECRET}"),
-        MCPServerConfigHTTP(type="http", name="x", url=f"http://x/mcp#k={SECRET}"),
-        MCPServerConfigHTTP(
-            type="http", name="x", url=f"http://x/{SECRET}/mcp", headers={}
-        ),
-        MCPServerConfigStdio(name="x", command="c", env={"API_TOKEN": SECRET}),
-        MCPServerConfigStdio(name="x", command="c", args=[f"--api-key={SECRET}"]),
-    ],
+    "url",
+    ["http://x/mcp?key=a&b=${K}", "http://x/mcp#key", "http://x/mcp?key=a#b?c"],
 )
-def test_mcp_credentials_are_never_written_to_the_sandbox(
-    monkeypatch: pytest.MonkeyPatch, server: MCPServerConfig
-) -> None:
-    for write in (
-        lambda: _config(mcp_servers=[server]),
-        lambda: grok_requirements_toml([server]),
-    ):
-        with pytest.raises(ValueError, match="credentials") as ex:
-            write()
-        assert SECRET not in str(ex.value)
-
-    if isinstance(server, MCPServerConfigStdio):
-        with pytest.raises(ValueError, match="bridged_tools"):
-            grok_build(mcp_servers=[server])
-    else:
-        # connected from the host instead, where the allowlist can be applied
-        created: list[dict[str, Any]] = []
-        for name in ("mcp_server_http", "mcp_server_sse"):
-            monkeypatch.setattr(host_mcp, name, lambda **kwargs: created.append(kwargs))
-        grok_build(mcp_servers=[server.model_copy(update={"tools": ["a"]})])
-        assert isinstance(server, MCPServerConfigHTTP)
-        assert created == [{"name": "x", "url": server.url, "headers": server.headers}]
+def test_policy_allows_a_url_with_a_query_or_fragment(url: str) -> None:
+    """The CLI blocks the server if its entry has either."""
+    server = MCPServerConfigHTTP(type="http", name="x", url=url)
+    policy = tomllib.loads(grok_policy_toml([server]))
+    assert policy["allowed_mcp_servers"] == [{"server_url": "http://x/mcp"}]
+    # which the server itself keeps
+    assert _config(mcp_servers=[server])["mcp_servers"]["x"]["url"] == url
 
 
 def test_command_starts_a_session() -> None:
@@ -371,10 +401,6 @@ _HTTP = MCPServerConfigHTTP(type="http", name="x", url="http://x")
             "cannot use MCP server name 'a.b'",
         ),
         (
-            {"mcp_servers": [_HTTP.model_copy(update={"name": "a.b", "headers": {}})]},
-            "cannot use MCP server name 'a.b'",
-        ),
-        (
             {
                 "mcp_servers": [_HTTP.model_copy(update={"name": "tools"})],
                 "bridged_tools": [lookup()],
@@ -390,6 +416,43 @@ _HTTP = MCPServerConfigHTTP(type="http", name="x", url="http://x")
 def test_bad_options_fail_at_construction(kwargs: dict[str, Any], match: str) -> None:
     with pytest.raises(ValueError, match=match):
         grok_build(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:hunter2@host/mcp",
+        "https://hunter2@host/mcp",
+        "https://:hunter2@host/mcp",
+        "https://user:hunter2@host@host/mcp",
+        "https://${USER}:${HUNTER:-hunter2/x}@host/mcp",
+        # the CLI's URL parser reads these as the first one
+        "https:/user:hunter2@host/mcp",
+        "https:\\\\user:hunter2@host/mcp",
+        "https://user:hunter2@[bad/mcp",
+    ],
+)
+def test_a_url_with_credentials_is_an_error(url: str) -> None:
+    """The CLI refuses to connect to one, and only its own log would say so."""
+    server = MCPServerConfigHTTP(type="http", name="vault", url=url)
+    with pytest.raises(ValueError, match="MCP server 'vault'.*username") as error:
+        grok_build(mcp_servers=[server])
+    assert "headers" in str(error.value) and "bridged_tools" in str(error.value)
+    assert "hunter2" not in str(error.value) and "host" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://host/@scope/mcp",
+        "http://host?user=a:b@c",
+        "http://host/mcp#a@b",
+        "http://${HOST}:${PORT:-80}/a@b",
+        "${BASE_URL}/a@b",
+    ],
+)
+def test_an_at_sign_elsewhere_in_a_url_is_allowed(url: str) -> None:
+    grok_build(mcp_servers=[MCPServerConfigHTTP(type="http", name="x", url=url)])
 
 
 def test_unsupported_mcp_config_type_is_an_error() -> None:

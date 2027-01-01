@@ -57,6 +57,7 @@ from .config import (
     check_mcp_server,
     check_mcp_server_name,
     check_mcp_server_names,
+    disallowed_tools_check_command,
     grok_command,
     grok_config_toml,
     grok_environment,
@@ -66,7 +67,6 @@ from .config import (
     ignored_disallowed_tools,
 )
 from .dispatch import recognise_mcp_dispatcher
-from .host_mcp import host_mcp_server, host_mcp_tools, is_host_side
 from .spans import TitleSpans
 
 logger = getLogger(__name__)
@@ -85,7 +85,7 @@ _SCOREABLE_STOP_REASONS = ("content_filter", "max_tokens", "model_length")
 def grok_build(
     name: str = "Grok Build",
     description: str = dedent("""
-        SpaceXAI Grok Build terminal coding agent that reads and edits code, runs
+        xAI Grok Build terminal coding agent that reads and edits code, runs
         shell commands, searches files, and iterates based on feedback.
     """),
     system_prompt: str | None = None,
@@ -125,11 +125,11 @@ def grok_build(
         description: Agent description
         system_prompt: Additional system prompt to append to the default system prompt.
         skills: Additional [skills](https://inspect.aisi.org.uk/tools-standard.html#sec-skill) to make available to the agent.
-        mcp_servers: MCP servers to make available to the agent. An HTTP server
-            with `headers` set (even to `{}`), or with a user, password, query
-            string or fragment in its URL, is connected from the Inspect host. The others run in or are reached from the sandbox: each must
-            expose all of its tools (`tools="all"`), and a stdio server with a
-            credential in its `env` or `args` raises an error.
+        mcp_servers: MCP servers to make available to the agent. Each must expose
+            all of its tools (`tools="all"`). Their configuration, including any
+            credentials in `headers`, `env`, `args` or the URL's query, is written
+            to the sandbox, where the agent can read it. A URL with a username or
+            password is an error: use `headers` or `bridged_tools` instead.
         bridged_tools: Host-side Inspect tools to expose to the agent via MCP.
             Each BridgedToolsSpec creates an MCP server; plain Tools are
             grouped into one MCP server named `tools`.
@@ -146,7 +146,7 @@ def grok_build(
         retry_refusals: Should refusals be retried? (pass number of times to retry)
         disallowed_tools: Built-in tools to remove, by the name shown to the model
             (e.g. `"Shell"`) or Grok Build's internal id. A name that removes
-            nothing raises an error when the first run ends.
+            nothing raises an error before the agent starts.
         cwd: Working directory to run Grok Build within
         env: Environment variables to set for Grok Build. These are visible to the
             agent. The variables that isolate its config cannot be overridden.
@@ -171,22 +171,12 @@ def grok_build(
     bridged_tools_specs = resolve_bridged_tools(bridged_tools)
     for spec in bridged_tools_specs or []:
         check_mcp_server_name(spec.name)
-    # a server that carries a credential is connected from the host, since the
-    # agent's tools can read anything given to the CLI
-    sandbox_mcp_servers = [s for s in mcp_servers or [] if not is_host_side(s)]
     for server in mcp_servers or []:
-        check_mcp_server_name(server.name)
-    for server in sandbox_mcp_servers:
         check_mcp_server(server)
     check_mcp_server_names(
         [server.name for server in mcp_servers or []]
         + [spec.name for spec in bridged_tools_specs or []]
     )
-    host_mcp_servers = [
-        host_mcp_server(s)
-        for s in mcp_servers or []
-        if isinstance(s, MCPServerConfigHTTP) and is_host_side(s)
-    ]
 
     # resolve the name Grok Build sends and the bridge fallback independently: the
     # bridge matches aliases against the raw requested name before stripping
@@ -243,7 +233,6 @@ def grok_build(
         async with (
             _own_conversation(state) as keep_conversation,
             TitleSpans() as title_spans,
-            host_mcp_tools(host_mcp_servers, "grok_build") as host_specs,
             sandbox_agent_bridge(
                 state,
                 model=bridge_model,
@@ -256,7 +245,7 @@ def grok_build(
                 sandbox=sandbox,
                 retry_refusals=retry_refusals,
                 port=next_bridge_port(sbox),
-                bridged_tools=[*(bridged_tools_specs or []), *host_specs] or None,
+                bridged_tools=bridged_tools_specs,
                 web_search=False,
             ) as bridge,
         ):
@@ -274,6 +263,15 @@ def grok_build(
                 sbox,
                 sandbox_version=installed_version,
             )
+            if disallowed_tools:
+                check = await sbox.exec(
+                    disallowed_tools_check_command(grok_binary, disallowed_tools),
+                    cwd=directory,
+                    env=agent_env,
+                    user=user,
+                    timeout=60,
+                )
+                _raise_for_ignored_tools(check.stderr)
 
             bridged_endpoints = [
                 config
@@ -294,7 +292,7 @@ def grok_build(
                 # Written again for each attempt, since the agent can edit them, and
                 # with a new token, since it can read them.
                 launch_servers = bind_stdio_servers(
-                    [*sandbox_mcp_servers, *bridge.mcp_server_configs]
+                    [*(mcp_servers or []), *bridge.mcp_server_configs]
                 )
                 requirements = grok_requirements_toml(launch_servers)
                 requirements_file = f"{directory}/home/requirements.toml"
@@ -341,12 +339,8 @@ def grok_build(
                 if debug:
                     trace(f"Grok Build Debug Output:\n{result.stdout}\n{result.stderr}")
 
-                ignored = ignored_disallowed_tools(result.stderr)
-                if ignored:
-                    raise ValueError(
-                        "Grok Build has no tool to remove for these disallowed_tools "
-                        f"entries: {', '.join(ignored)}"
-                    )
+                # in case a later release doesn't say so in the check above
+                _raise_for_ignored_tools(result.stderr)
                 error = grok_result_error(result.stdout, session["id"])
                 scoreable = (error is None or error.reported) and _has_scoreable_output(
                     bridge.state, previous_output
@@ -398,6 +392,15 @@ def _resolve_context_window(model: Model, max_context_size: int | None) -> int:
             "pass max_context_size to grok_build()."
         )
     return model_info.context_length
+
+
+def _raise_for_ignored_tools(stderr: str) -> None:
+    ignored = ignored_disallowed_tools(stderr)
+    if ignored:
+        raise ValueError(
+            "Grok Build has no tool to remove for these disallowed_tools "
+            f"entries: {', '.join(ignored)}"
+        )
 
 
 def _check_system_prompt(system_prompt: str) -> str:
