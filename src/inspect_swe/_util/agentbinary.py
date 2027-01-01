@@ -1,8 +1,10 @@
 import logging
+import shlex
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, NamedTuple, TypeAlias
+from uuid import uuid4
 
 import anyio
 from inspect_ai.log import transcript
@@ -71,7 +73,7 @@ class AgentBinaryInstall(BaseModel):
 
     An agent whose package is published in another format (`deepseek_harness`, a wheel) records the digest of that downloaded artifact, which does match the one published upstream; the archive extracted into the sandbox is repacked from it.
 
-    And it describes the artifact on the host, not a re-read of the sandbox. When a package for this version is already extracted in the sandbox the write and extract are skipped, so the digest is of the cached archive that install came from rather than of bytes this call placed there.
+    And it describes the artifact on the host, not a re-read of the sandbox. When a binary or package for this version is already installed in the sandbox the write (and extract) is skipped, so the digest is of the cached artifact that install came from rather than of bytes this call placed there.
     """
 
     origin: AgentBinaryOrigin
@@ -445,8 +447,50 @@ async def ensure_agent_binary_installed(
                 )
         else:
             binary_path = install_path
-            await sandbox.write_file(binary_path, binary_bytes)
-            await sandbox_exec(sandbox, f"chmod +x {binary_path}", user="root")
+            quoted_binary = shlex.quote(binary_path)
+            # Reuse only the requested bytes when the actual agent user can
+            # execute them. A size-only probe can accept a different binary,
+            # and a root probe can accept a mode that is unusable by the agent.
+            expected_binary_checksum = checksum
+            assert expected_binary_checksum is not None
+            quoted_checksum = shlex.quote(expected_binary_checksum)
+            probe = await sandbox.exec(
+                bash_command(
+                    f"test -x {quoted_binary} && test -f {quoted_binary} && "
+                    f"[ \"$(sha256sum {quoted_binary} | cut -d ' ' -f1)\" = "
+                    f"{quoted_checksum} ]"
+                ),
+                user=user,
+            )
+            if not probe.success:
+                # stage to a temp path, mark executable, and rename into place
+                # so an existing or concurrently launched process never reads a
+                # half-written binary or fails write_file with "Text file busy"
+                tmp_path = f"{binary_path}.tmp.{uuid4().hex}"
+                quoted_tmp = shlex.quote(tmp_path)
+                try:
+                    await sandbox.write_file(tmp_path, binary_bytes)
+                    await sandbox_exec(
+                        sandbox,
+                        f"chmod a+x {quoted_tmp} && test ! -d {quoted_binary} && "
+                        f"mv -f {quoted_tmp} {quoted_binary}",
+                        user="root",
+                    )
+                except BaseException:
+                    with anyio.CancelScope(shield=True), anyio.move_on_after(5):
+                        try:
+                            await sandbox.exec(
+                                bash_command(f"rm -f {quoted_tmp}"),
+                                user="root",
+                                timeout=5,
+                            )
+                        except Exception as ex:
+                            logger.debug(
+                                "Failed to clean up staged binary %s: %s",
+                                tmp_path,
+                                ex,
+                            )
+                    raise
         if source.post_install:
             await sandbox_exec(
                 sandbox, f"{binary_path} {source.post_install}", user=user
