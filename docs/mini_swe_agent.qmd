@@ -14,7 +14,7 @@ The following options are supported for customizing the behavior of the agent:
 
 | Option | Description |
 |------------------------------------|------------------------------------|
-| `system_prompt` | Additional system prompt to append to default system prompt. |
+| `system_prompt` | Additional instructions for {{< meta agent_name >}}'s system template when starting a new headless session. |
 | `centaur` | Run in [Centaur Mode](#centaur-mode), which makes mini-swe-agent available to an Inspect `human_cli()` agent rather than running it unattended. |
 | `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
 | `model` | Model name to use for agent (defaults to main model for task). |
@@ -26,6 +26,7 @@ The following options are supported for customizing the behavior of the agent:
 | `user` | User to execute {{< meta agent_name >}} as in the sandbox. |
 | `sandbox` | Sandbox environment name. |
 | `version` | Version of {{< meta agent_name >}} to use (see [Installation](#installation) below for details) |
+| `resume_session_id` | Native session ID to resume in headless mode only if the active Inspect store has no session ID for this agent instance. |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -36,6 +37,12 @@ For example, here we specify a custom system prompt:
     system_prompt="You are an ace system researcher.",
 )
 ```
+
+## Resuming Sessions
+
+Pass the previous turn's state back to the same `mini_swe_agent()` instance to resume its session. When starting a new headless session, {{< meta agent_name >}} renders the task's system messages and `system_prompt` through its system template. Resumed turns replay the saved conversation with its original instructions and append the new task with the exit reminder. System messages added later are not applied. Each agent instance continues only its most recent headless conversation in each Inspect store. Use separate instances for independent conversations. Every turn needs non-empty user text. mini-swe-agent treats an empty task as no task, asks for one on standard input and exits before any model request.
+
+mini-swe-agent uses `resume_session_id` to attach to an existing session only if the active Inspect store has no session ID for this agent instance. A fork inherits any session ID already in the parent's store. Use the UUID in `/var/tmp/.mini-swe-trajectory-<uuid>.json` and supply the new task. On attachment, mini-swe-agent replays the instructions in the saved trajectory. The current task's system messages and the new agent's `system_prompt` are not applied. The agent raises before launch if it cannot find the session.
 
 ## Installation
 

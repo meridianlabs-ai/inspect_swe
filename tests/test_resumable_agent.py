@@ -1,8 +1,7 @@
 """Tests for ResumableAgent trajectory handling in sandbox.
 
 Uses mini_swe_agent() as a proper Inspect agent. Injects trajectory files
-into the sandbox before calling run() with messages that trigger the resume
-path (has_assistant_response=True → MSWEA_RESUME=true).
+into the sandbox before attaching by session ID.
 """
 
 import json
@@ -11,15 +10,15 @@ import pytest
 from inspect_ai import Task, eval
 from inspect_ai.agent import run
 from inspect_ai.dataset import Sample
-from inspect_ai.model import ChatMessage, ChatMessageAssistant, ChatMessageUser
+from inspect_ai.model import ChatMessageUser
 from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.util import sandbox, store
+from inspect_ai.util import sandbox
 from inspect_swe import mini_swe_agent
-from inspect_swe._mini_swe_agent.setup import _TRAJECTORY_STORE_KEY
 
 from tests.conftest import assert_eval_completed, skip_if_no_docker
 
-TRAJ_PATH = "/var/tmp/test_trajectory.json"
+SESSION_ID = "49a151e7-d736-414e-a9bf-618b3cb2fc84"
+TRAJ_PATH = f"/var/tmp/.mini-swe-trajectory-{SESSION_ID}.json"
 
 # Valid v2 trajectory with prior cost data for resume testing.
 VALID_TRAJECTORY = json.dumps(
@@ -45,35 +44,17 @@ VALID_TRAJECTORY = json.dumps(
 
 @solver
 def resume_with_trajectory(content: str | None) -> Solver:
-    """Inject a trajectory file and run the agent in resume mode.
-
-    Sets the trajectory store key before calling run(), then passes
-    messages with a prior assistant response so the agent takes the
-    resume path (MSWEA_RESUME=true).
-
-    If content is None, no file is written (tests missing file error).
-    """
+    """Run the agent against a pre-seeded trajectory ID."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         sbox = sandbox()
-
-        # Pre-seed trajectory path in store so get_trajectory_path() returns it
-        store().set(_TRAJECTORY_STORE_KEY, TRAJ_PATH)
 
         # Write trajectory content (or skip for missing file test)
         if content is not None:
             await sbox.write_file(TRAJ_PATH, content)
 
-        agent = mini_swe_agent(system_prompt="test")
-
-        # Messages with a prior assistant response trigger the resume path
-        messages: list[ChatMessage] = [
-            ChatMessageUser(content="What is 1+1?"),
-            ChatMessageAssistant(content="2"),
-            ChatMessageUser(content="What is 2+2?"),
-        ]
-
-        await run(agent, messages)
+        agent = mini_swe_agent(resume_session_id=SESSION_ID)
+        await run(agent, [ChatMessageUser(content="What is 2+2?")])
         return state
 
     return solve
@@ -82,7 +63,11 @@ def resume_with_trajectory(content: str | None) -> Solver:
 # -- Bad trajectory tests: agent should fail with clear error messages --
 
 BAD_TRAJECTORY_CASES = [
-    ("missing_file", None, "not found"),
+    (
+        "missing_file",
+        None,
+        f"Cannot resume mini-swe-agent: session {SESSION_ID} is missing",
+    ),
     ("invalid_json", "{ not valid json }", "invalid JSON"),
     (
         "wrong_format",

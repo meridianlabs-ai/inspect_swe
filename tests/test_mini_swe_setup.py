@@ -5,12 +5,10 @@ from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
 from inspect_ai.scorer import Score, Scorer, Target, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.util import sandbox, store
+from inspect_ai.util import sandbox
 from inspect_swe._mini_swe_agent.setup import (
-    _TRAJECTORY_STORE_KEY,
     RESUMABLE_AGENT_PATH,
     _read_resumable_agent_source,
-    get_trajectory_path,
     install_resumable_agent,
     validate_version,
 )
@@ -65,19 +63,6 @@ def verify_setup_in_sandbox() -> Solver:
         expected = _read_resumable_agent_source()
         state.metadata["content_matches"] = content == expected
 
-        # Test get_trajectory_path idempotency (same path returned twice)
-        path1 = get_trajectory_path()
-        path2 = get_trajectory_path()
-        state.metadata["path_idempotent"] = path1 == path2
-        state.metadata["path_prefix"] = path1.startswith(
-            "/var/tmp/.mini-swe-trajectory-"
-        )
-        state.metadata["path_suffix"] = path1.endswith(".json")
-
-        # Test that the store holds the path
-        stored = store().get(_TRAJECTORY_STORE_KEY, None)
-        state.metadata["path_stored"] = stored == path1
-
         return state
 
     return solve
@@ -89,10 +74,6 @@ def check_setup_results() -> Scorer:
         checks = {
             "file_exists": state.metadata.get("file_exists"),
             "content_matches": state.metadata.get("content_matches"),
-            "path_idempotent": state.metadata.get("path_idempotent"),
-            "path_prefix": state.metadata.get("path_prefix"),
-            "path_suffix": state.metadata.get("path_suffix"),
-            "path_stored": state.metadata.get("path_stored"),
         }
 
         failures = {k: v for k, v in checks.items() if v is not True}
@@ -106,8 +87,7 @@ def check_setup_results() -> Scorer:
 
 @skip_if_no_docker
 @pytest.mark.slow
-def test_install_resumable_agent_and_trajectory_path() -> None:
-    """Verify resumable_agent.py is deployed correctly and trajectory paths are stable."""
+def test_install_resumable_agent() -> None:
     task = Task(
         dataset=[Sample(input="test", target="pass")],
         solver=verify_setup_in_sandbox(),
