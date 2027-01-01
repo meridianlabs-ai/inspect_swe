@@ -1,9 +1,6 @@
 import logging
-import os
 import shlex
-import tempfile
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, NamedTuple, TypeAlias
@@ -99,17 +96,6 @@ class AgentBinaryVersion(NamedTuple):
     package: bool = False
 
 
-_CacheSignature: TypeAlias = tuple[int, int, int, int]
-
-
-def _signature(st: os.stat_result) -> _CacheSignature:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-
-
-def _same_revision(left: os.stat_result, right: os.stat_result) -> bool:
-    return _signature(left) == _signature(right)
-
-
 class AgentBinaryDownload(NamedTuple):
     """Result of resolving and fetching an agent binary."""
 
@@ -122,7 +108,6 @@ class AgentBinaryDownload(NamedTuple):
     # digest `data` was verified against (by the download or the cache read),
     # or None when post_download transformed it after verification
     verified_checksum: str | None
-    cache_signature: _CacheSignature | None = None
 
 
 @dataclass
@@ -195,9 +180,7 @@ _failed_resolutions: dict[tuple[str, str, SandboxPlatform], tuple[int, Exception
 # install hashes and later ones reuse it. filled under the per-binary install
 # lock, which already serializes the hashing. every write or unlink of a cache
 # file below drops its entry, so a replaced file is hashed again.
-# A different process can also replace a file at the same cache path.
-# Keep the file identity, byte length, and modification time with the digest.
-_artifact_checksums: dict[Path, tuple[_CacheSignature, str]] = {}
+_artifact_checksums: dict[Path, str] = {}
 
 
 def _forget_artifact_checksum(cache_path: Path) -> None:
@@ -329,20 +312,17 @@ async def ensure_agent_binary_installed(
         # exists for. resolution below still prefers caches; the single-binary
         # cache remains the offline fallback.
         binary_bytes: bytes | None = None
-        signature: _CacheSignature | None = None
         package = False
         origin: AgentBinaryOrigin = "download"
         checksum: str | None = None
         if version not in ["stable", "latest"]:
             if source.cached_package_path is not None:
-                binary_bytes, signature = read_cached_file(
+                binary_bytes = read_cached_file(
                     source.cached_package_path(version, platform), None
                 )
                 package = binary_bytes is not None
             else:
-                binary_bytes, signature = read_cached_binary(
-                    source, version, platform, None
-                )
+                binary_bytes = read_cached_binary(source, version, platform, None)
             if binary_bytes is not None:
                 trace(f"Used {source.agent} binary from cache: {version} ({platform})")
 
@@ -360,7 +340,6 @@ async def ensure_agent_binary_installed(
                 # already cached from an earlier eval on this host
                 origin = "cache" if downloaded.from_cache else "download"
                 checksum = downloaded.verified_checksum
-                signature = downloaded.cache_signature
             except ChecksumMismatchError:
                 # integrity failure: the freshly-downloaded (or shared,
                 # already-failed) bytes did not match the expected digest.
@@ -375,9 +354,7 @@ async def ensure_agent_binary_installed(
                 # reason (checksum failures are excluded above and always
                 # propagate).
                 if version not in ["stable", "latest"]:
-                    binary_bytes, signature = read_cached_binary(
-                        source, version, platform, None
-                    )
+                    binary_bytes = read_cached_binary(source, version, platform, None)
                 if binary_bytes is None:
                     raise
                 cache_path = source.cached_binary_path(version, platform)
@@ -406,15 +383,10 @@ async def ensure_agent_binary_installed(
                 if package and source.cached_package_path is not None
                 else source.cached_binary_path(resolved_version, platform)
             )
-            # The path may already name another file. Only reuse the
-            # identity captured by the descriptor that supplied these bytes.
-            cached = _artifact_checksums.get(cache_path)
-            if cached is not None and cached[0] == signature:
-                checksum = cached[1]
-            else:
+            checksum = _artifact_checksums.get(cache_path)
+            if checksum is None:
                 checksum = await anyio.to_thread.run_sync(sha256_checksum, binary_bytes)
-                if signature is not None:
-                    _artifact_checksums[cache_path] = (signature, checksum)
+                _artifact_checksums[cache_path] = checksum
 
     # Serialize installs into the same sandbox without blocking other sandboxes.
     async with concurrency(
@@ -498,12 +470,10 @@ async def ensure_agent_binary_installed(
                 quoted_tmp = shlex.quote(tmp_path)
                 try:
                     await sandbox.write_file(tmp_path, binary_bytes)
-                    # A package directory can appear even after the check.
-                    # -T prevents mv from putting the staged file inside it.
                     await sandbox_exec(
                         sandbox,
                         f"chmod a+x {quoted_tmp} && test ! -d {quoted_binary} && "
-                        f"mv -fT {quoted_tmp} {quoted_binary}",
+                        f"mv -f {quoted_tmp} {quoted_binary}",
                         user="root",
                     )
                 except BaseException:
@@ -570,7 +540,7 @@ async def download_agent_binary_async(
         cache_path = source.cached_binary_path(version, platform)
         cache_checksum = None if source.post_download else expected_checksum
 
-    binary_data, signature = read_cached_file(cache_path, cache_checksum)
+    binary_data = read_cached_file(cache_path, cache_checksum)
     from_cache = binary_data is not None
     if binary_data is None:
         # not in cache, download and verify checksum
@@ -583,15 +553,16 @@ async def download_agent_binary_async(
             binary_data = source.post_download(binary_data)
 
         # save to cache
-        signature = write_cached_file(source, binary_data, cache_path)
+        write_cached_file(source, binary_data, cache_path)
 
         # a package supersedes any single-binary cache entry for the same
         # version (cached by an older inspect_swe): remove it so it can't be
         # served later and doesn't hold an eviction slot
         if resolved.package:
             stale = source.cached_binary_path(version, platform)
-            stale.unlink(missing_ok=True)
-            _forget_artifact_checksum(stale)
+            if stale.exists():
+                stale.unlink()
+                _forget_artifact_checksum(stale)
 
         # trace
         logger(f"Downloaded {source.agent} binary: {version} ({platform})")
@@ -601,9 +572,7 @@ async def download_agent_binary_async(
     # return data, resolved version, whether anything was actually fetched, and
     # the digest the data was verified against (cache_checksum is exactly the
     # digest that still describes the returned bytes)
-    return AgentBinaryDownload(
-        binary_data, resolved, from_cache, cache_checksum, signature
-    )
+    return AgentBinaryDownload(binary_data, resolved, from_cache, cache_checksum)
 
 
 def read_cached_binary(
@@ -611,83 +580,40 @@ def read_cached_binary(
     version: str,
     platform: SandboxPlatform,
     expected_checksum: str | None,
-) -> tuple[bytes | None, _CacheSignature | None]:
+) -> bytes | None:
     return read_cached_file(
         source.cached_binary_path(version, platform), expected_checksum
     )
 
 
-def read_cached_file(
-    cache_path: Path, expected_checksum: str | None
-) -> tuple[bytes | None, _CacheSignature | None]:
-    try:
-        f = open(cache_path, "rb")
-    except FileNotFoundError:
-        return None, None
+def read_cached_file(cache_path: Path, expected_checksum: str | None) -> bytes | None:
+    # no cached file
+    if not cache_path.exists():
+        return None
 
-    with f:
-        fd = f.fileno()
-        before = _signature(os.fstat(fd))
-        data = f.read()
-        st = os.fstat(fd)
-        if expected_checksum is None or verify_checksum(data, expected_checksum):
-            # A writer may replace the path while checksum verification runs.
-            # Do not touch or memoize bytes whose descriptor changed in place.
-            after = os.fstat(fd)
-            if not _same_revision(st, after):
-                return data, None
-            # An open descriptor survives eviction and still refers to the old
-            # file after an atomic replacement. Never touch the new path here.
-            if os.utime in os.supports_fd:
-                os.utime(fd, ns=(time.time_ns(), st.st_mtime_ns))
-            signature = before if before == _signature(st) and st.st_nlink else None
-            return data, signature
+    # read binary
+    with open(cache_path, "rb") as f:
+        binary_data = f.read()
 
-    # Close the file first (required on Windows). Skip cleanup if the
-    # invalid entry was evicted or another file is now at this path.
-    try:
-        if os.path.samestat(st, cache_path.stat()):
-            cache_path.unlink()
-            _forget_artifact_checksum(cache_path)
-    except FileNotFoundError:
-        pass
-    return None, None
+    if expected_checksum is None or verify_checksum(binary_data, expected_checksum):
+        cache_path.touch()
+        return binary_data
+    else:
+        cache_path.unlink()
+        _forget_artifact_checksum(cache_path)
+        return None
 
 
 def write_cached_file(
     source: AgentBinarySource,
     binary_data: bytes,
     cache_path: Path,
-) -> _CacheSignature:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{cache_path.name}.", dir=cache_path.parent
-    )
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(binary_data)
-            f.flush()
-            os.fsync(f.fileno())
-            signature = _signature(os.fstat(f.fileno()))
-        os.replace(temporary, cache_path)
-    except BaseException:
-        try:
-            Path(temporary).unlink()
-        except FileNotFoundError:
-            pass
-        raise
+) -> None:
+    with open(cache_path, "wb") as f:
+        f.write(binary_data)
     _forget_artifact_checksum(cache_path)
 
     _cleanup_binary_cache(source, keep_count=3)
-    return signature
-
-
-def _access_time(path: Path) -> float:
-    # another process can evict a listed file; sort it with the oldest
-    try:
-        return path.stat().st_atime
-    except FileNotFoundError:
-        return 0.0
 
 
 def _cleanup_binary_cache(source: AgentBinarySource, keep_count: int = 5) -> None:
@@ -697,8 +623,8 @@ def _cleanup_binary_cache(source: AgentBinarySource, keep_count: int = 5) -> Non
         return
 
     # remove oldest
-    cache_files.sort(key=_access_time)
+    cache_files.sort(key=lambda f: f.stat().st_atime)
     files_to_remove = cache_files[:-keep_count]
     for file_path in files_to_remove:
-        file_path.unlink(missing_ok=True)
+        file_path.unlink()
         _forget_artifact_checksum(file_path)

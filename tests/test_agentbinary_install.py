@@ -1,10 +1,7 @@
 """Unit tests for package-archive installs in the agent binary machinery."""
 
 import hashlib
-import io
 import logging
-import os
-import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -560,257 +557,10 @@ def test_single_binary_install_probes_and_stages(
         assert calls[1:] == [
             (
                 f"chmod a+x {staged_path} && test ! -d {binary_path} && "
-                f"mv -fT {staged_path} {binary_path}",
+                f"mv -f {staged_path} {binary_path}",
                 "root",
             )
         ]
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
-def test_single_binary_install_rehashes_replaced_cache_file(tmp_path: Path) -> None:
-    first_payload = b"#!/bin/sh\necho first!!!\n"
-    second_payload = b"#!/bin/sh\necho second!!\n"
-    assert len(first_payload) == len(second_payload)
-    source = _single_binary_source(tmp_path, "claude-cache-replace")
-    cache_path = source.cached_binary_path("2.1.332", "linux-arm64")
-    cache_path.write_bytes(first_payload)
-    sandbox = _HostDirSandbox(tmp_path / "sandbox")
-
-    with (
-        patch.object(
-            agentbinary,
-            "detect_sandbox_platform",
-            AsyncMock(return_value="linux-arm64"),
-        ),
-        patch.object(agentbinary, "trace", lambda msg: None),
-    ):
-        anyio.run(
-            ensure_agent_binary_installed,
-            source,
-            "2.1.332",
-            None,
-            cast(SandboxEnvironment, sandbox),
-        )
-        replacement = tmp_path / "replacement"
-        replacement.write_bytes(second_payload)
-        replacement.replace(cache_path)
-        anyio.run(
-            ensure_agent_binary_installed,
-            source,
-            "2.1.332",
-            None,
-            cast(SandboxEnvironment, sandbox),
-        )
-
-    target = sandbox.host_path(
-        f"{SANDBOX_INSTALL_DIR}/claude-cache-replace-2.1.332-linux-arm64"
-    )
-    assert target.read_bytes() == second_payload
-    assert len(sandbox.written) == 2
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file identity")
-@pytest.mark.parametrize("refill", [False, True], ids=["evict", "replace"])
-def test_cache_change_during_read(tmp_path: Path, refill: bool) -> None:
-    source = _single_binary_source(tmp_path, "cache-race")
-    cache = source.cached_binary_path("2.1.332", "linux-arm64")
-    first, second = b"#!/bin/sh\necho A\n", b"#!/bin/sh\necho B\n"
-    cache.write_bytes(first)
-    sandbox = _HostDirSandbox(tmp_path / "sandbox")
-    other = tmp_path / "replacement"
-    other.write_bytes(second)
-    os.utime(other, (1000, 1000))
-    untouched = other.stat().st_atime_ns
-
-    class EvictOnRead(io.BufferedReader):
-        def read(self, size: int | None = -1, /) -> bytes:
-            data = super().read(size)
-            if refill:
-                other.replace(cache)
-            else:
-                cache.unlink()
-            return data
-
-    def open_once(path: Path, mode: str) -> EvictOnRead:
-        assert path == cache and mode == "rb"
-        return EvictOnRead(io.FileIO(path, mode))
-
-    def install() -> Path:
-        return sandbox.host_path(
-            anyio.run(
-                ensure_agent_binary_installed,
-                source,
-                "2.1.332",
-                None,
-                cast(SandboxEnvironment, sandbox),
-            )
-        )
-
-    with (
-        patch.object(
-            agentbinary,
-            "detect_sandbox_platform",
-            AsyncMock(return_value="linux-arm64"),
-        ),
-        patch.object(agentbinary, "trace", lambda msg: None),
-        patch.object(agentbinary, "record_agent_binary_install") as record,
-    ):
-        with patch.object(agentbinary, "open", open_once, create=True):
-            target = install()
-        assert target.read_bytes() == first
-        assert record.call_args.kwargs["checksum"] == hashlib.sha256(first).hexdigest()
-        if not refill:
-            assert not cache.exists()
-            return
-        assert cache.stat().st_atime_ns == untouched
-        assert install().read_bytes() == second
-        assert record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
-        assert len(sandbox.written) == 2
-
-
-def test_cache_change_during_checksum_is_not_memoized(tmp_path: Path) -> None:
-    cache = tmp_path / "checksum-race"
-    cache.write_bytes(b"AAAA")
-    replacement = b"BBBB"
-
-    def overwrite(_data: bytes, _expected: str) -> bool:
-        cache.write_bytes(replacement)
-        os.utime(cache, ns=(2_000_000_000, 2_000_000_000))
-        return True
-
-    with patch.object(agentbinary, "verify_checksum", overwrite):
-        data, signature = agentbinary.read_cached_file(cache, "0" * 64)
-
-    assert data == b"AAAA"
-    assert signature is None
-    assert cache.read_bytes() == replacement
-
-
-def test_cached_write_publishes_atomically(tmp_path: Path) -> None:
-    source = _single_binary_source(tmp_path, "cache-atomic")
-    cache = source.cached_binary_path("2.1.332", "linux-arm64")
-    cache.write_bytes(b"old")
-    agentbinary.write_cached_file(source, b"new-content", cache)
-    assert cache.read_bytes() == b"new-content"
-    assert not list(cache.parent.glob(f".{cache.name}.*"))
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file identity")
-@pytest.mark.parametrize("refill", [False, True], ids=["evict", "replace"])
-def test_cache_change_after_publication(tmp_path: Path, refill: bool) -> None:
-    archive = b"downloaded-tarball"
-    first, second = b"#!/bin/sh\necho A\n", b"#!/bin/sh\necho B\n"
-    assert len(first) == len(second)
-    resolved = AgentBinaryVersion(
-        version="0.132.0",
-        expected_checksum=hashlib.sha256(archive).hexdigest(),
-        download_url="https://example.invalid/codex.tar.gz",
-    )
-
-    async def resolve_version(version: str, platform: str) -> AgentBinaryVersion:
-        return resolved
-
-    source = AgentBinarySource(
-        agent="codex cli",
-        binary="codex",
-        resolve_version=resolve_version,
-        cached_binary_path=lambda v, p: tmp_path / f"codex-{v}-{p}",
-        list_cached_binaries=lambda: [],
-        post_download=lambda _data: first,
-        post_install=None,
-    )
-    cache = source.cached_binary_path("0.132.0", "linux-arm64")
-    other = tmp_path / "replacement"
-    other.write_bytes(second)
-    sandbox = _HostDirSandbox(tmp_path / "sandbox")
-    real_replace = os.replace
-
-    def replace_and_race(
-        src: str | os.PathLike[str], dst: str | os.PathLike[str]
-    ) -> None:
-        real_replace(src, dst)
-        if Path(dst) == cache:
-            if refill:
-                real_replace(other, cache)
-            else:
-                cache.unlink()
-
-    def install() -> Path:
-        return sandbox.host_path(
-            anyio.run(
-                ensure_agent_binary_installed,
-                source,
-                "0.132.0",
-                None,
-                cast(SandboxEnvironment, sandbox),
-            )
-        )
-
-    with (
-        patch.object(
-            agentbinary,
-            "detect_sandbox_platform",
-            AsyncMock(return_value="linux-arm64"),
-        ),
-        patch.object(
-            agentbinary,
-            "download_file",
-            AsyncMock(return_value=archive),
-        ),
-        patch.object(agentbinary, "trace", lambda msg: None),
-        patch.object(agentbinary, "record_agent_binary_install") as record,
-    ):
-        with patch.object(os, "replace", side_effect=replace_and_race):
-            target = install()
-        assert target.read_bytes() == first
-        assert record.call_args.kwargs["checksum"] == hashlib.sha256(first).hexdigest()
-        if not refill:
-            assert not cache.exists()
-            return
-        assert install().read_bytes() == second
-        assert record.call_args.kwargs["checksum"] == hashlib.sha256(second).hexdigest()
-        assert len(sandbox.written) == 2
-
-
-def test_cache_cleanup_tolerates_concurrent_eviction(tmp_path: Path) -> None:
-    source = _single_binary_source(tmp_path, "cache-cleanup")
-    cache = source.cached_binary_path("5", "linux-arm64")
-    evicted = tmp_path / "evicted"
-    others = [tmp_path / name for name in ("oldest", "older", "recent")]
-    for atime, path in enumerate([*others, evicted], start=1):
-        path.write_bytes(b"binary")
-        os.utime(path, (atime, atime))
-
-    def list_then_evict() -> list[Path]:
-        listed = [*others, evicted, cache]
-        # another process evicts this file after it was listed
-        evicted.unlink()
-        return listed
-
-    source.list_cached_binaries = list_then_evict
-
-    agentbinary.write_cached_file(source, b"new", cache)
-
-    assert cache.read_bytes() == b"new"
-    assert [path.exists() for path in others] == [False, True, True]
-
-
-def test_invalid_cached_file_is_closed_before_removal(tmp_path: Path) -> None:
-    cache = tmp_path / "bad"
-    cache.write_bytes(b"bad")
-    reader = cache.open("rb")
-    unlink = Path.unlink
-
-    def check_closed(path: Path) -> None:
-        assert reader.closed
-        unlink(path)
-
-    with (
-        patch.object(agentbinary, "open", return_value=reader, create=True),
-        patch.object(Path, "unlink", check_closed),
-    ):
-        assert agentbinary.read_cached_file(cache, "0" * 64) == (None, None)
-    assert not cache.exists()
 
 
 def test_single_binary_install_cleans_up_temp_file_on_failure(tmp_path: Path) -> None:
@@ -976,13 +726,6 @@ class _HostDirSandbox:
     async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
         assert cmd[:2] == ["bash", "-c"]
         script = cmd[2].replace(SANDBOX_INSTALL_DIR, str(self.sandbox_root))
-        # The real sandbox is Linux. BSD mv has no -T on macOS, so use
-        # rename(2) directly when emulating that Linux command there.
-        if sys.platform == "darwin":
-            replace = shlex.join(
-                [sys.executable, "-c", "import os, sys; os.replace(*sys.argv[1:])"]
-            )
-            script = script.replace("mv -fT ", f"{replace} ")
         result = await anyio.run_process(["bash", "-c", script], check=False)
         return SimpleNamespace(
             success=result.returncode == 0,
@@ -1139,28 +882,15 @@ def test_single_binary_install_checks_digest_and_launch_user(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell and chmod")
-@pytest.mark.parametrize("race", [False, True], ids=["existing", "after-check"])
-def test_single_binary_install_preserves_package_directory(
-    tmp_path: Path, race: bool
-) -> None:
+def test_single_binary_install_preserves_package_directory(tmp_path: Path) -> None:
     source = _single_binary_source(tmp_path)
     source.cached_binary_path("2.1.332", "linux-arm64").write_bytes(b"binary")
     expected = f"{SANDBOX_INSTALL_DIR}/claude-2.1.332-linux-arm64"
 
-    class _PackageSandbox(_HostDirSandbox):
-        async def exec(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if race and "&& mv " in cmd[-1]:
-                # Publish a package after any preflight checks, immediately
-                # before mv. A normal mv would put the staged file inside.
-                publish = f"mkdir {expected} && echo package > {expected}/entry"
-                cmd = [*cmd[:-1], cmd[-1].replace("&& mv ", f"&& {publish} && mv ")]
-            return await super().exec(cmd, **kwargs)
-
-    sandbox = _PackageSandbox(tmp_path / "sandbox")
+    sandbox = _HostDirSandbox(tmp_path / "sandbox")
     target = sandbox.host_path(expected)
-    if not race:
-        target.mkdir(parents=True)
-        (target / "entry").write_text("package\n")
+    target.mkdir(parents=True)
+    (target / "entry").write_text("package\n")
 
     with (
         patch.object(
