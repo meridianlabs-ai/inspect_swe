@@ -25,6 +25,7 @@ from inspect_ai.model import (
 from inspect_ai.scorer import match
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.util import sandbox
 from inspect_swe import pi
 
 from tests.conftest import skip_if_eval_github_rate_limited, skip_if_no_docker
@@ -131,6 +132,74 @@ def call_twice(*, agent: Agent, fresh_agent: bool = False) -> Solver:
     return solve
 
 
+async def journal_paths() -> list[str]:
+    result = await sandbox().exec(
+        [
+            "find",
+            "/tmp",
+            "-mindepth",
+            "2",
+            "-maxdepth",
+            "2",
+            "-path",
+            "/tmp/inspect-pi-*/session.jsonl",
+        ]
+    )
+    assert result.success, result.stderr
+    return result.stdout.splitlines()
+
+
+@solver
+def attach_by_persisted_id(agent: Agent) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await run(agent, state.messages)
+        sbox = sandbox()
+        (journal,) = await journal_paths()
+        original = await sbox.read_file(journal)
+        native_id = json.loads(original.splitlines()[0])["id"]
+        attached = await run(
+            pi(version="1.5.2", resume_session_id=native_id.upper()),
+            [ChatMessageUser(content="Second request")],
+        )
+        assert await journal_paths() == [journal]
+        persisted = await sbox.read_file(journal)
+        assert persisted.startswith(original)
+        assert persisted[len(original) :].count("Second request") == 1
+        state.messages = attached.messages
+        state.output = attached.output
+        return state
+
+    return solve
+
+
+@solver
+def refuse_replaced_journal(agent: Agent) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        original = await run(agent, state.messages)
+        (owned,) = await journal_paths()
+        await run(pi(version="1.5.2"), [ChatMessageUser(content="Foreign seed task")])
+        (foreign,) = set(await journal_paths()) - {owned}
+
+        sbox = sandbox()
+        owned_journal = await sbox.read_file(owned)
+        foreign_journal = await sbox.read_file(foreign)
+        original_id = json.loads(owned_journal.splitlines()[0])["id"]
+        foreign_id = json.loads(foreign_journal.splitlines()[0])["id"]
+        assert original_id != foreign_id
+        await sbox.write_file(owned, foreign_journal)
+
+        original.messages.append(ChatMessageUser(content="Wake the original agent"))
+        with pytest.raises(
+            RuntimeError, match=f"expected session {original_id}, reported {foreign_id}"
+        ):
+            await run(agent, original)
+        state.messages = original.messages
+        state.output = original.output
+        return state
+
+    return solve
+
+
 def timeline_spans(*, span: TimelineSpan) -> Iterator[TimelineSpan]:
     yield span
     for child in [*span.content, *span.branches]:
@@ -142,12 +211,28 @@ def timeline_spans(*, span: TimelineSpan) -> Iterator[TimelineSpan]:
 @skip_if_no_docker
 @pytest.mark.parametrize(
     "mode",
-    ["multi_call", "attempts", "refusal", "compaction", "handoff", "filter_error"],
+    [
+        "replaced_journal",
+        "multi_call",
+        "attempts",
+        "refusal",
+        "compaction",
+        "handoff",
+        "filter_error",
+        "attachment",
+    ],
 )
 def test_pi_offline_trajectory(
     tmp_path: Path,
     mode: Literal[
-        "multi_call", "attempts", "refusal", "compaction", "handoff", "filter_error"
+        "replaced_journal",
+        "multi_call",
+        "attempts",
+        "refusal",
+        "compaction",
+        "handoff",
+        "filter_error",
+        "attachment",
     ],
 ) -> None:
     compose = tmp_path / "compose.yaml"
@@ -198,12 +283,26 @@ def test_pi_offline_trajectory(
             model_aliases={"pi-alias": model} if mode == "attempts" else None,
             filter=fail_after_helper if mode == "filter_error" else None,
         )
+        trajectory_solver: Agent | Solver
+        if mode == "attachment":
+            trajectory_solver = attach_by_persisted_id(agent)
+        elif mode == "replaced_journal":
+            trajectory_solver = refuse_replaced_journal(agent)
+        elif mode in ("multi_call", "compaction", "handoff"):
+            trajectory_solver = call_twice(agent=agent, fresh_agent=mode == "handoff")
+        else:
+            trajectory_solver = agent
         logs = eval(
             tasks=Task(
-                dataset=[Sample(input=prompt, target="second-answer")],
-                solver=call_twice(agent=agent, fresh_agent=mode == "handoff")
-                if mode in ("multi_call", "compaction", "handoff")
-                else agent,
+                dataset=[
+                    Sample(
+                        input=prompt,
+                        target="first-answer"
+                        if mode == "replaced_journal"
+                        else "second-answer",
+                    )
+                ],
+                solver=trajectory_solver,
                 scorer=match(location="exact"),
                 sandbox=("docker", str(compose)),
             ),
@@ -224,11 +323,14 @@ def test_pi_offline_trajectory(
         return
     if mode == "handoff":
         assert sample.error is not None
-        assert "Pi cannot import an existing conversation" in sample.error.message
+        assert "Cannot resume Pi: no owned session ID." in sample.error.message
         assert len(requests) == 2
         return
     assert sample.error is None, sample.error
     assert logs[0].status == "success", logs[0].error
+    if mode == "replaced_journal":
+        assert len(requests) == 3
+        return
     events = [event for event in sample.events if isinstance(event, ModelEvent)]
     assert events
     assert all(event.model == "openai/gpt-5-mini" for event in events)
@@ -245,7 +347,9 @@ def test_pi_offline_trajectory(
         and isinstance(event.data, dict)
         and event.data.get("agent") == "pi"
     ]
-    assert len(installs) == (2 if mode in ("multi_call", "compaction") else 1)
+    assert len(installs) == (
+        2 if mode in ("multi_call", "compaction", "attachment") else 1
+    )
     assert all(
         isinstance(event.data, dict) and event.data["version"] == "1.5.2"
         for event in installs
@@ -301,6 +405,15 @@ def test_pi_offline_trajectory(
         for message in resumed
     )
     assert sum(message.text == prompt for message in resumed) == 1
+    if mode == "attachment":
+        assert (
+            sum(
+                isinstance(message, ChatMessageUser)
+                and message.text == "Second request"
+                for message in resumed
+            )
+            == 1
+        )
     assert all(event.input[0].text == system for event in events)
     assert (
         system.count("pi-system-marker") == system.count("pi-global-agents-marker") == 1

@@ -86,8 +86,8 @@ class _StubSandbox(SandboxEnvironment):
         timeout_retry: bool = True,
         concurrency: bool = True,
     ) -> ExecResult[str]:
-        if cmd and cmd[0] == "mktemp":
-            return ExecResult(True, 0, "/tmp/pi-test\n", "")
+        if cmd == ["bash", "-c", "mktemp -d /tmp/inspect-pi-XXXXXXXX"]:
+            return ExecResult(True, 0, "/tmp/inspect-pi-test\n", "")
         if cmd == ["bash", "-c", "pwd"]:
             return ExecResult(True, 0, "/workspace\n", "")
         if cmd == ["bash", "-c", 'echo "$HOME"']:
@@ -97,7 +97,9 @@ class _StubSandbox(SandboxEnvironment):
     async def write_file(
         self, file: str, contents: str | bytes, *, user: str | None = None
     ) -> None:
-        if file == "/tmp/pi-test/session.jsonl":
+        if file.startswith("/tmp/inspect-pi-") and file.endswith(
+            ("/session.jsonl", "/system.txt")
+        ):
             return
         raise AssertionError(f"Unexpected pre-bridge write_file: {file!r}")
 
